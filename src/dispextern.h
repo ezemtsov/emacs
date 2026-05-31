@@ -119,7 +119,7 @@ typedef XImage *Emacs_Pix_Container;
 #define NativeRectangle XRectangle
 #endif
 
-#ifdef USE_CAIRO
+#if defined (USE_CAIRO) || defined (USE_SKIA)
 /* Minimal version of XImage.  */
 typedef struct
 {
@@ -3202,7 +3202,7 @@ struct redisplay_interface
 
 #ifdef HAVE_WINDOW_SYSTEM
 
-# if (defined USE_CAIRO || defined HAVE_XRENDER				\
+# if (defined USE_CAIRO || defined USE_SKIA || defined HAVE_XRENDER	\
       || defined HAVE_NS || defined HAVE_NTGUI || defined HAVE_HAIKU	\
       || defined HAVE_ANDROID)
 #  define HAVE_NATIVE_TRANSFORMS
@@ -3223,6 +3223,17 @@ struct image
 
 #ifdef USE_CAIRO
   void *cr_data;
+#endif
+#ifdef USE_SKIA
+  void *skia_data;
+  /* Key of the image's GPU resources.  */
+  uintmax_t skia_resource_key;
+  /* The refresh counter value that skia_data shows.  */
+  uint32_t skia_refresh;
+  /* Transformation to apply when drawing the image.  */
+  bool skia_transform_p;
+  double skia_transform[3][3];
+  bool skia_transform_smoothing;
 #endif
 #ifdef HAVE_X_WINDOWS
   /* X images of the image, corresponding to the above Pixmaps.
@@ -3723,6 +3734,9 @@ extern void update_redisplay_ticks (int, struct window *);
 /* Defined in image.c */
 
 extern uint32_t *canvas_data (Lisp_Object);
+#ifdef USE_SKIA
+extern uint32_t *image_canvas_data (struct image *);
+#endif
 
 #ifdef HAVE_WINDOW_SYSTEM
 
@@ -3757,8 +3771,8 @@ void prepare_image_for_display (struct frame *, struct image *);
 ptrdiff_t lookup_image (struct frame *, Lisp_Object, int);
 Lisp_Object image_spec_value (Lisp_Object, Lisp_Object, bool *);
 
-#if defined HAVE_X_WINDOWS || defined USE_CAIRO || defined HAVE_NS \
-  || defined HAVE_HAIKU || defined HAVE_ANDROID
+#if defined HAVE_X_WINDOWS || defined USE_CAIRO || defined USE_SKIA \
+  || defined HAVE_NS || defined HAVE_HAIKU || defined HAVE_ANDROID
 #define RGB_PIXEL_COLOR unsigned long
 #endif
 
