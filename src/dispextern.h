@@ -120,7 +120,7 @@ typedef XImage *Emacs_Pix_Context;
 #define NativeRectangle XRectangle
 #endif
 
-#ifdef USE_CAIRO
+#if defined (USE_CAIRO) || defined (USE_SKIA)
 /* Minimal version of XImage.  */
 typedef struct
 {
@@ -3189,7 +3189,7 @@ struct redisplay_interface
 
 #ifdef HAVE_WINDOW_SYSTEM
 
-# if (defined USE_CAIRO || defined HAVE_XRENDER				\
+# if (defined USE_CAIRO || defined USE_SKIA || defined HAVE_XRENDER	\
       || defined HAVE_NS || defined HAVE_NTGUI || defined HAVE_HAIKU	\
       || defined HAVE_ANDROID)
 #  define HAVE_NATIVE_TRANSFORMS
@@ -3210,6 +3210,14 @@ struct image
 
 #ifdef USE_CAIRO
   void *cr_data;
+#endif
+#ifdef USE_SKIA
+  /* Skia image for this image (separate from cr_data for hybrid builds).  */
+  void *skia_data;
+  /* Image transformation to apply at Skia draw time.  */
+  bool skia_transform_p;
+  double skia_transform[3][3];
+  bool skia_transform_smoothing;
 #endif
 #ifdef HAVE_X_WINDOWS
   /* X images of the image, corresponding to the above Pixmaps.
@@ -3737,8 +3745,8 @@ void prepare_image_for_display (struct frame *, struct image *);
 ptrdiff_t lookup_image (struct frame *, Lisp_Object, int);
 Lisp_Object image_spec_value (Lisp_Object, Lisp_Object, bool *);
 
-#if defined HAVE_X_WINDOWS || defined USE_CAIRO || defined HAVE_NS \
-  || defined HAVE_HAIKU || defined HAVE_ANDROID
+#if defined HAVE_X_WINDOWS || defined USE_CAIRO || defined USE_SKIA \
+  || defined HAVE_NS || defined HAVE_HAIKU || defined HAVE_ANDROID
 #define RGB_PIXEL_COLOR unsigned long
 #endif
 
