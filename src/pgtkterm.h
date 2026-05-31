@@ -40,12 +40,20 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include <cairo-svg.h>
 #endif
 
+# ifdef USE_SKIA
+#  include "skia/emacs_skia.h"
+# endif
+
 struct pgtk_bitmap_record
 {
   char *file;
   int refcount;
   int height, width, depth;
+# ifdef USE_SKIA
+  emacs_skia_image_t *skia_image;
+# else
   cairo_pattern_t *pattern;
+# endif
 };
 
 struct pgtk_device_t
@@ -412,12 +420,61 @@ struct pgtk_output
      Zero if not using an external tool bar or if tool bar is horizontal.  */
   int toolbar_left_width, toolbar_right_width;
 
-#ifdef USE_CAIRO
-  /* Cairo drawing contexts.  */
+#if defined (USE_CAIRO) || defined (USE_SKIA)
+  /* Cairo drawing contexts (also used for PDF/SVG export with Skia).  */
   cairo_t *cr_context, *cr_active;
   int cr_surface_desired_width, cr_surface_desired_height;
+#endif
+#ifdef USE_CAIRO
   /* Cairo surface for double buffering */
   cairo_surface_t *cr_surface_visible_bell;
+#endif
+#ifdef USE_SKIA
+  /* Skia drawing contexts.  */
+  emacs_skia_surface_t *skia_surface;
+  emacs_skia_canvas_t *skia_canvas;
+  emacs_skia_gl_context_t *skia_gl_context;
+  int skia_surface_desired_width, skia_surface_desired_height;
+  emacs_skia_paint_t *skia_paint; /* Reusable paint object */
+  /* Snapshot of the GL surface taken before a visible bell flash.
+     Used to restore the original content when the flash timer fires,
+     avoiding a full redisplay and preventing corruption from
+     concurrent drawing during the flash window.  */
+  emacs_skia_image_t *skia_image_pre_bell;
+  /* Skia GL rendering support.  We use a GtkDrawingArea with an
+     explicit GdkGLContext (created via gdk_window_create_gl_context)
+     instead of GtkGLArea.  Skia renders into our own FBO, and the
+     draw callback hands the FBO texture directly to
+     gdk_cairo_draw_from_gl for compositing — eliminating the extra
+     FBO copy that GtkGLArea's internal FBO would require.  */
+  GtkWidget *gl_drawing_area;
+  GdkGLContext *gdk_gl_context;
+  unsigned int gl_framebuffer;
+  unsigned int gl_texture;
+  /* Current GL texture/renderbuffer storage.  Keep this exact to the
+     active render size; extra retained capacity multiplies the memory
+     cost of frame-local GrDirectContexts.  */
+  int gl_texture_width, gl_texture_height;
+  int gl_render_width, gl_render_height;
+  unsigned int gl_resize_framebuffer;
+  unsigned int gl_resize_texture;
+  int gl_resize_texture_width, gl_resize_texture_height;
+  unsigned int gl_stencil;
+  /* Track when GL state needs reset - avoids unnecessary resetContext calls.  */
+  bool skia_gl_state_dirty;
+  /* Count consecutive GL make-current failures.  After several
+     failures, abandon the current GL objects and try to recreate them
+     from the still-realized drawing area instead of repeatedly logging
+     eglMakeCurrent failures and leaving the frame blank.  */
+  int gl_make_current_failures;
+  gint64 gl_context_recreate_after;
+  guint gl_context_recreate_source;
+  bool skia_gl_context_lost;
+  /* Count consecutive GL surface creation failures.  After
+     SKIA_MAX_SURFACE_CREATION_FAILURES consecutive failures, we stop
+     attempting surface creation to avoid flooding stderr.  Reset to 0
+     on successful creation or GL context re-realize.  */
+  int gl_surface_creation_failures;
 #endif
   struct atimer *atimer_visible_bell;
 
@@ -523,10 +580,57 @@ enum
   (! (FRAME_HAS_VERTICAL_SCROLL_BARS_ON_LEFT (f)) ? 0	\
    : FRAME_SCROLL_BAR_COLS (f))
 
+#if defined (USE_CAIRO) || defined (USE_SKIA)
 #define FRAME_CR_SURFACE_DESIRED_WIDTH(f)		\
   ((f)->output_data.pgtk->cr_surface_desired_width)
 #define FRAME_CR_SURFACE_DESIRED_HEIGHT(f) \
   ((f)->output_data.pgtk->cr_surface_desired_height)
+#endif
+
+#ifdef USE_SKIA
+# define FRAME_SKIA_SURFACE(f) ((f)->output_data.pgtk->skia_surface)
+# define FRAME_SKIA_CANVAS(f) ((f)->output_data.pgtk->skia_canvas)
+# define FRAME_SKIA_GL_CONTEXT(f) \
+    ((f)->output_data.pgtk->skia_gl_context)
+# define FRAME_SKIA_PAINT(f) ((f)->output_data.pgtk->skia_paint)
+# define FRAME_SKIA_SURFACE_DESIRED_WIDTH(f) \
+    ((f)->output_data.pgtk->skia_surface_desired_width)
+# define FRAME_SKIA_SURFACE_DESIRED_HEIGHT(f) \
+    ((f)->output_data.pgtk->skia_surface_desired_height)
+# define FRAME_GL_DRAWING_AREA(f) ((f)->output_data.pgtk->gl_drawing_area)
+# define FRAME_GDK_GL_CONTEXT(f) ((f)->output_data.pgtk->gdk_gl_context)
+# define FRAME_GL_FRAMEBUFFER(f) ((f)->output_data.pgtk->gl_framebuffer)
+# define FRAME_GL_TEXTURE(f) ((f)->output_data.pgtk->gl_texture)
+# define FRAME_GL_TEXTURE_WIDTH(f) ((f)->output_data.pgtk->gl_texture_width)
+# define FRAME_GL_TEXTURE_HEIGHT(f) ((f)->output_data.pgtk->gl_texture_height)
+# define FRAME_GL_RENDER_WIDTH(f) ((f)->output_data.pgtk->gl_render_width)
+# define FRAME_GL_RENDER_HEIGHT(f) ((f)->output_data.pgtk->gl_render_height)
+# define FRAME_GL_RESIZE_FRAMEBUFFER(f) \
+    ((f)->output_data.pgtk->gl_resize_framebuffer)
+# define FRAME_GL_RESIZE_TEXTURE(f) ((f)->output_data.pgtk->gl_resize_texture)
+# define FRAME_GL_RESIZE_TEXTURE_WIDTH(f) \
+    ((f)->output_data.pgtk->gl_resize_texture_width)
+# define FRAME_GL_RESIZE_TEXTURE_HEIGHT(f) \
+    ((f)->output_data.pgtk->gl_resize_texture_height)
+# define FRAME_GL_STENCIL(f) ((f)->output_data.pgtk->gl_stencil)
+# define FRAME_SKIA_GL_STATE_DIRTY(f) ((f)->output_data.pgtk->skia_gl_state_dirty)
+# define FRAME_GL_MAKE_CURRENT_FAILURES(f) \
+    ((f)->output_data.pgtk->gl_make_current_failures)
+# define FRAME_GL_CONTEXT_RECREATE_AFTER(f) \
+    ((f)->output_data.pgtk->gl_context_recreate_after)
+# define FRAME_GL_CONTEXT_RECREATE_SOURCE(f) \
+    ((f)->output_data.pgtk->gl_context_recreate_source)
+# define FRAME_SKIA_GL_CONTEXT_LOST(f) \
+    ((f)->output_data.pgtk->skia_gl_context_lost)
+# define FRAME_GL_SURFACE_CREATION_FAILURES(f) \
+    ((f)->output_data.pgtk->gl_surface_creation_failures)
+/* Stop attempting GL make-current/surface creation after this many
+   consecutive failures.  Prevents flooding stderr with identical
+   error messages when the GL context is permanently broken.  */
+# define SKIA_MAX_GL_MAKE_CURRENT_FAILURES 3
+# define SKIA_MAX_SURFACE_CREATION_FAILURES 3
+
+#endif
 
 
 /* If a struct input_event has a kind which is SELECTION_REQUEST_EVENT
@@ -607,7 +711,9 @@ extern void pgtk_set_no_focus_on_map (struct frame *, Lisp_Object, Lisp_Object);
 extern void pgtk_set_no_accept_focus (struct frame *, Lisp_Object, Lisp_Object);
 extern void pgtk_set_z_group (struct frame *, Lisp_Object, Lisp_Object);
 
-/* Cairo related functions implemented in pgtkterm.c */
+#if defined (USE_CAIRO) || defined (USE_SKIA)
+/* Cairo related functions implemented in pgtkterm.c
+   (also needed as bridge for Skia rendering to GTK).  */
 extern void pgtk_cr_update_surface_desired_size (struct frame *, int, int, bool);
 extern cairo_t *pgtk_begin_cr_clip (struct frame *);
 extern void pgtk_end_cr_clip (struct frame *);
@@ -617,6 +723,22 @@ extern void pgtk_set_cr_source_with_color (struct frame *, unsigned long, bool);
 extern void pgtk_cr_draw_frame (cairo_t *, struct frame *);
 extern void pgtk_cr_destroy_frame_context (struct frame *);
 extern Lisp_Object pgtk_cr_export_frames (Lisp_Object , cairo_surface_type_t);
+#endif
+
+#ifdef USE_SKIA
+/* Skia related functions implemented in pgtkterm.c */
+extern void pgtk_skia_update_surface_desired_size (struct frame *, int, int, bool);
+extern emacs_skia_canvas_t *pgtk_begin_skia_clip (struct frame *);
+extern void pgtk_end_skia_clip (struct frame *);
+extern void pgtk_skia_set_paint_foreground (struct frame *, Emacs_GC *);
+extern void pgtk_skia_set_paint_background (struct frame *, Emacs_GC *);
+extern void pgtk_skia_set_paint_color (struct frame *, unsigned long, bool);
+extern void pgtk_skia_set_glyph_string_clipping (struct glyph_string *,
+						 emacs_skia_canvas_t *);
+extern void pgtk_skia_draw_frame (struct frame *);
+extern Lisp_Object pgtk_skia_export_frames (Lisp_Object frames, Lisp_Object type);
+extern void pgtk_skia_destroy_frame_context (struct frame *);
+#endif
 
 /* Defined in pgtkmenu.c */
 extern Lisp_Object pgtk_popup_dialog (struct frame *, Lisp_Object, Lisp_Object);

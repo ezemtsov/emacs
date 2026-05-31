@@ -439,6 +439,8 @@ faster when running over X connections with high latency, it is likely
 to crash when a new frame is created on a display connection opened
 after a display connection is closed.
 
+Use --with-skia to compile PGTK Emacs with Skia drawing.
+
 Use --with-modules to build Emacs with support for dynamic modules.
 This needs a C compiler that supports '__attribute__ ((cleanup (...)))',
 as in GCC 3.4 and later.

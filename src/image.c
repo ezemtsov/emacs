@@ -15,7 +15,7 @@ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 GNU General Public License for more details.
 
 You should have received a copy of the GNU General Public License
-along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
+along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>. */
 
 #include <config.h>
 
@@ -33,73 +33,86 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 
 #include <setjmp.h>
 
-#include <math.h>
-#include <stdint.h>
 #include <c-ctype.h>
 #include <flexmember.h>
+#include <math.h>
+#include <stdint.h>
 
+#include <epaths.h>
 #include "lisp.h"
-#include "frame.h"
-#include "process.h"
-#include "window.h"
-#include "buffer.h"
-#include "dispextern.h"
 #include "blockinput.h"
+#include "buffer.h"
+#include "coding.h"
+#include "dispextern.h"
+#include "font.h"
+#include "frame.h"
+#include "pdumper.h"
+#include "process.h"
 #include "sysstdio.h"
 #include "systime.h"
-#include <epaths.h>
-#include "coding.h"
 #include "termhooks.h"
-#include "font.h"
+#include "window.h"
 
 #ifdef HAVE_SYS_STAT_H
-#include <sys/stat.h>
+# include <sys/stat.h>
 #endif /* HAVE_SYS_STAT_H */
 
 #ifdef HAVE_SYS_TYPES_H
-#include <sys/types.h>
+# include <sys/types.h>
 #endif /* HAVE_SYS_TYPES_H */
 
 #ifdef HAVE_WINDOW_SYSTEM
-#include TERM_HEADER
+# include TERM_HEADER
 #endif /* HAVE_WINDOW_SYSTEM */
+
+/* Work around GCC bug 54561.  */
+#if GNUC_PREREQ(4, 3, 0)
+# pragma GCC diagnostic ignored "-Wclobbered"
+#endif
+
+#ifdef USE_SKIA
+# include "skia/emacs_skia.h"
+#endif
 
 #ifdef HAVE_X_WINDOWS
 typedef struct x_bitmap_record Bitmap_Record;
-#ifndef USE_CAIRO
-#define GET_PIXEL(ximg, x, y) XGetPixel (ximg, x, y)
-#define PUT_PIXEL XPutPixel
-#define NO_PIXMAP None
+# ifndef USE_CAIRO
+#  define GET_PIXEL(ximg, x, y) XGetPixel (ximg, x, y)
+#  define PUT_PIXEL XPutPixel
+#  define NO_PIXMAP None
 
-#define PIX_MASK_RETAIN	0
-#define PIX_MASK_DRAW	1
-#endif	/* !USE_CAIRO */
-#endif /* HAVE_X_WINDOWS */
+#  define PIX_MASK_RETAIN 0
+#  define PIX_MASK_DRAW 1
+# endif /* !USE_CAIRO */
+#endif	/* HAVE_X_WINDOWS */
 
-#if defined(USE_CAIRO) || defined(HAVE_NS)
-#define RGB_TO_ULONG(r, g, b) (((r) << 16) | ((g) << 8) | (b))
-#ifndef HAVE_NS
-#define ARGB_TO_ULONG(a, r, g, b) (((a) << 24) | ((r) << 16) | ((g) << 8) | (b))
+#if defined(USE_CAIRO) || defined(USE_SKIA) || defined(HAVE_NS)
+# define RGB_TO_ULONG(r, g, b) (((r) << 16) | ((g) << 8) | (b))
+# if defined(USE_CAIRO) && !defined(HAVE_NS)
+#  define ARGB_TO_ULONG(a, r, g, b) \
+    (((a) << 24) | ((r) << 16) | ((g) << 8) | (b))
+# endif
+# define RED_FROM_ULONG(color) (((color) >> 16) & 0xff)
+# define GREEN_FROM_ULONG(color) (((color) >> 8) & 0xff)
+# define BLUE_FROM_ULONG(color) ((color) & 0xff)
+# define RED16_FROM_ULONG(color) (RED_FROM_ULONG (color) * 0x101)
+# define GREEN16_FROM_ULONG(color) (GREEN_FROM_ULONG (color) * 0x101)
+# define BLUE16_FROM_ULONG(color) (BLUE_FROM_ULONG (color) * 0x101)
 #endif
-#define RED_FROM_ULONG(color)	(((color) >> 16) & 0xff)
-#define GREEN_FROM_ULONG(color)	(((color) >> 8) & 0xff)
-#define BLUE_FROM_ULONG(color)	((color) & 0xff)
-#define RED16_FROM_ULONG(color)		(RED_FROM_ULONG (color) * 0x101)
-#define GREEN16_FROM_ULONG(color)	(GREEN_FROM_ULONG (color) * 0x101)
-#define BLUE16_FROM_ULONG(color)	(BLUE_FROM_ULONG (color) * 0x101)
-#endif
 
-#ifdef USE_CAIRO
-#define GET_PIXEL image_pix_context_get_pixel
-#define PUT_PIXEL image_pix_container_put_pixel
-#define NO_PIXMAP 0
+#if defined(USE_CAIRO) || defined(USE_SKIA)
+# define GET_PIXEL image_pix_context_get_pixel
+# define PUT_PIXEL image_pix_container_put_pixel
+# define NO_PIXMAP 0
 
-#define PIX_MASK_RETAIN	0
-#define PIX_MASK_DRAW	255
+# define PIX_MASK_RETAIN 0
+# define PIX_MASK_DRAW 255
 
-static unsigned long image_alloc_image_color (struct frame *, struct image *,
-					      Lisp_Object, unsigned long);
-#endif	/* USE_CAIRO */
+static unsigned long image_alloc_image_color (struct frame *,
+					      struct image *,
+					      Lisp_Object,
+					      unsigned long);
+#endif /* USE_CAIRO || USE_SKIA */
 
 #if defined HAVE_PGTK && defined HAVE_IMAGEMAGICK
 /* In pgtk, we don't want to create scaled image.  If we create scaled
@@ -112,37 +125,38 @@ static unsigned long image_alloc_image_color (struct frame *, struct image *,
 
 #ifdef HAVE_NTGUI
 
-/* We need (or want) w32.h only when we're _not_ compiling for Cygwin.  */
-#ifdef WINDOWSNT
-# include "w32common.h"
-# include "w32.h"
-#endif
+/* We need (or want) w32.h only when we're _not_ compiling for Cygwin.
+ */
+# ifdef WINDOWSNT
+#  include "w32.h"
+#  include "w32common.h"
+# endif
 
 typedef struct w32_bitmap_record Bitmap_Record;
-#define GET_PIXEL(ximg, x, y) GetPixel (ximg, x, y)
-#define PUT_PIXEL XPutPixel
-#define NO_PIXMAP 0
+# define GET_PIXEL(ximg, x, y) GetPixel (ximg, x, y)
+# define PUT_PIXEL XPutPixel
+# define NO_PIXMAP 0
 
-#define PIX_MASK_RETAIN	0
-#define PIX_MASK_DRAW	1
+# define PIX_MASK_RETAIN 0
+# define PIX_MASK_DRAW 1
 
-#define XBM_BIT_SHUFFLE(b) (~(b))
+# define XBM_BIT_SHUFFLE(b) (~(b))
 
 #else
 
-#define XBM_BIT_SHUFFLE(b) (b)
+# define XBM_BIT_SHUFFLE(b) (b)
 
 #endif /* HAVE_NTGUI */
 
 #ifdef HAVE_NS
 typedef struct ns_bitmap_record Bitmap_Record;
 
-#define GET_PIXEL(ximg, x, y) XGetPixel (ximg, x, y)
-#define PUT_PIXEL XPutPixel
-#define NO_PIXMAP 0
+# define GET_PIXEL(ximg, x, y) XGetPixel (ximg, x, y)
+# define PUT_PIXEL XPutPixel
+# define NO_PIXMAP 0
 
-#define PIX_MASK_RETAIN	0
-#define PIX_MASK_DRAW	1
+# define PIX_MASK_RETAIN 0
+# define PIX_MASK_DRAW 1
 
 #endif /* HAVE_NS */
 
@@ -150,70 +164,73 @@ typedef struct ns_bitmap_record Bitmap_Record;
 typedef struct pgtk_bitmap_record Bitmap_Record;
 #endif /* HAVE_PGTK */
 
-#if (defined HAVE_X_WINDOWS \
-     && ! (defined HAVE_NTGUI || defined USE_CAIRO || defined HAVE_NS))
+#if (defined HAVE_X_WINDOWS                       \
+     && !(defined HAVE_NTGUI || defined USE_CAIRO \
+	  || defined HAVE_NS))
 /* W32_TODO : Color tables on W32.  */
 # define COLOR_TABLE_SUPPORT 1
 #endif
 
 #ifdef HAVE_HAIKU
-#include "haiku_support.h"
+# include "haiku_support.h"
 typedef struct haiku_bitmap_record Bitmap_Record;
 
-#define GET_PIXEL(ximg, x, y) haiku_get_pixel (ximg, x, y)
-#define PUT_PIXEL haiku_put_pixel
-#define NO_PIXMAP 0
+# define GET_PIXEL(ximg, x, y) haiku_get_pixel (ximg, x, y)
+# define PUT_PIXEL haiku_put_pixel
+# define NO_PIXMAP 0
 
-#define PIX_MASK_RETAIN	0
-#define PIX_MASK_DRAW	1
+# define PIX_MASK_RETAIN 0
+# define PIX_MASK_DRAW 1
 
-#define RGB_TO_ULONG(r, g, b) (((r) << 16) | ((g) << 8) | (b))
-#define RED_FROM_ULONG(color)	(((color) >> 16) & 0xff)
-#define GREEN_FROM_ULONG(color)	(((color) >> 8) & 0xff)
-#define BLUE_FROM_ULONG(color)	((color) & 0xff)
-#define RED16_FROM_ULONG(color)		(RED_FROM_ULONG (color) * 0x101)
-#define GREEN16_FROM_ULONG(color)	(GREEN_FROM_ULONG (color) * 0x101)
-#define BLUE16_FROM_ULONG(color)	(BLUE_FROM_ULONG (color) * 0x101)
+# define RGB_TO_ULONG(r, g, b) (((r) << 16) | ((g) << 8) | (b))
+# define RED_FROM_ULONG(color) (((color) >> 16) & 0xff)
+# define GREEN_FROM_ULONG(color) (((color) >> 8) & 0xff)
+# define BLUE_FROM_ULONG(color) ((color) & 0xff)
+# define RED16_FROM_ULONG(color) (RED_FROM_ULONG (color) * 0x101)
+# define GREEN16_FROM_ULONG(color) (GREEN_FROM_ULONG (color) * 0x101)
+# define BLUE16_FROM_ULONG(color) (BLUE_FROM_ULONG (color) * 0x101)
 
 #endif
 
 #ifdef HAVE_ANDROID
-#include "androidterm.h"
+# include "androidterm.h"
 
 typedef struct android_bitmap_record Bitmap_Record;
 
 typedef struct android_image XImage;
 typedef android_pixmap Pixmap;
 
-#define GET_PIXEL(ximg, x, y) 		android_get_pixel (ximg, x, y)
-#define PUT_PIXEL(ximg, x, y, pixel)    android_put_pixel (ximg, x, y, pixel)
-#define NO_PIXMAP			0
+# define GET_PIXEL(ximg, x, y) android_get_pixel (ximg, x, y)
+# define PUT_PIXEL(ximg, x, y, pixel) \
+   android_put_pixel (ximg, x, y, pixel)
+# define NO_PIXMAP 0
 
-#define PIX_MASK_RETAIN	0
-#define PIX_MASK_DRAW	1
+# define PIX_MASK_RETAIN 0
+# define PIX_MASK_DRAW 1
 
-#define RGB_TO_ULONG(r, g, b) (((r) << 16) | ((g) << 8) | (b))
-#define RED_FROM_ULONG(color)	(((color) >> 16) & 0xff)
-#define GREEN_FROM_ULONG(color)	(((color) >> 8) & 0xff)
-#define BLUE_FROM_ULONG(color)	((color) & 0xff)
-#define RED16_FROM_ULONG(color)		(RED_FROM_ULONG (color) * 0x101)
-#define GREEN16_FROM_ULONG(color)	(GREEN_FROM_ULONG (color) * 0x101)
-#define BLUE16_FROM_ULONG(color)	(BLUE_FROM_ULONG (color) * 0x101)
+# define RGB_TO_ULONG(r, g, b) (((r) << 16) | ((g) << 8) | (b))
+# define RED_FROM_ULONG(color) (((color) >> 16) & 0xff)
+# define GREEN_FROM_ULONG(color) (((color) >> 8) & 0xff)
+# define BLUE_FROM_ULONG(color) ((color) & 0xff)
+# define RED16_FROM_ULONG(color) (RED_FROM_ULONG (color) * 0x101)
+# define GREEN16_FROM_ULONG(color) (GREEN_FROM_ULONG (color) * 0x101)
+# define BLUE16_FROM_ULONG(color) (BLUE_FROM_ULONG (color) * 0x101)
 
 /* DPYINFO->n_planes is unsuitable for this file, because it accepts
    values that may not be supported for pixmap creation.  */
-#define n_planes n_image_planes
+# define n_planes n_image_planes
 #endif
 
 static void image_disable_image (struct frame *, struct image *);
-static void image_edge_detection (struct frame *, struct image *, Lisp_Object,
-                                  Lisp_Object);
+static void image_edge_detection (struct frame *, struct image *,
+				  Lisp_Object, Lisp_Object);
 
 static double image_compute_scale (struct frame *f, Lisp_Object spec,
 				   struct image *img);
 
 static void init_color_table (void);
-static unsigned long lookup_rgb_color (struct frame *f, int r, int g, int b);
+static unsigned long lookup_rgb_color (struct frame *f, int r, int g,
+				       int b);
 #ifdef COLOR_TABLE_SUPPORT
 static void free_color_table (void);
 static unsigned long *colors_in_color_table (int *n);
@@ -224,11 +241,11 @@ static HBITMAP w32_create_pixmap_from_bitmap_data (int, int, char *);
 
 #endif
 
-#if defined (HAVE_WEBP) || defined (HAVE_GIF)
+#if defined(HAVE_WEBP) || defined(HAVE_GIF)
 static void anim_prune_animation_cache (Lisp_Object);
 #endif
 
-#ifdef USE_CAIRO
+#if defined(USE_CAIRO) || defined(USE_SKIA)
 
 static Emacs_Pix_Container
 image_create_pix_container (unsigned int width, unsigned int height,
@@ -240,85 +257,133 @@ image_create_pix_container (unsigned int width, unsigned int height,
   pimg->width = width;
   pimg->height = height;
   pimg->bits_per_pixel = depth == 1 ? 8 : 32;
-  pimg->bytes_per_line = cairo_format_stride_for_width ((depth == 1
-							 ? CAIRO_FORMAT_A8
-							 : CAIRO_FORMAT_RGB24),
-							width);
+# ifdef USE_CAIRO
+  pimg->bytes_per_line
+    = cairo_format_stride_for_width ((depth == 1
+					? CAIRO_FORMAT_A8
+					: CAIRO_FORMAT_RGB24),
+				     width);
+# elif defined(USE_SKIA)
+  unsigned int bytes_per_pixel = depth == 1 ? 1 : 4;
+  if (width > (INT_MAX - 3) / bytes_per_pixel)
+    {
+      xfree (pimg);
+      return NULL;
+    }
+  pimg->bytes_per_line = (width * bytes_per_pixel + 3) & ~3;
+# endif
   pimg->data = xmalloc (pimg->bytes_per_line * height);
 
   return pimg;
 }
 
 static void
-image_pix_container_put_pixel (Emacs_Pix_Container image,
-			       int x, int y, unsigned long pixel)
+image_pix_container_put_pixel (Emacs_Pix_Container image, int x,
+			       int y, unsigned long pixel)
 {
   if (image->bits_per_pixel == 32)
-    ((uint32_t *)(image->data + y * image->bytes_per_line))[x] = pixel;
+    ((uint32_t *) (image->data + y * image->bytes_per_line))[x]
+      = pixel;
   else
-    ((uint8_t *)(image->data + y * image->bytes_per_line))[x] = pixel;
+    ((uint8_t *) (image->data + y * image->bytes_per_line))[x]
+      = pixel;
 }
 
 static unsigned long
 image_pix_context_get_pixel (Emacs_Pix_Context image, int x, int y)
 {
   if (image->bits_per_pixel == 32)
-    return ((uint32_t *)(image->data + y * image->bytes_per_line))[x];
+    return (
+      (uint32_t *) (image->data + y * image->bytes_per_line))[x];
   else
-    return ((uint8_t *)(image->data + y * image->bytes_per_line))[x];
+    return ((uint8_t *) (image->data + y * image->bytes_per_line))[x];
 }
 
-static Emacs_Pix_Container
-image_pix_container_create_from_bitmap_data (char *data, unsigned int width,
-					     unsigned int height,
-					     unsigned long fg,
-					     unsigned long bg)
+static bool
+image_argb_pixels_prepare (unsigned char *data, int width, int height,
+			   int stride, Emacs_Pix_Context mask,
+			   bool opaque_p)
 {
-  Emacs_Pix_Container pimg = image_create_pix_container (width, height, 0);
+  if (!data || width <= 0 || height <= 0 || stride <= 0
+      || (size_t) stride < (size_t) width * sizeof (uint32_t))
+    return false;
+
+  if (mask
+      && (!mask->data || mask->bits_per_pixel != 8
+	  || mask->width < width || mask->height < height
+	  || mask->bytes_per_line < width))
+    return false;
+
+  for (int y = 0; y < height; y++)
+    {
+      uint32_t *row = (uint32_t *) (data + y * stride);
+
+      if (mask)
+	{
+	  for (int x = 0; x < width; x++)
+	    {
+	      unsigned long color = row[x];
+	      unsigned long alpha = GET_PIXEL (mask, x, y);
+	      int r = (RED_FROM_ULONG (color) * alpha + 0x7f) / 0xff;
+	      int g = (GREEN_FROM_ULONG (color) * alpha + 0x7f) / 0xff;
+	      int b = (BLUE_FROM_ULONG (color) * alpha + 0x7f) / 0xff;
+	      row[x] = ARGB_TO_ULONG (alpha, r, g, b);
+	    }
+	}
+      else if (opaque_p)
+	for (int x = 0; x < width; x++)
+	  row[x] |= 0xFF000000;
+    }
+
+  return true;
+}
+
+# ifdef USE_CAIRO
+static Emacs_Pix_Container
+image_pix_container_create_from_bitmap_data (
+  struct frame *f, char *data, unsigned int width,
+  unsigned int height, unsigned long fg, unsigned long bg)
+{
+  Emacs_Pix_Container pimg
+    = image_create_pix_container (width, height, 0);
   int bytes_per_line = (width + (CHAR_BIT - 1)) / CHAR_BIT;
 
   for (int y = 0; y < height; y++)
     {
       for (int x = 0; x < width; x++)
 	PUT_PIXEL (pimg, x, y,
-		   (data[x / CHAR_BIT] >> (x % CHAR_BIT)) & 1 ? fg : bg);
+		   (data[x / CHAR_BIT] >> (x % CHAR_BIT)) & 1 ? fg
+							      : bg);
       data += bytes_per_line;
     }
 
   return pimg;
 }
-
 static cairo_surface_t *
 cr_create_surface_from_pix_containers (Emacs_Pix_Container pimg,
 				       Emacs_Pix_Container mask)
 {
   cairo_surface_t *surface;
 
+  if (!pimg || !pimg->data || pimg->bits_per_pixel != 32
+      || !image_argb_pixels_prepare ((unsigned char *) pimg->data,
+				     pimg->width, pimg->height,
+				     pimg->bytes_per_line, mask, false))
+    return NULL;
+
   if (mask)
     {
-      int x, y;
-
-      for (y = 0; y < pimg->height; y++)
-	for (x = 0; x < pimg->width; x++)
-	  {
-	    unsigned long color, alpha;
-	    int r, g, b;
-
-	    color = GET_PIXEL (pimg, x, y);
-	    alpha = GET_PIXEL (mask, x, y);
-	    r = (RED_FROM_ULONG (color) * alpha + 0x7f) / 0xff;
-	    g = (GREEN_FROM_ULONG (color) * alpha + 0x7f) / 0xff;
-	    b = (BLUE_FROM_ULONG (color) * alpha + 0x7f) / 0xff;
-	    PUT_PIXEL (pimg, x, y, ARGB_TO_ULONG (alpha, r, g, b));
-	  }
       xfree (mask->data);
       mask->data = NULL;
     }
-  surface = cairo_image_surface_create_for_data ((unsigned char *) pimg->data,
-						 (mask ? CAIRO_FORMAT_ARGB32
-						  : CAIRO_FORMAT_RGB24),
-						 pimg->width, pimg->height,
-						 pimg->bytes_per_line);
+  surface
+    = cairo_image_surface_create_for_data ((unsigned char *)
+					     pimg->data,
+					   (mask
+					      ? CAIRO_FORMAT_ARGB32
+					      : CAIRO_FORMAT_RGB24),
+					   pimg->width, pimg->height,
+					   pimg->bytes_per_line);
   static const cairo_user_data_key_t key;
   cairo_surface_set_user_data (surface, &key, pimg->data, xfree);
   pimg->data = NULL;
@@ -330,8 +395,8 @@ static void
 cr_put_image_to_cr_data (struct image *img)
 {
   cairo_pattern_t *pattern = NULL;
-  cairo_surface_t *surface = cr_create_surface_from_pix_containers (img->pixmap,
-								    img->mask);
+  cairo_surface_t *surface
+    = cr_create_surface_from_pix_containers (img->pixmap, img->mask);
   if (surface)
     {
       pattern = cairo_pattern_create_for_surface (surface);
@@ -340,8 +405,9 @@ cr_put_image_to_cr_data (struct image *img)
 	  cairo_matrix_t matrix;
 	  cairo_pattern_get_matrix (img->cr_data, &matrix);
 	  cairo_pattern_set_matrix (pattern, &matrix);
-          cairo_pattern_set_filter
-            (pattern, cairo_pattern_get_filter (img->cr_data));
+	  cairo_pattern_set_filter (pattern,
+				    cairo_pattern_get_filter (
+				      img->cr_data));
 	  cairo_pattern_destroy (img->cr_data);
 	}
       cairo_surface_destroy (surface);
@@ -350,7 +416,62 @@ cr_put_image_to_cr_data (struct image *img)
   img->cr_data = pattern;
 }
 
-#endif	/* USE_CAIRO */
+# endif /* USE_CAIRO */
+
+#endif /* USE_CAIRO || USE_SKIA */
+
+#ifdef USE_SKIA
+/* Create a Skia image from pixel containers.
+   This converts the pixel data into a Skia image for rendering.  */
+static void
+skia_put_image_to_skia_data (struct image *img)
+{
+  if (img->pixmap && img->pixmap->data)
+    {
+      int width = img->pixmap->width;
+      int height = img->pixmap->height;
+      int stride = img->pixmap->bytes_per_line;
+      unsigned char *data = (unsigned char *) img->pixmap->data;
+
+      if (width <= 0 || height <= 0 || stride <= 0)
+	{
+	  img->load_failed_p = 1;
+	  return;
+	}
+      if (img->pixmap->bits_per_pixel != 32)
+	{
+	  img->load_failed_p = 1;
+	  return;
+	}
+      /* Create a copy of the data since Skia needs to own it.
+	 For Skia, we create a copy with premultiplied alpha.  */
+      ptrdiff_t data_size;
+      if (ckd_mul (&data_size, (ptrdiff_t) stride, (ptrdiff_t) height))
+	{
+	  img->load_failed_p = 1;
+	  return;
+	}
+      unsigned char *data_copy = xmalloc (data_size);
+      memcpy (data_copy, data, data_size);
+
+      Emacs_Pix_Context mask = img->mask && img->mask->data ? img->mask : NULL;
+      if (!image_argb_pixels_prepare (data_copy, width, height, stride,
+				      mask, true))
+	{
+	  xfree (data_copy);
+	  img->load_failed_p = 1;
+	  return;
+	}
+
+      img->skia_data
+	= emacs_skia_image_create_from_bgra_pixels (width, height,
+						    data_copy, stride,
+						    mask != NULL);
+      if (!img->skia_data)
+	img->load_failed_p = 1;
+    }
+}
+#endif /* USE_SKIA */
 
 #ifdef HAVE_NS
 /* Use with images created by ns_image_for_XPM.  */
@@ -363,7 +484,8 @@ XGetPixel (Emacs_Pix_Container image, int x, int y)
 /* Use with images created by ns_image_for_XPM; alpha set to 1;
    pixel is assumed to be in RGB form.  */
 static void
-XPutPixel (Emacs_Pix_Container image, int x, int y, unsigned long pixel)
+XPutPixel (Emacs_Pix_Container image, int x, int y,
+	   unsigned long pixel)
 {
   ns_put_pixel (image, x, y, pixel);
 }
@@ -395,7 +517,7 @@ x_bitmap_width (struct frame *f, ptrdiff_t id)
   return FRAME_DISPLAY_INFO (f)->bitmaps[id - 1].width;
 }
 
-#ifdef USE_CAIRO
+# ifdef USE_CAIRO
 cairo_pattern_t *
 x_bitmap_stipple (struct frame *f, Pixmap pixmap)
 {
@@ -410,10 +532,9 @@ x_bitmap_stipple (struct frame *f, Pixmap pixmap)
 	  if (bm->stipple == NULL)
 	    {
 	      cairo_surface_t *surface
-		= cairo_xlib_surface_create_for_bitmap (FRAME_X_DISPLAY (f),
-							pixmap,
-							FRAME_X_SCREEN (f),
-							bm->width, bm->height);
+		= cairo_xlib_surface_create_for_bitmap (
+		  FRAME_X_DISPLAY (f), pixmap, FRAME_X_SCREEN (f),
+		  bm->width, bm->height);
 	      cairo_pattern_t *pattern
 		= cairo_pattern_create_for_surface (surface);
 	      cairo_surface_destroy (surface);
@@ -428,10 +549,11 @@ x_bitmap_stipple (struct frame *f, Pixmap pixmap)
   return NULL;
 }
 
-#endif	/* USE_CAIRO */
+# endif /* USE_CAIRO */
 #endif
 
-#if defined (HAVE_X_WINDOWS) || defined (HAVE_NTGUI) || defined (HAVE_ANDROID)
+#if defined(HAVE_X_WINDOWS) || defined(HAVE_NTGUI) \
+  || defined(HAVE_ANDROID)
 ptrdiff_t
 image_bitmap_pixmap (struct frame *f, ptrdiff_t id)
 {
@@ -463,13 +585,14 @@ image_allocate_bitmap_record (struct frame *f)
     if (dpyinfo->bitmaps[i].refcount == 0)
       return i + 1;
 
-  dpyinfo->bitmaps =
-    xpalloc (dpyinfo->bitmaps, &dpyinfo->bitmaps_size,
-	     10, -1, sizeof *dpyinfo->bitmaps);
+  dpyinfo->bitmaps
+    = xpalloc (dpyinfo->bitmaps, &dpyinfo->bitmaps_size, 10, -1,
+	       sizeof *dpyinfo->bitmaps);
   return ++dpyinfo->bitmaps_last;
 }
 
-/* Add one reference to the reference count of the bitmap with id ID.  */
+/* Add one reference to the reference count of the bitmap with id ID.
+ */
 
 void
 image_reference_bitmap (struct frame *f, ptrdiff_t id)
@@ -477,7 +600,7 @@ image_reference_bitmap (struct frame *f, ptrdiff_t id)
   ++FRAME_DISPLAY_INFO (f)->bitmaps[id - 1].refcount;
 }
 
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK && defined USE_CAIRO
 
 /* Create a Cairo pattern from the bitmap BITS, which should be WIDTH
    and HEIGHT in size.  BITS's fill order is LSB first, meaning that
@@ -491,45 +614,37 @@ image_bitmap_to_cr_pattern (char *bits, int width, int height)
   unsigned char *data;
   int stride;
   cairo_pattern_t *pattern;
-#ifdef WORDS_BIGENDIAN
+# ifdef WORDS_BIGENDIAN
   int x;
   static const unsigned char table[] = {
-    0x00, 0x80, 0x40, 0xc0, 0x20, 0xa0, 0x60, 0xe0,
-    0x10, 0x90, 0x50, 0xd0, 0x30, 0xb0, 0x70, 0xf0,
-    0x08, 0x88, 0x48, 0xc8, 0x28, 0xa8, 0x68, 0xe8,
-    0x18, 0x98, 0x58, 0xd8, 0x38, 0xb8, 0x78, 0xf8,
-    0x04, 0x84, 0x44, 0xc4, 0x24, 0xa4, 0x64, 0xe4,
-    0x14, 0x94, 0x54, 0xd4, 0x34, 0xb4, 0x74, 0xf4,
-    0x0c, 0x8c, 0x4c, 0xcc, 0x2c, 0xac, 0x6c, 0xec,
-    0x1c, 0x9c, 0x5c, 0xdc, 0x3c, 0xbc, 0x7c, 0xfc,
-    0x02, 0x82, 0x42, 0xc2, 0x22, 0xa2, 0x62, 0xe2,
-    0x12, 0x92, 0x52, 0xd2, 0x32, 0xb2, 0x72, 0xf2,
-    0x0a, 0x8a, 0x4a, 0xca, 0x2a, 0xaa, 0x6a, 0xea,
-    0x1a, 0x9a, 0x5a, 0xda, 0x3a, 0xba, 0x7a, 0xfa,
-    0x06, 0x86, 0x46, 0xc6, 0x26, 0xa6, 0x66, 0xe6,
-    0x16, 0x96, 0x56, 0xd6, 0x36, 0xb6, 0x76, 0xf6,
-    0x0e, 0x8e, 0x4e, 0xce, 0x2e, 0xae, 0x6e, 0xee,
-    0x1e, 0x9e, 0x5e, 0xde, 0x3e, 0xbe, 0x7e, 0xfe,
-    0x01, 0x81, 0x41, 0xc1, 0x21, 0xa1, 0x61, 0xe1,
-    0x11, 0x91, 0x51, 0xd1, 0x31, 0xb1, 0x71, 0xf1,
-    0x09, 0x89, 0x49, 0xc9, 0x29, 0xa9, 0x69, 0xe9,
-    0x19, 0x99, 0x59, 0xd9, 0x39, 0xb9, 0x79, 0xf9,
-    0x05, 0x85, 0x45, 0xc5, 0x25, 0xa5, 0x65, 0xe5,
-    0x15, 0x95, 0x55, 0xd5, 0x35, 0xb5, 0x75, 0xf5,
-    0x0d, 0x8d, 0x4d, 0xcd, 0x2d, 0xad, 0x6d, 0xed,
-    0x1d, 0x9d, 0x5d, 0xdd, 0x3d, 0xbd, 0x7d, 0xfd,
-    0x03, 0x83, 0x43, 0xc3, 0x23, 0xa3, 0x63, 0xe3,
-    0x13, 0x93, 0x53, 0xd3, 0x33, 0xb3, 0x73, 0xf3,
-    0x0b, 0x8b, 0x4b, 0xcb, 0x2b, 0xab, 0x6b, 0xeb,
-    0x1b, 0x9b, 0x5b, 0xdb, 0x3b, 0xbb, 0x7b, 0xfb,
-    0x07, 0x87, 0x47, 0xc7, 0x27, 0xa7, 0x67, 0xe7,
-    0x17, 0x97, 0x57, 0xd7, 0x37, 0xb7, 0x77, 0xf7,
-    0x0f, 0x8f, 0x4f, 0xcf, 0x2f, 0xaf, 0x6f, 0xef,
+    0x00, 0x80, 0x40, 0xc0, 0x20, 0xa0, 0x60, 0xe0, 0x10, 0x90, 0x50,
+    0xd0, 0x30, 0xb0, 0x70, 0xf0, 0x08, 0x88, 0x48, 0xc8, 0x28, 0xa8,
+    0x68, 0xe8, 0x18, 0x98, 0x58, 0xd8, 0x38, 0xb8, 0x78, 0xf8, 0x04,
+    0x84, 0x44, 0xc4, 0x24, 0xa4, 0x64, 0xe4, 0x14, 0x94, 0x54, 0xd4,
+    0x34, 0xb4, 0x74, 0xf4, 0x0c, 0x8c, 0x4c, 0xcc, 0x2c, 0xac, 0x6c,
+    0xec, 0x1c, 0x9c, 0x5c, 0xdc, 0x3c, 0xbc, 0x7c, 0xfc, 0x02, 0x82,
+    0x42, 0xc2, 0x22, 0xa2, 0x62, 0xe2, 0x12, 0x92, 0x52, 0xd2, 0x32,
+    0xb2, 0x72, 0xf2, 0x0a, 0x8a, 0x4a, 0xca, 0x2a, 0xaa, 0x6a, 0xea,
+    0x1a, 0x9a, 0x5a, 0xda, 0x3a, 0xba, 0x7a, 0xfa, 0x06, 0x86, 0x46,
+    0xc6, 0x26, 0xa6, 0x66, 0xe6, 0x16, 0x96, 0x56, 0xd6, 0x36, 0xb6,
+    0x76, 0xf6, 0x0e, 0x8e, 0x4e, 0xce, 0x2e, 0xae, 0x6e, 0xee, 0x1e,
+    0x9e, 0x5e, 0xde, 0x3e, 0xbe, 0x7e, 0xfe, 0x01, 0x81, 0x41, 0xc1,
+    0x21, 0xa1, 0x61, 0xe1, 0x11, 0x91, 0x51, 0xd1, 0x31, 0xb1, 0x71,
+    0xf1, 0x09, 0x89, 0x49, 0xc9, 0x29, 0xa9, 0x69, 0xe9, 0x19, 0x99,
+    0x59, 0xd9, 0x39, 0xb9, 0x79, 0xf9, 0x05, 0x85, 0x45, 0xc5, 0x25,
+    0xa5, 0x65, 0xe5, 0x15, 0x95, 0x55, 0xd5, 0x35, 0xb5, 0x75, 0xf5,
+    0x0d, 0x8d, 0x4d, 0xcd, 0x2d, 0xad, 0x6d, 0xed, 0x1d, 0x9d, 0x5d,
+    0xdd, 0x3d, 0xbd, 0x7d, 0xfd, 0x03, 0x83, 0x43, 0xc3, 0x23, 0xa3,
+    0x63, 0xe3, 0x13, 0x93, 0x53, 0xd3, 0x33, 0xb3, 0x73, 0xf3, 0x0b,
+    0x8b, 0x4b, 0xcb, 0x2b, 0xab, 0x6b, 0xeb, 0x1b, 0x9b, 0x5b, 0xdb,
+    0x3b, 0xbb, 0x7b, 0xfb, 0x07, 0x87, 0x47, 0xc7, 0x27, 0xa7, 0x67,
+    0xe7, 0x17, 0x97, 0x57, 0xd7, 0x37, 0xb7, 0x77, 0xf7, 0x0f, 0x8f,
+    0x4f, 0xcf, 0x2f, 0xaf, 0x6f, 0xef,
   };
-#endif /* WORDS_BIGENDIAN */
+# endif /* WORDS_BIGENDIAN */
 
-  surface = cairo_image_surface_create (CAIRO_FORMAT_A1, width,
-					height);
+  surface
+    = cairo_image_surface_create (CAIRO_FORMAT_A1, width, height);
 
   if (cairo_surface_status (surface) != CAIRO_STATUS_SUCCESS)
     memory_full (0);
@@ -538,7 +653,7 @@ image_bitmap_to_cr_pattern (char *bits, int width, int height)
   data = cairo_image_surface_get_data (surface);
   stride = cairo_image_surface_get_stride (surface);
 
-#ifdef WORDS_BIGENDIAN
+# ifdef WORDS_BIGENDIAN
   /* Big endian systems require that individual bytes be inverted to
      compensate for the different fill order used by Cairo.  */
   while (height--)
@@ -549,7 +664,7 @@ image_bitmap_to_cr_pattern (char *bits, int width, int height)
       data += stride;
       bits += (width + 7) / 8;
     }
-#else /* !WORDS_BIGENDIAN */
+# else	/* !WORDS_BIGENDIAN */
   /* Cairo uses LSB first fill order for bitmaps on little-endian
      systems, so copy each row over.  */
 
@@ -559,7 +674,7 @@ image_bitmap_to_cr_pattern (char *bits, int width, int height)
       data += stride;
       bits += (width + 7) / 8;
     }
-#endif /* WORDS_BIGENDIAN */
+# endif /* WORDS_BIGENDIAN */
 
   cairo_surface_mark_dirty (surface);
   pattern = cairo_pattern_create_for_surface (surface);
@@ -572,13 +687,15 @@ image_bitmap_to_cr_pattern (char *bits, int width, int height)
   return pattern;
 }
 
-#endif /* HAVE_PGTK */
+#endif /* HAVE_PGTK && USE_CAIRO */
 
-/* Create a bitmap for frame F from a HEIGHT x WIDTH array of bits at BITS.  */
+/* Create a bitmap for frame F from a HEIGHT x WIDTH array of bits at
+ * BITS.  */
 
 ptrdiff_t
 image_create_bitmap_from_data (struct frame *f, char *bits,
-                               unsigned int width, unsigned int height)
+			       unsigned int width,
+			       unsigned int height)
 {
   Display_Info *dpyinfo = FRAME_DISPLAY_INFO (f);
   ptrdiff_t id;
@@ -586,9 +703,9 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
 #ifdef HAVE_X_WINDOWS
   Pixmap bitmap;
   bitmap = XCreateBitmapFromData (FRAME_X_DISPLAY (f),
-				  dpyinfo->root_window,
-				  bits, width, height);
-  if (! bitmap)
+				  dpyinfo->root_window, bits, width,
+				  height);
+  if (!bitmap)
     return -1;
 #endif /* HAVE_X_WINDOWS */
 
@@ -606,8 +723,9 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
 
 #ifdef HAVE_NTGUI
   Emacs_Pixmap stipple;
-  Emacs_Pixmap bitmap = CreateBitmap (width, height, dpyinfo->n_planes,
-				      dpyinfo->n_cbits, bits);
+  Emacs_Pixmap bitmap
+    = CreateBitmap (width, height, dpyinfo->n_planes,
+		    dpyinfo->n_cbits, bits);
 
   /* Convert X bitmap to W32 bitmap.  */
   /* Windows mono bitmaps are reversed compared with X.  */
@@ -636,14 +754,14 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
 #ifdef HAVE_NS
   void *bitmap = ns_image_from_XBM (bits, width, height, 0, 0);
   if (!bitmap)
-      return -1;
+    return -1;
 #endif
 
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK && defined USE_CAIRO
   cairo_pattern_t *pattern;
 
   pattern = image_bitmap_to_cr_pattern (bits, width, height);
-#endif /* HAVE_PGTK */
+#endif /* HAVE_PGTK && USE_CAIRO */
 
 #ifdef HAVE_HAIKU
   void *bitmap, *stipple;
@@ -661,9 +779,9 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
   for (y = 0; y < height; y++)
     {
       for (x = 0; x < width; x++)
-	PUT_PIXEL (bitmap, x, y, ((bits[8] >> (x % 8)) & 1
-				  ? f->foreground_pixel
-				  : f->background_pixel));
+	PUT_PIXEL (bitmap, x, y,
+		   ((bits[8] >> (x % 8)) & 1 ? f->foreground_pixel
+					     : f->background_pixel));
       bits += bytes_per_line;
     }
 #endif
@@ -677,7 +795,11 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
 
 #ifdef HAVE_PGTK
   dpyinfo->bitmaps[id - 1].depth = 1;
+# ifdef USE_SKIA
+  dpyinfo->bitmaps[id - 1].skia_image = NULL; /* Created on demand */
+# else
   dpyinfo->bitmaps[id - 1].pattern = pattern;
+# endif
 #endif
 
 #ifdef HAVE_HAIKU
@@ -696,15 +818,15 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
   dpyinfo->bitmaps[id - 1].refcount = 1;
 
 #if defined HAVE_X_WINDOWS || defined HAVE_ANDROID
-#ifndef ANDROID_STUBIFY
+# ifndef ANDROID_STUBIFY
   dpyinfo->bitmaps[id - 1].pixmap = bitmap;
-#endif /* ANDROID_STUBIFY */
+# endif /* ANDROID_STUBIFY */
   dpyinfo->bitmaps[id - 1].have_mask = false;
   dpyinfo->bitmaps[id - 1].depth = 1;
-#ifdef USE_CAIRO
+# ifdef USE_CAIRO
   dpyinfo->bitmaps[id - 1].stipple = NULL;
-#endif	/* USE_CAIRO */
-#endif /* HAVE_X_WINDOWS || HAVE_ANDROID */
+# endif /* USE_CAIRO */
+#endif	/* HAVE_X_WINDOWS || HAVE_ANDROID */
 
 #ifdef HAVE_NTGUI
   dpyinfo->bitmaps[id - 1].pixmap = bitmap;
@@ -717,16 +839,16 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
 }
 
 #if defined HAVE_ANDROID && !defined ANDROID_STUBIFY
-#include "android.h"
+# include "android.h"
 
 /* This abstraction allows directly loading images from assets without
    copying them to a file descriptor first.  */
 typedef struct android_fd_or_asset image_fd;
-#else /* !defined HAVE_ANDROID || defined ANDROID_STUBIFY */
+#else  /* !defined HAVE_ANDROID || defined ANDROID_STUBIFY */
 typedef int image_fd;
 #endif /* defined HAVE_ANDROID && !defined ANDROID_STUBIFY */
 
-#if defined HAVE_HAIKU || defined HAVE_NS || defined HAVE_PGTK	\
+#if defined HAVE_HAIKU || defined HAVE_NS || defined HAVE_PGTK \
   || defined HAVE_ANDROID || defined HAVE_NTGUI
 static char *slurp_file (image_fd, ptrdiff_t *);
 static Lisp_Object image_find_image_fd (Lisp_Object, image_fd *);
@@ -756,8 +878,8 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   if (!contents)
     return -1;
 
-  rc = xbm_read_bitmap_data (f, contents, contents + size,
-			     &width, &height, &data, 0);
+  rc = xbm_read_bitmap_data (f, contents, contents + size, &width,
+			     &height, &data, 0);
 
   if (!rc)
     {
@@ -802,8 +924,8 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   if (!contents)
     return -1;
 
-  rc = xbm_read_bitmap_data (f, contents, contents + size,
-			     &width, &height, &data, 0);
+  rc = xbm_read_bitmap_data (f, contents, contents + size, &width,
+			     &height, &data, 0);
 
   if (!rc)
     {
@@ -846,8 +968,8 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   if (!contents)
     return -1;
 
-  rc = xbm_read_bitmap_data (f, contents, contents + size,
-			     &width, &height, &data, 0);
+  rc = xbm_read_bitmap_data (f, contents, contents + size, &width,
+			     &height, &data, 0);
 
   if (!rc)
     {
@@ -861,8 +983,15 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   dpyinfo->bitmaps[id - 1].file = xlispstrdup (file);
   dpyinfo->bitmaps[id - 1].height = width;
   dpyinfo->bitmaps[id - 1].width = height;
+# ifdef USE_SKIA
+  dpyinfo->bitmaps[id - 1].skia_image
+    = emacs_skia_image_create_from_bitmap ((unsigned char *) data,
+					   width, height,
+					   (width + 7) / 8);
+# else
   dpyinfo->bitmaps[id - 1].pattern
     = image_bitmap_to_cr_pattern (data, width, height);
+# endif
   xfree (contents);
   xfree (data);
   return id;
@@ -879,8 +1008,7 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   /* Look for an existing bitmap with the same name.  */
   for (id = 0; id < dpyinfo->bitmaps_last; ++id)
     {
-      if (dpyinfo->bitmaps[id].refcount
-	  && dpyinfo->bitmaps[id].file
+      if (dpyinfo->bitmaps[id].refcount && dpyinfo->bitmaps[id].file
 	  && !strcmp (dpyinfo->bitmaps[id].file, SSDATA (file)))
 	{
 	  ++dpyinfo->bitmaps[id].refcount;
@@ -896,10 +1024,9 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
 
   filename = SSDATA (found);
 
-  result = XReadBitmapFile (FRAME_X_DISPLAY (f),
-			    dpyinfo->root_window,
-			    filename, &width, &height, &bitmap,
-			    &xhot, &yhot);
+  result = XReadBitmapFile (FRAME_X_DISPLAY (f), dpyinfo->root_window,
+			    filename, &width, &height, &bitmap, &xhot,
+			    &yhot);
   if (result != BitmapSuccess)
     return -1;
 
@@ -911,9 +1038,9 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   dpyinfo->bitmaps[id - 1].depth = 1;
   dpyinfo->bitmaps[id - 1].height = height;
   dpyinfo->bitmaps[id - 1].width = width;
-#ifdef USE_CAIRO
+# ifdef USE_CAIRO
   dpyinfo->bitmaps[id - 1].stipple = NULL;
-#endif	/* USE_CAIRO */
+# endif /* USE_CAIRO */
 
   return id;
 #endif /* HAVE_X_WINDOWS */
@@ -928,8 +1055,7 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   /* Look for an existing bitmap with the same name.  */
   for (id = 0; id < dpyinfo->bitmaps_last; ++id)
     {
-      if (dpyinfo->bitmaps[id].refcount
-	  && dpyinfo->bitmaps[id].file
+      if (dpyinfo->bitmaps[id].refcount && dpyinfo->bitmaps[id].file
 	  && !strcmp (dpyinfo->bitmaps[id].file, SSDATA (file)))
 	{
 	  ++dpyinfo->bitmaps[id].refcount;
@@ -952,8 +1078,8 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   if (!contents)
     return -1;
 
-  rc = xbm_read_bitmap_data (f, contents, contents + size,
-			     &width, &height, &data, 0);
+  rc = xbm_read_bitmap_data (f, contents, contents + size, &width,
+			     &height, &data, 0);
 
   if (!rc)
     {
@@ -990,9 +1116,10 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   for (y = 0; y < height; y++)
     {
       for (x = 0; x < width; x++)
-	PUT_PIXEL (bitmap, x, y, ((tmp[x / 8] >> (x % 8)) & 1
-				  ? f->foreground_pixel
-				  : f->background_pixel));
+	PUT_PIXEL (bitmap, x, y,
+		   ((tmp[x / 8] >> (x % 8)) & 1
+		      ? f->foreground_pixel
+		      : f->background_pixel));
 
       tmp += bytes_per_line;
     }
@@ -1002,12 +1129,12 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
 #endif
 
 #ifdef HAVE_ANDROID
-#ifdef ANDROID_STUBIFY
+# ifdef ANDROID_STUBIFY
   ((void) dpyinfo);
 
   /* This function should never be called when building stubs.  */
   emacs_abort ();
-#else
+# else
   ptrdiff_t id, size;
   int width, height, rc;
   image_fd fd;
@@ -1018,8 +1145,7 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   /* Look for an existing bitmap with the same name.  */
   for (id = 0; id < dpyinfo->bitmaps_last; ++id)
     {
-      if (dpyinfo->bitmaps[id].refcount
-	  && dpyinfo->bitmaps[id].file
+      if (dpyinfo->bitmaps[id].refcount && dpyinfo->bitmaps[id].file
 	  && !strcmp (dpyinfo->bitmaps[id].file, SSDATA (file)))
 	{
 	  ++dpyinfo->bitmaps[id].refcount;
@@ -1031,13 +1157,15 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
      extension or directory is specified and no file by this name
      exists, append the extension ".xbm" and retry.  */
   if ((openp (Vx_bitmap_file_path, file, Qnil, &found,
-	      make_fixnum (R_OK), false, false, NULL) < 0)
+	      make_fixnum (R_OK), false, false, NULL)
+       < 0)
       && (NILP (Fequal (Ffile_name_nondirectory (file), file))
 	  || strrchr (SSDATA (file), '.')
 	  || (openp (Vx_bitmap_file_path,
 		     CALLN (Fconcat, file, build_string (".xbm")),
 		     Qnil, &found, make_fixnum (R_OK), false, false,
-		     NULL) < 0)))
+		     NULL)
+	      < 0)))
     return -1;
 
   if (!STRINGP (image_find_image_fd (file, &fd))
@@ -1049,8 +1177,8 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   if (!contents)
     return -1;
 
-  rc = xbm_read_bitmap_data (f, contents, contents + size,
-			     &width, &height, &data, 0);
+  rc = xbm_read_bitmap_data (f, contents, contents + size, &width,
+			     &height, &data, 0);
 
   if (!rc)
     {
@@ -1072,7 +1200,7 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   dpyinfo->bitmaps[id - 1].width = width;
 
   return id;
-#endif
+# endif
 #endif
 }
 
@@ -1093,11 +1221,11 @@ free_bitmap_record (Display_Info *dpyinfo, Bitmap_Record *bm)
 	XFreePixmap (dpyinfo->display, bm->mask);
     }
 
-#ifdef USE_CAIRO
+# ifdef USE_CAIRO
   if (bm->stipple)
     cairo_pattern_destroy (bm->stipple);
-#endif	/* USE_CAIRO */
-#endif /* HAVE_X_WINDOWS */
+# endif /* USE_CAIRO */
+#endif	/* HAVE_X_WINDOWS */
 
 #if defined HAVE_ANDROID && !defined ANDROID_STUBIFY
   android_free_pixmap (bm->pixmap);
@@ -1116,8 +1244,13 @@ free_bitmap_record (Display_Info *dpyinfo, Bitmap_Record *bm)
 #endif
 
 #ifdef HAVE_PGTK
+# ifdef USE_SKIA
+  if (bm->skia_image != NULL)
+    emacs_skia_image_destroy (bm->skia_image);
+# else
   if (bm->pattern != NULL)
     cairo_pattern_destroy (bm->pattern);
+# endif
 #endif
 
 #ifdef HAVE_HAIKU
@@ -1170,45 +1303,49 @@ image_destroy_all_bitmaps (Display_Info *dpyinfo)
 }
 
 #ifndef HAVE_XRENDER
-/* Required for the definition of image_create_x_image_and_pixmap_1 below.  */
+/* Required for the definition of image_create_x_image_and_pixmap_1
+ * below.  */
 typedef void Picture;
 #endif
 
-static bool image_create_x_image_and_pixmap_1 (struct frame *, int, int, int,
-                                               Emacs_Pix_Container *,
-                                               Emacs_Pixmap *, Picture *);
+static bool image_create_x_image_and_pixmap_1 (struct frame *, int,
+					       int, int,
+					       Emacs_Pix_Container *,
+					       Emacs_Pixmap *,
+					       Picture *);
 static void image_destroy_x_image (Emacs_Pix_Container);
 
 #ifdef HAVE_NTGUI
 static HDC image_get_x_image_or_dc (struct frame *, struct image *,
-                                    bool, HGDIOBJ *);
-static void image_unget_x_image_or_dc (struct image *, bool,
-                                       HDC, HGDIOBJ);
+				    bool, HGDIOBJ *);
+static void image_unget_x_image_or_dc (struct image *, bool, HDC,
+				       HGDIOBJ);
 #else
-static Emacs_Pix_Container image_get_x_image (struct frame *, struct image *,
-                                              bool);
-static void image_unget_x_image (struct image *, bool, Emacs_Pix_Container);
-#define image_get_x_image_or_dc(f, img, mask_p, dummy)	\
-  image_get_x_image (f, img, mask_p)
-#define image_unget_x_image_or_dc(img, mask_p, ximg, dummy)	\
-  image_unget_x_image (img, mask_p, ximg)
+static Emacs_Pix_Container image_get_x_image (struct frame *,
+					      struct image *, bool);
+static void image_unget_x_image (struct image *, bool,
+				 Emacs_Pix_Container);
+# define image_get_x_image_or_dc(f, img, mask_p, dummy) \
+   image_get_x_image (f, img, mask_p)
+# define image_unget_x_image_or_dc(img, mask_p, ximg, dummy) \
+   image_unget_x_image (img, mask_p, ximg)
 #endif
 
 #if defined HAVE_X_WINDOWS || defined HAVE_ANDROID
 
-#ifndef USE_CAIRO
+# ifndef USE_CAIRO
 static void image_sync_to_pixmaps (struct frame *, struct image *);
-#endif	/* !USE_CAIRO */
+# endif /* !USE_CAIRO */
 
 /* We are working on X-specific data structures here even with cairo.
    So we use X-specific versions of image construction/destruction
    functions and inline the specific case of four_corners_best.  */
 
-static bool x_create_x_image_and_pixmap (struct frame *, int, int, int,
-					 XImage **, Pixmap *);
+static bool x_create_x_image_and_pixmap (struct frame *, int, int,
+					 int, XImage **, Pixmap *);
 static void x_destroy_x_image (XImage *);
 
-#if defined HAVE_X_WINDOWS
+# if defined HAVE_X_WINDOWS
 
 /* Create a mask of a bitmap. Note is this not a perfect mask.
    It's nicer with some borders in this context */
@@ -1243,7 +1380,8 @@ x_create_bitmap_mask (struct frame *f, ptrdiff_t id)
       return;
     }
 
-  result = x_create_x_image_and_pixmap (f, width, height, 1, &mask_img, &mask);
+  result = x_create_x_image_and_pixmap (f, width, height, 1,
+					&mask_img, &mask);
 
   unblock_input ();
   if (!result)
@@ -1306,7 +1444,7 @@ x_create_bitmap_mask (struct frame *f, ptrdiff_t id)
   x_destroy_x_image (mask_img);
 }
 
-#endif
+# endif
 
 #endif /* HAVE_X_WINDOWS || defined HAVE_ANDROID*/
 
@@ -1319,15 +1457,16 @@ x_create_bitmap_mask (struct frame *f, ptrdiff_t id)
 
 struct image_type
 {
-  /* Index of a symbol uniquely identifying the image type, e.g., 'jpeg'.  */
+  /* Index of a symbol uniquely identifying the image type, e.g.,
+   * 'jpeg'.  */
   int type;
 
   /* Check that SPEC is a valid image specification for the given
      image type.  Value is true if SPEC is valid.  */
   bool (*valid_p) (Lisp_Object spec);
 
-  /* Load IMG which is to be used on frame F from information contained
-     in IMG->spec.  Value is true if successful.  */
+  /* Load IMG which is to be used on frame F from information
+     contained in IMG->spec.  Value is true if successful.  */
   bool (*load_img) (struct frame *f, struct image *img);
 
   /* Free such resources of image IMG as are used on frame F.  */
@@ -1339,10 +1478,10 @@ struct image_type
   bool (*init) (void);
   /* An initializer for the init field.  */
 #endif
-#if defined HAVE_RSVG || defined HAVE_PNG || defined HAVE_GIF || \
-  defined HAVE_TIFF || defined HAVE_JPEG || defined HAVE_XPM || \
-  defined HAVE_NS || defined HAVE_HAIKU || defined HAVE_PGTK || \
-  defined HAVE_WEBP || defined HAVE_ANDROID
+#if defined HAVE_RSVG || defined HAVE_PNG || defined HAVE_GIF   \
+  || defined HAVE_TIFF || defined HAVE_JPEG || defined HAVE_XPM \
+  || defined HAVE_NS || defined HAVE_HAIKU || defined HAVE_PGTK \
+  || defined HAVE_WEBP || defined HAVE_ANDROID
 # ifdef WINDOWSNT
 #  define IMAGE_TYPE_INIT(f) f
 # else
@@ -1356,15 +1495,14 @@ struct image_type
 static struct image_type const *lookup_image_type (Lisp_Object);
 static void image_laplace (struct frame *, struct image *);
 static void image_emboss (struct frame *, struct image *);
-static void image_build_heuristic_mask (struct frame *, struct image *,
-                                    Lisp_Object);
+static void image_build_heuristic_mask (struct frame *,
+					struct image *, Lisp_Object);
 
 static void
 add_image_type (Lisp_Object type)
 {
   Vimage_types = Fcons (type, Vimage_types);
 }
-
 
 /* Value is true if OBJECT is a valid Lisp image specification.  A
    valid image specification is a list whose car is the symbol
@@ -1386,15 +1524,15 @@ valid_image_p (Lisp_Object object)
 	      tail = XCDR (tail);
 	      if (CONSP (tail))
 		{
-		  struct image_type const *type =
-		    lookup_image_type (XCAR (tail));
+		  struct image_type const *type
+		    = lookup_image_type (XCAR (tail));
 		  if (type)
 		    return type->valid_p (object);
 		}
 	      break;
 	    }
 	  tail = XCDR (tail);
-	  if (! CONSP (tail))
+	  if (!CONSP (tail))
 	    return false;
 	}
     }
@@ -1434,11 +1572,10 @@ image_size_error (void)
 {
   image_error ("Invalid image size (see `max-image-size')");
 }
-
 
 /***********************************************************************
-			 Image specifications
- ***********************************************************************/
+			 Image specifications
+  ***********************************************************************/
 
 enum image_value_type
 {
@@ -1477,7 +1614,6 @@ struct image_keyword
   Lisp_Object value;
 };
 
-
 /* Parse image spec SPEC according to KEYWORDS.  A valid image spec
    has the format (image KEYWORD VALUE ...).  One of the keyword/
    value pairs must be `:type TYPE'.  KEYWORDS is a vector of
@@ -1512,7 +1648,8 @@ parse_image_spec (Lisp_Object spec, struct image_keyword *keywords,
 
       /* Find key in KEYWORDS.  Error if not found.  */
       for (i = 0; i < nkeywords; ++i)
-	if (strcmp (keywords[i].name, SSDATA (SYMBOL_NAME (key))) == 0)
+	if (strcmp (keywords[i].name, SSDATA (SYMBOL_NAME (key)))
+	    == 0)
 	  break;
 
       if (i == nkeywords)
@@ -1544,7 +1681,7 @@ parse_image_spec (Lisp_Object spec, struct image_keyword *keywords,
 	  break;
 
 	case IMAGE_POSITIVE_INTEGER_VALUE:
-	  if (! RANGED_FIXNUMP (1, value, INT_MAX))
+	  if (!RANGED_FIXNUMP (1, value, INT_MAX))
 	    return false;
 	  break;
 
@@ -1582,12 +1719,12 @@ parse_image_spec (Lisp_Object spec, struct image_keyword *keywords,
 	  return false;
 
 	case IMAGE_NUMBER_VALUE:
-	  if (! NUMBERP (value))
+	  if (!NUMBERP (value))
 	    return false;
 	  break;
 
 	case IMAGE_INTEGER_VALUE:
-	  if (! TYPE_RANGED_FIXNUMP (int, value))
+	  if (!TYPE_RANGED_FIXNUMP (int, value))
 	    return false;
 	  break;
 
@@ -1620,7 +1757,6 @@ parse_image_spec (Lisp_Object spec, struct image_keyword *keywords,
   return false;
 }
 
-
 /* Return the value of KEY in image specification SPEC.  Value is nil
    if KEY is not present in SPEC.  Set *FOUND depending on whether KEY
    was found in SPEC.  */
@@ -1642,7 +1778,7 @@ image_spec_value (Lisp_Object spec, Lisp_Object key, bool *found)
 	  return XCAR (XCDR (tail));
 	}
       tail = XCDR (tail);
-      if (! CONSP (tail))
+      if (!CONSP (tail))
 	break;
     }
 
@@ -1650,7 +1786,6 @@ image_spec_value (Lisp_Object spec, Lisp_Object key, bool *found)
     *found = 0;
   return Qnil;
 }
-
 
 DEFUN ("image-size", Fimage_size, Simage_size, 1, 3, 0,
        doc: /* Return the size of image SPEC as pair (WIDTH . HEIGHT).
@@ -1663,7 +1798,7 @@ or omitted means use the selected frame.
 Calling this function will result in the image being stored in the
 image cache.  If this is not desirable, call `image-flush' after
 calling this function.  */)
-  (Lisp_Object spec, Lisp_Object pixels, Lisp_Object frame)
+(Lisp_Object spec, Lisp_Object pixels, Lisp_Object frame)
 {
   Lisp_Object size;
 
@@ -1677,8 +1812,10 @@ calling this function.  */)
       int height = img->height + 2 * img->vmargin;
 
       if (NILP (pixels))
-	size = Fcons (make_float ((double) width / FRAME_COLUMN_WIDTH (f)),
-		      make_float ((double) height / FRAME_LINE_HEIGHT (f)));
+	size = Fcons (make_float ((double) width
+				  / FRAME_COLUMN_WIDTH (f)),
+		      make_float ((double) height
+				  / FRAME_LINE_HEIGHT (f)));
       else
 	size = Fcons (make_fixnum (width), make_fixnum (height));
     }
@@ -1688,12 +1825,11 @@ calling this function.  */)
   return size;
 }
 
-
 DEFUN ("image-mask-p", Fimage_mask_p, Simage_mask_p, 1, 2, 0,
        doc: /* Return t if image SPEC has a mask bitmap.
 FRAME is the frame on which the image will be displayed.  FRAME nil
 or omitted means use the selected frame.  */)
-  (Lisp_Object spec, Lisp_Object frame)
+(Lisp_Object spec, Lisp_Object frame)
 {
   Lisp_Object mask;
 
@@ -1716,7 +1852,7 @@ DEFUN ("image-metadata", Fimage_metadata, Simage_metadata, 1, 2, 0,
        doc: /* Return metadata for image SPEC.
 FRAME is the frame on which the image will be displayed.  FRAME nil
 or omitted means use the selected frame.  */)
-  (Lisp_Object spec, Lisp_Object frame)
+(Lisp_Object spec, Lisp_Object frame)
 {
   Lisp_Object ext;
 
@@ -1731,11 +1867,10 @@ or omitted means use the selected frame.  */)
 
   return ext;
 }
-
 
 /***********************************************************************
-		 Image type independent image structures
- ***********************************************************************/
+		 Image type independent image structures
+  ***********************************************************************/
 
 #define MAX_IMAGE_SIZE 10.0
 /* Allocate and return a new image structure for image specification
@@ -1749,18 +1884,19 @@ make_image (Lisp_Object spec, EMACS_UINT hash)
 
   eassert (valid_image_p (spec));
   img->dependencies = NILP (file) ? Qnil : list1 (file);
-  img->type = lookup_image_type (image_spec_value (spec, QCtype, NULL));
+  img->type
+    = lookup_image_type (image_spec_value (spec, QCtype, NULL));
   eassert (img->type != NULL);
   img->spec = spec;
   img->lisp_data = Qnil;
   img->ascent = DEFAULT_IMAGE_ASCENT;
   img->hash = hash;
-  img->corners[BOT_CORNER] = -1;  /* Full image */
+  img->corners[BOT_CORNER] = -1; /* Full image */
   return img;
 }
 
-
-/* Free image IMG which was used on frame F, including its resources.  */
+/* Free image IMG which was used on frame F, including its resources.
+ */
 
 static void
 free_image (struct frame *f, struct image *img)
@@ -1781,14 +1917,13 @@ free_image (struct frame *f, struct image *img)
       c->images[img->id] = NULL;
 
 #if !defined USE_CAIRO && defined HAVE_XRENDER
-      /* FRAME_X_DISPLAY (f) could be NULL if this is being called from
-	 the display IO error handler.*/
+      /* FRAME_X_DISPLAY (f) could be NULL if this is being called
+	 from the display IO error handler.*/
 
       if (FRAME_X_DISPLAY (f))
 	{
 	  if (img->picture)
-	    XRenderFreePicture (FRAME_X_DISPLAY (f),
-				img->picture);
+	    XRenderFreePicture (FRAME_X_DISPLAY (f), img->picture);
 	  if (img->mask_picture)
 	    XRenderFreePicture (FRAME_X_DISPLAY (f),
 				img->mask_picture);
@@ -1801,12 +1936,17 @@ free_image (struct frame *f, struct image *img)
 	/* Free resources, then free IMG.  */
 	img->type->free_img (f, img);
 
+#if defined(HAVE_WEBP) || defined(HAVE_GIF)
+      anim_prune_animation_cache (XCDR (img->spec));
+#endif
+
       xfree (img->face_font_family);
       xfree (img);
     }
 }
 
-/* Return true if the given widths and heights are valid for display.  */
+/* Return true if the given widths and heights are valid for display.
+ */
 
 static bool
 check_image_size (struct frame *f, int width, int height)
@@ -1827,7 +1967,7 @@ check_image_size (struct frame *f, int width, int height)
 	  h = FRAME_PIXEL_HEIGHT (f);
 	}
       else
-	w = h = 1024;  /* Arbitrary size for unknown frame. */
+	w = h = 1024; /* Arbitrary size for unknown frame. */
       return (width <= XFLOAT_DATA (Vmax_image_size) * w
 	      && height <= XFLOAT_DATA (Vmax_image_size) * h);
     }
@@ -1847,25 +1987,49 @@ prepare_image_for_display (struct frame *f, struct image *img)
   /* If IMG doesn't have a pixmap yet, load it now, using the image
      type dependent loader function.  */
   if (img->pixmap == NO_PIXMAP && !img->load_failed_p)
-    img->load_failed_p = ! img->type->load_img (f, img);
+    img->load_failed_p = !img->type->load_img (f, img);
 
 #ifdef USE_CAIRO
   if (!img->load_failed_p)
     {
       block_input ();
-      if (img->cr_data == NULL || (cairo_pattern_get_type (img->cr_data)
-				   != CAIRO_PATTERN_TYPE_SURFACE))
+      if (img->cr_data == NULL
+	  || (cairo_pattern_get_type (img->cr_data)
+	      != CAIRO_PATTERN_TYPE_SURFACE))
 	{
 	  /* Fill in the background/background_transparent field while
 	     we have img->pixmap->data/img->mask->data.  */
 	  IMAGE_BACKGROUND (img, f, img->pixmap);
 	  IMAGE_BACKGROUND_TRANSPARENT (img, f, img->mask);
+# ifdef USE_SKIA
+	  /* Create Skia image BEFORE cr_put_image_to_cr_data,
+	     which frees the pixel data.  */
+	  if (img->skia_data == NULL)
+	    skia_put_image_to_skia_data (img);
+# endif
 	  cr_put_image_to_cr_data (img);
 	  if (img->cr_data == NULL)
 	    {
 	      img->load_failed_p = 1;
 	      img->type->free_img (f, img);
 	    }
+	}
+      unblock_input ();
+    }
+#elif defined(USE_SKIA)
+  /* For Skia without Cairo, create Skia image from pixel containers.
+   */
+  if (!img->load_failed_p)
+    {
+      block_input ();
+      IMAGE_BACKGROUND (img, f, img->pixmap);
+      IMAGE_BACKGROUND_TRANSPARENT (img, f, img->mask);
+      if (img->skia_data == NULL)
+	skia_put_image_to_skia_data (img);
+      if (img->skia_data == NULL)
+	{
+	  img->load_failed_p = 1;
+	  img->type->free_img (f, img);
 	}
       unblock_input ();
     }
@@ -1879,12 +2043,12 @@ prepare_image_for_display (struct frame *f, struct image *img)
 #endif
 }
 
-
 /* Value is the number of pixels for the ascent of image IMG when
    drawn in face FACE.  */
 
 int
-image_ascent (struct image *img, struct face *face, struct glyph_slice *slice)
+image_ascent (struct image *img, struct face *face,
+	      struct glyph_slice *slice)
 {
   int height;
   int ascent;
@@ -1902,16 +2066,20 @@ image_ascent (struct image *img, struct face *face, struct glyph_slice *slice)
 	{
 #ifdef HAVE_NTGUI
 	  /* W32 specific version.  Why?. ++kfs  */
-	  ascent = height / 2 - (FONT_DESCENT (face->font)
-				 - FONT_BASE (face->font)) / 2;
+	  ascent
+	    = height / 2
+	      - (FONT_DESCENT (face->font) - FONT_BASE (face->font))
+		  / 2;
 #else
 	  /* This expression is arranged so that if the image can't be
 	     exactly centered, it will be moved slightly up.  This is
-	     because a typical font is `top-heavy' (due to the presence
-	     uppercase letters), so the image placement should err towards
-	     being top-heavy too.  It also just generally looks better.  */
+	     because a typical font is `top-heavy' (due to the
+	     presence uppercase letters), so the image placement
+	     should err towards being top-heavy too.  It also just
+	     generally looks better.  */
 	  ascent = (height + FONT_BASE (face->font)
-                    - FONT_DESCENT (face->font) + 1) / 2;
+		    - FONT_DESCENT (face->font) + 1)
+		   / 2;
 #endif /* HAVE_NTGUI */
 	}
       else
@@ -1922,12 +2090,12 @@ image_ascent (struct image *img, struct face *face, struct glyph_slice *slice)
 
   return ascent;
 }
-
 
 /* Image background colors.  */
 
 /* Find the "best" corner color of a bitmap.
-   On W32, PIMG is assumed to a device context with the bitmap selected.  */
+   On W32, PIMG is assumed to a device context with the bitmap
+   selected.  */
 
 static RGB_PIXEL_COLOR
 four_corners_best (Emacs_Pix_Context pimg, int *corners,
@@ -1948,10 +2116,14 @@ four_corners_best (Emacs_Pix_Context pimg, int *corners,
   if (corners && corners[BOT_CORNER] >= 0)
     {
       /* Get the colors at the corner_pixels of pimg.  */
-      corner_pixels[0] = GET_PIXEL (pimg, corners[LEFT_CORNER], corners[TOP_CORNER]);
-      corner_pixels[1] = GET_PIXEL (pimg, corners[RIGHT_CORNER] - 1, corners[TOP_CORNER]);
-      corner_pixels[2] = GET_PIXEL (pimg, corners[RIGHT_CORNER] - 1, corners[BOT_CORNER] - 1);
-      corner_pixels[3] = GET_PIXEL (pimg, corners[LEFT_CORNER], corners[BOT_CORNER] - 1);
+      corner_pixels[0]
+	= GET_PIXEL (pimg, corners[LEFT_CORNER], corners[TOP_CORNER]);
+      corner_pixels[1] = GET_PIXEL (pimg, corners[RIGHT_CORNER] - 1,
+				    corners[TOP_CORNER]);
+      corner_pixels[2] = GET_PIXEL (pimg, corners[RIGHT_CORNER] - 1,
+				    corners[BOT_CORNER] - 1);
+      corner_pixels[3] = GET_PIXEL (pimg, corners[LEFT_CORNER],
+				    corners[BOT_CORNER] - 1);
     }
   else
 
@@ -1990,10 +2162,12 @@ make_color_name (unsigned int red, unsigned int green, unsigned int blue)
    W32) to use for the heuristic.  */
 
 RGB_PIXEL_COLOR
-image_background (struct image *img, struct frame *f, Emacs_Pix_Context pimg)
+image_background (struct image *img, struct frame *f,
+		  Emacs_Pix_Context pimg)
 {
-  if (! img->background_valid)
-    /* IMG doesn't have a background yet, try to guess a reasonable value.  */
+  if (!img->background_valid)
+    /* IMG doesn't have a background yet, try to guess a reasonable
+     * value.  */
     {
       bool free_pimg = !pimg;
 #ifdef HAVE_NTGUI
@@ -2004,7 +2178,8 @@ image_background (struct image *img, struct frame *f, Emacs_Pix_Context pimg)
 	pimg = image_get_x_image_or_dc (f, img, 0, &prev);
 
       RGB_PIXEL_COLOR bg
-	= four_corners_best (pimg, img->corners, img->width, img->height);
+	= four_corners_best (pimg, img->corners, img->width,
+			     img->height);
 #ifdef USE_CAIRO
       Lisp_Object color_name = make_color_name (RED16_FROM_ULONG (bg),
 						GREEN16_FROM_ULONG (bg),
@@ -2029,10 +2204,11 @@ image_background (struct image *img, struct frame *f, Emacs_Pix_Context pimg)
 
 int
 image_background_transparent (struct image *img, struct frame *f,
-                              Emacs_Pix_Context mask)
+			      Emacs_Pix_Context mask)
 {
-  if (! img->background_transparent_valid)
-    /* IMG doesn't have a background yet, try to guess a reasonable value.  */
+  if (!img->background_transparent_valid)
+    /* IMG doesn't have a background yet, try to guess a reasonable
+     * value.  */
     {
       if (img->mask)
 	{
@@ -2045,7 +2221,9 @@ image_background_transparent (struct image *img, struct frame *f,
 	    mask = image_get_x_image_or_dc (f, img, 1, &prev);
 
 	  img->background_transparent
-	    = (four_corners_best (mask, img->corners, img->width, img->height) == PIX_MASK_RETAIN);
+	    = (four_corners_best (mask, img->corners, img->width,
+				  img->height)
+	       == PIX_MASK_RETAIN);
 
 	  if (free_mask)
 	    image_unget_x_image_or_dc (img, 1, mask, prev);
@@ -2070,9 +2248,9 @@ image_background_transparent (struct image *img, struct frame *f,
    CLEAR_IMAGE_COLORS means free colors allocated for the image, if
      any.  */
 
-#define CLEAR_IMAGE_PIXMAP	(1 << 0)
-#define CLEAR_IMAGE_MASK	(1 << 1)
-#define CLEAR_IMAGE_COLORS	(1 << 2)
+#define CLEAR_IMAGE_PIXMAP (1 << 0)
+#define CLEAR_IMAGE_MASK (1 << 1)
+#define CLEAR_IMAGE_COLORS (1 << 2)
 
 static void
 image_clear_image_1 (struct frame *f, struct image *img, int flags)
@@ -2083,10 +2261,12 @@ image_clear_image_1 (struct frame *f, struct image *img, int flags)
 	{
 	  FRAME_TERMINAL (f)->free_pixmap (f, img->pixmap);
 	  img->pixmap = NO_PIXMAP;
-	  /* NOTE (HAVE_NS): background color is NOT an indexed color! */
+	  /* NOTE (HAVE_NS): background color is NOT an indexed color!
+	   */
 	  img->background_valid = 0;
 	}
-#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) && !defined USE_CAIRO
+#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) \
+  && !defined USE_CAIRO
       if (img->ximg)
 	{
 	  image_destroy_x_image (img->ximg);
@@ -2104,7 +2284,8 @@ image_clear_image_1 (struct frame *f, struct image *img, int flags)
 	  img->mask = NO_PIXMAP;
 	  img->background_transparent_valid = 0;
 	}
-#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) && !defined USE_CAIRO
+#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) \
+  && !defined USE_CAIRO
       if (img->mask_img)
 	{
 	  image_destroy_x_image (img->mask_img);
@@ -2131,7 +2312,16 @@ image_clear_image_1 (struct frame *f, struct image *img, int flags)
       cairo_pattern_destroy (img->cr_data);
       img->cr_data = NULL;
     }
-#endif	/* USE_CAIRO */
+#endif /* USE_CAIRO */
+
+#ifdef USE_SKIA
+  if (img->skia_data)
+    {
+      emacs_skia_image_destroy (img->skia_data);
+      img->skia_data = NULL;
+    }
+  img->skia_transform_p = false;
+#endif /* USE_SKIA */
 }
 
 /* Free X resources of image IMG which is used on frame F.  */
@@ -2142,12 +2332,10 @@ image_clear_image (struct frame *f, struct image *img)
   img->lisp_data = Qnil;
   block_input ();
   image_clear_image_1 (f, img,
-		       (CLEAR_IMAGE_PIXMAP
-			| CLEAR_IMAGE_MASK
+		       (CLEAR_IMAGE_PIXMAP | CLEAR_IMAGE_MASK
 			| CLEAR_IMAGE_COLORS));
   unblock_input ();
 }
-
 
 /* Allocate color COLOR_NAME for image IMG on frame F.  If color
    cannot be allocated, use DFLT.  Add a newly allocated color to
@@ -2156,25 +2344,24 @@ image_clear_image (struct frame *f, struct image *img)
 
 static unsigned long
 image_alloc_image_color (struct frame *f, struct image *img,
-                         Lisp_Object color_name, unsigned long dflt)
+			 Lisp_Object color_name, unsigned long dflt)
 {
   Emacs_Color color;
   unsigned long result;
 
   eassert (STRINGP (color_name));
 
-  if (FRAME_TERMINAL (f)->defined_color_hook (f,
-                                              SSDATA (color_name),
-                                              &color,
-                                              true,
-                                              false)
-      && img->ncolors < min (min (PTRDIFF_MAX, SIZE_MAX) / sizeof *img->colors,
-			     INT_MAX))
+  if (FRAME_TERMINAL (f)->defined_color_hook (f, SSDATA (color_name),
+					      &color, true, false)
+      && img->ncolors
+	   < min (min (PTRDIFF_MAX, SIZE_MAX) / sizeof *img->colors,
+		  INT_MAX))
     {
       /* This isn't called frequently so we get away with simply
 	 reallocating the color vector to the needed size, here.  */
       ptrdiff_t ncolors = img->ncolors + 1;
-      img->colors = xrealloc (img->colors, ncolors * sizeof *img->colors);
+      img->colors
+	= xrealloc (img->colors, ncolors * sizeof *img->colors);
       img->colors[ncolors - 1] = color.pixel;
       img->ncolors = ncolors;
       result = color.pixel;
@@ -2184,12 +2371,10 @@ image_alloc_image_color (struct frame *f, struct image *img,
 
   return result;
 }
-
-
 
 /***********************************************************************
-			     Image Cache
- ***********************************************************************/
+			     Image Cache
+  ***********************************************************************/
 
 static void cache_image (struct frame *f, struct image *img);
 
@@ -2204,7 +2389,8 @@ make_image_cache (void)
   c->size = 50;
   c->used = c->refcount = 0;
   c->images = xmalloc (c->size * sizeof *c->images);
-  c->buckets = xzalloc (IMAGE_CACHE_BUCKETS_SIZE * sizeof *c->buckets);
+  c->buckets
+    = xzalloc (IMAGE_CACHE_BUCKETS_SIZE * sizeof *c->buckets);
   /* This value should never be encountered.  */
   c->scaling_col_width = -1;
   return c;
@@ -2213,15 +2399,17 @@ make_image_cache (void)
 /* Find an image matching SPEC in the cache, and return it.  If no
    image is found, return NULL.  */
 static struct image *
-search_image_cache (struct frame *f, Lisp_Object spec, EMACS_UINT hash,
-                    unsigned long foreground, unsigned long background,
-                    int font_size, char *font_family, bool ignore_colors)
+search_image_cache (struct frame *f, Lisp_Object spec,
+		    EMACS_UINT hash, unsigned long foreground,
+		    unsigned long background, int font_size,
+		    char *font_family, bool ignore_colors)
 {
   struct image *img;
   struct image_cache *c = FRAME_IMAGE_CACHE (f);
   int i = hash % IMAGE_CACHE_BUCKETS_SIZE;
 
-  if (!c) return NULL;
+  if (!c)
+    return NULL;
 
   /* If the image spec does not specify a background color, the cached
      image must have the same background color as the current frame.
@@ -2249,7 +2437,6 @@ search_image_cache (struct frame *f, Lisp_Object spec, EMACS_UINT hash,
       break;
   return img;
 }
-
 
 /* Filter out image elements that don't affect display, but will
    disrupt finding the image in the cache.  This should perhaps be
@@ -2299,7 +2486,8 @@ uncache_image (struct frame *f, Lisp_Object spec)
      can have multiple copies of an image with the same spec. We want
      to remove them all to ensure the user doesn't see an old version
      of the image when the face changes.  */
-  while ((img = search_image_cache (f, spec, hash, 0, 0, 0, NULL, true)))
+  while (
+    (img = search_image_cache (f, spec, hash, 0, 0, 0, NULL, true)))
     {
       free_image (f, img);
       /* As display glyphs may still be referring to the image ID, we
@@ -2307,7 +2495,6 @@ uncache_image (struct frame *f, Lisp_Object spec)
       SET_FRAME_GARBAGED (f);
     }
 }
-
 
 /* Free image cache of frame F.  Be aware that X frames share images
    caches.  */
@@ -2318,8 +2505,8 @@ free_image_cache (struct frame *f)
   struct image_cache *c = FRAME_IMAGE_CACHE (f);
   ptrdiff_t i;
 
-  /* This function assumes the caller already verified that the frame's
-     image cache is non-NULL.  */
+  /* This function assumes the caller already verified that the
+     frame's image cache is non-NULL.  */
   eassert (c);
   /* Cache should not be referenced by any frame when freed.  */
   eassert (c->refcount == 0);
@@ -2334,10 +2521,11 @@ free_image_cache (struct frame *f)
 /* Clear image cache of frame F.  FILTER=t means free all images.
    FILTER=nil means clear only images that haven't been
    displayed for some time.
-   Else, only free the images which have FILTER in their `dependencies'.
-   Should be called from time to time to reduce the number of loaded images.
-   If image-cache-eviction-delay is non-nil, this frees images in the cache
-   which weren't displayed for at least that many seconds.  */
+   Else, only free the images which have FILTER in their
+   `dependencies'. Should be called from time to time to reduce the
+   number of loaded images. If image-cache-eviction-delay is non-nil,
+   this frees images in the cache which weren't displayed for at least
+   that many seconds.  */
 
 void
 clear_image_cache (struct frame *f, Lisp_Object filter)
@@ -2358,8 +2546,9 @@ clear_image_cache (struct frame *f, Lisp_Object filter)
 	  for (i = 0; i < c->used; ++i)
 	    {
 	      struct image *img = c->images[i];
-	      if (img && (EQ (Qt, filter)
-			  || !NILP (Fmember (filter, img->dependencies))))
+	      if (img
+		  && (EQ (Qt, filter)
+		      || !NILP (Fmember (filter, img->dependencies))))
 		{
 		  free_image (f, img);
 		  ++nfreed;
@@ -2407,11 +2596,11 @@ clear_image_cache (struct frame *f, Lisp_Object filter)
 	  Lisp_Object tail, frame;
 
 	  FOR_EACH_FRAME (tail, frame)
-	    {
-	      struct frame *fr = XFRAME (frame);
-	      if (FRAME_IMAGE_CACHE (fr) == c)
-		clear_current_matrices (fr);
-	    }
+	  {
+	    struct frame *fr = XFRAME (frame);
+	    if (FRAME_IMAGE_CACHE (fr) == c)
+	      clear_current_matrices (fr);
+	  }
 
 	  windows_or_buffers_changed = 19;
 	}
@@ -2429,8 +2618,8 @@ clear_image_caches (Lisp_Object filter)
    *   clear_image_cache (t, filter); */
   Lisp_Object tail, frame;
   FOR_EACH_FRAME (tail, frame)
-    if (FRAME_WINDOW_P (XFRAME (frame)))
-      clear_image_cache (XFRAME (frame), filter);
+  if (FRAME_WINDOW_P (XFRAME (frame)))
+    clear_image_cache (XFRAME (frame), filter);
 }
 
 DEFUN ("clear-image-cache", Fclear_image_cache, Sclear_image_cache,
@@ -2460,7 +2649,7 @@ but the image is still displayed.  */)
       return Qnil;
     }
 
-  if (! (NILP (filter) || FRAMEP (filter)))
+  if (!(NILP (filter) || FRAMEP (filter)))
     clear_image_caches (filter);
   else
     clear_image_cache (decode_window_system_frame (filter), Qt);
@@ -2544,7 +2733,7 @@ current contents of that file.
 
 FRAME nil or omitted means use the selected frame.
 FRAME t means refresh the image on all frames.  */)
-  (Lisp_Object spec, Lisp_Object frame)
+(Lisp_Object spec, Lisp_Object frame)
 {
   if (!valid_image_p (spec))
     error ("Invalid image specification");
@@ -2553,18 +2742,17 @@ FRAME t means refresh the image on all frames.  */)
     {
       Lisp_Object tail;
       FOR_EACH_FRAME (tail, frame)
-	{
-	  struct frame *f = XFRAME (frame);
-	  if (FRAME_WINDOW_P (f))
-	    uncache_image (f, spec);
-	}
+      {
+	struct frame *f = XFRAME (frame);
+	if (FRAME_WINDOW_P (f))
+	  uncache_image (f, spec);
+      }
     }
   else
     uncache_image (decode_window_system_frame (frame), spec);
 
   return Qnil;
 }
-
 
 /* Compute masks and transform image IMG on frame F, as specified
    by the image's specification,  */
@@ -2601,18 +2789,17 @@ postprocess_image (struct frame *f, struct image *img)
 
 	  if (EQ (mask, Qheuristic))
 	    image_build_heuristic_mask (f, img, Qt);
-	  else if (CONSP (mask)
-		   && EQ (XCAR (mask), Qheuristic))
+	  else if (CONSP (mask) && EQ (XCAR (mask), Qheuristic))
 	    {
 	      if (CONSP (XCDR (mask)))
-		image_build_heuristic_mask (f, img, XCAR (XCDR (mask)));
+		image_build_heuristic_mask (f, img,
+					    XCAR (XCDR (mask)));
 	      else
 		image_build_heuristic_mask (f, img, XCDR (mask));
 	    }
 	  else if (NILP (mask) && found_p && img->mask)
 	    image_clear_image_1 (f, img, CLEAR_IMAGE_MASK);
 	}
-
 
       /* Should we apply an image transformation algorithm?  */
       conversion = image_spec_value (spec, QCconversion, NULL);
@@ -2628,14 +2815,14 @@ postprocess_image (struct frame *f, struct image *img)
 	  Lisp_Object tem;
 	  tem = XCDR (conversion);
 	  if (CONSP (tem))
-	    image_edge_detection (f, img,
-                                  plist_get (tem, QCmatrix),
-                                  plist_get (tem, QCcolor_adjustment));
+	    image_edge_detection (f, img, plist_get (tem, QCmatrix),
+				  plist_get (tem,
+					     QCcolor_adjustment));
 	}
     }
 }
 
-#if defined (HAVE_IMAGEMAGICK) || defined (HAVE_NATIVE_TRANSFORMS)
+#if defined(HAVE_IMAGEMAGICK) || defined(HAVE_NATIVE_TRANSFORMS)
 /* Scale an image size by returning SIZE / DIVISOR * MULTIPLIER,
    safely rounded and clipped to int range.  */
 
@@ -2647,7 +2834,8 @@ scale_image_size (int size, double divisor, double multiplier)
       double scaled = size * multiplier / divisor;
       if (scaled < INT_MAX)
 	{
-	  /* Use ceil, as rounding can discard fractional SVG pixels.  */
+	  /* Use ceil, as rounding can discard fractional SVG pixels.
+	   */
 	  return ceil (scaled);
 	}
     }
@@ -2674,14 +2862,14 @@ image_get_dimension (struct image *img, Lisp_Object symbol)
       Lisp_Object dim = CDR (value);
 
       if (EQ (Qem, dim))
-        return scale_image_size (img->face_font_size,
-                                 1, XFLOATINT (CAR (value)));
+	return scale_image_size (img->face_font_size, 1,
+				 XFLOATINT (CAR (value)));
       if (EQ (Qch, dim))
-        return scale_image_size (img->face_font_height,
-                                 1, XFLOATINT (CAR (value)));
+	return scale_image_size (img->face_font_height, 1,
+				 XFLOATINT (CAR (value)));
       if (EQ (Qcw, dim))
-        return scale_image_size (img->face_font_width,
-                                 1, XFLOATINT (CAR (value)));
+	return scale_image_size (img->face_font_width, 1,
+				 XFLOATINT (CAR (value)));
     }
   return -1;
 }
@@ -2713,7 +2901,8 @@ image_compute_scale (struct frame *f, Lisp_Object spec, struct image *img)
 	    img->dependencies = Fcons (Qauto, img->dependencies);
 
 	  scale = (FRAME_COLUMN_WIDTH (f) > 10
-		   ? (FRAME_COLUMN_WIDTH (f) / 10.0f) : 1);
+		     ? (FRAME_COLUMN_WIDTH (f) / 10.0f)
+		     : 1);
 	}
       else if (NUMBERP (sval))
 	scale = XFLOATINT (sval);
@@ -2722,8 +2911,8 @@ image_compute_scale (struct frame *f, Lisp_Object spec, struct image *img)
 	  image_error ("Invalid `image-scaling-factor': %s",
 		       Vimage_scaling_factor);
 
-	  /* If Vimage_scaling_factor is set to an invalid value, treat
-	     it as though it were the default.  */
+	  /* If Vimage_scaling_factor is set to an invalid value,
+	     treat it as though it were the default.  */
 	  sval = Qauto;
 	  goto invalid_value;
 	}
@@ -2768,7 +2957,8 @@ compute_image_size (struct frame *f, double width, double height,
       max_width = -1;
     }
 
-  int desired_height = image_get_dimension (img, QCheight), max_height;
+  int desired_height = image_get_dimension (img, QCheight),
+      max_height;
   if (desired_height < 0)
     max_height = image_get_dimension (img, QCmax_height);
   else
@@ -2799,17 +2989,19 @@ compute_image_size (struct frame *f, double width, double height,
     {
       /* The image is wider than :max-width. */
       desired_width = max_width;
-      desired_height = scale_image_size (desired_width, width, height);
+      desired_height
+	= scale_image_size (desired_width, width, height);
     }
 
   if (0 <= max_height && max_height < desired_height)
     {
       /* The image is higher than :max-height. */
       desired_height = max_height;
-      desired_width = scale_image_size (desired_height, height, width);
+      desired_width
+	= scale_image_size (desired_height, height, width);
     }
 
- out:
+out:
   *d_width = desired_width;
   *d_height = desired_height;
 }
@@ -2894,10 +3086,14 @@ compute_image_size (struct frame *f, double width, double height,
    It's possible to pre-calculate the matrix multiplications and just
    generate one transform matrix that will do everything we need in a
    single step, but the maths for each element is much more complex
-   and performing the steps separately makes for more readable code.  */
+   and performing the steps separately makes for more readable code.
+ */
 
 typedef double matrix3x3[3][3];
 
+# if defined USE_CAIRO || defined USE_SKIA || defined HAVE_XRENDER \
+   || defined HAVE_NTGUI || defined HAVE_NS || defined HAVE_HAIKU \
+   || defined HAVE_ANDROID
 static void
 matrix3x3_mult (matrix3x3 a, matrix3x3 b, matrix3x3 result)
 {
@@ -2910,15 +3106,17 @@ matrix3x3_mult (matrix3x3 a, matrix3x3 b, matrix3x3 result)
 	result[i][j] = sum;
       }
 }
+# endif
 
 static void
 compute_image_rotation (struct image *img, double *rotation)
 {
   bool foundp = false;
-  Lisp_Object value = image_spec_value (img->spec, QCrotation, &foundp);
+  Lisp_Object value
+    = image_spec_value (img->spec, QCrotation, &foundp);
   if (!foundp)
     return;
-  if (! NUMBERP (value))
+  if (!NUMBERP (value))
     {
       image_error ("Invalid image `:rotation' parameter");
       return;
@@ -2931,7 +3129,7 @@ compute_image_rotation (struct image *img, double *rotation)
     *rotation = XFIXNUM (reduced_angle);
 }
 
-#ifdef HAVE_ANDROID
+# ifdef HAVE_ANDROID
 
 static void
 matrix_identity (matrix3x3 matrix)
@@ -3019,14 +3217,14 @@ matrix_translate (matrix3x3 transform, float tx, float ty)
   matrix3x3_mult (copy, temp, transform);
 }
 
-#endif
+# endif
 
 static void
 image_set_transform (struct frame *f, struct image *img)
 {
   bool flip;
 
-#if defined HAVE_HAIKU
+# if defined HAVE_HAIKU
   matrix3x3 identity = {
     { 1, 0, 0 },
     { 0, 1, 0 },
@@ -3038,15 +3236,15 @@ image_set_transform (struct frame *f, struct image *img)
   img->use_bilinear_filtering = false;
 
   memcpy (&img->transform, identity, sizeof identity);
-#endif
+# endif
 
-#if defined HAVE_ANDROID
+# if defined HAVE_ANDROID
   matrix3x3 identity = {
     { 1, 0, 0 },
     { 0, 1, 0 },
     { 0, 0, 1 },
   };
-#endif
+# endif
 
 # if (defined HAVE_IMAGEMAGICK \
       && !defined DONT_CREATE_TRANSFORMED_IMAGEMAGICK_IMAGE)
@@ -3067,7 +3265,7 @@ image_set_transform (struct frame *f, struct image *img)
   /* Determine size.  */
   int width, height;
 
-#ifdef HAVE_RSVG
+# ifdef HAVE_RSVG
   /* SVGs are pre-scaled to the correct size.  */
   if (EQ (image_spec_value (img->spec, QCtype, NULL), Qsvg))
     {
@@ -3075,7 +3273,7 @@ image_set_transform (struct frame *f, struct image *img)
       height = img->height / FRAME_SCALE_FACTOR (f);
     }
   else
-#endif
+# endif
     compute_image_size (f, img->width, img->height, img, &width,
 			&height);
 
@@ -3086,22 +3284,24 @@ image_set_transform (struct frame *f, struct image *img)
   /* Determine flipping.  */
   flip = !NILP (image_spec_value (img->spec, QCflip, NULL));
 
-# if defined USE_CAIRO || defined HAVE_XRENDER || defined HAVE_NS || defined HAVE_HAIKU \
-  || defined HAVE_ANDROID || defined HAVE_NTGUI
+# if defined USE_CAIRO || defined USE_SKIA || defined HAVE_XRENDER \
+  || defined HAVE_NS || defined HAVE_HAIKU || defined HAVE_ANDROID \
+  || defined HAVE_NTGUI
   /* We want scale up operations to use a nearest neighbor filter to
      show real pixels instead of munging them, but scale down
      operations to use a blended filter, to avoid aliasing and the like.  */
   bool smoothing;
-  Lisp_Object s = image_spec_value (img->spec, QCtransform_smoothing, NULL);
+  Lisp_Object s
+    = image_spec_value (img->spec, QCtransform_smoothing, NULL);
   if (NILP (s))
     smoothing = (width < img->width) || (height < img->height);
   else
     smoothing = !NILP (s);
 # endif
 
-#ifdef HAVE_HAIKU
+# ifdef HAVE_HAIKU
   img->use_bilinear_filtering = smoothing;
-#endif
+# endif
 
 #ifdef HAVE_NTGUI
   img->smoothing = smoothing;
@@ -3109,22 +3309,28 @@ image_set_transform (struct frame *f, struct image *img)
 
   /* Perform scale transformation.  */
 
-  matrix3x3 matrix
-    = {
-# if defined USE_CAIRO || defined HAVE_XRENDER || defined HAVE_ANDROID
-	[0][0] = (!IEEE_FLOATING_POINT && width == 0 ? DBL_MAX
-		  : img->width / (double) width),
-	[1][1] = (!IEEE_FLOATING_POINT && height == 0 ? DBL_MAX
-		  : img->height / (double) height),
+  matrix3x3 matrix = {
+# if defined USE_CAIRO || defined USE_SKIA || defined HAVE_XRENDER \
+   || defined HAVE_ANDROID
+    [0][0] = (!IEEE_FLOATING_POINT && width == 0
+		? DBL_MAX
+		: img->width / (double) width),
+    [1][1] = (!IEEE_FLOATING_POINT && height == 0
+		? DBL_MAX
+		: img->height / (double) height),
 # elif defined HAVE_NTGUI || defined HAVE_NS || defined HAVE_HAIKU
-	[0][0] = (!IEEE_FLOATING_POINT && img->width == 0 ? DBL_MAX
-		  : width / (double) img->width),
-	[1][1] = (!IEEE_FLOATING_POINT && img->height == 0 ? DBL_MAX
-		  : height / (double) img->height),
+    [0][0] = (!IEEE_FLOATING_POINT && img->width == 0
+		? DBL_MAX
+		: width / (double) img->width),
+    [1][1] = (!IEEE_FLOATING_POINT && img->height == 0
+		? DBL_MAX
+		: height / (double) img->height),
 # else
-	[0][0] = 1, [1][1] = 1,
+    [0][0] = 1,
+    [1][1] = 1,
 # endif
-	[2][2] = 1 };
+    [2][2] = 1
+  };
   img->width = width;
   img->height = height;
 
@@ -3134,21 +3340,21 @@ image_set_transform (struct frame *f, struct image *img)
 
   /* Haiku needs this, since the transformation is done on the basis
      of the view, and not the image.  */
-#if defined HAVE_HAIKU
+# if defined HAVE_HAIKU
   int extra_tx, extra_ty;
 
   extra_tx = 0;
   extra_ty = 0;
-#endif
+# endif
 
   if (rotation == 0 && !flip)
     rotate_flag = 0;
   else
     {
-#ifndef HAVE_ANDROID
-# if (defined USE_CAIRO || defined HAVE_XRENDER		\
-      || defined HAVE_NTGUI || defined HAVE_NS		\
-      || defined HAVE_HAIKU)
+# ifndef HAVE_ANDROID
+#  if (defined USE_CAIRO || defined USE_SKIA || defined HAVE_XRENDER \
+       || defined HAVE_NTGUI || defined HAVE_NS  \
+       || defined HAVE_HAIKU)
       int cos_r, sin_r;
       if (rotation == 0)
 	{
@@ -3161,10 +3367,10 @@ image_set_transform (struct frame *f, struct image *img)
 	  sin_r = 0;
 	  rotate_flag = 1;
 
-#ifdef HAVE_HAIKU
+#   ifdef HAVE_HAIKU
 	  extra_tx = width;
 	  extra_ty = 0;
-#endif
+#   endif
 	}
       else if (rotation == 90)
 	{
@@ -3174,11 +3380,11 @@ image_set_transform (struct frame *f, struct image *img)
 	  sin_r = 1;
 	  rotate_flag = 1;
 
-#if defined HAVE_HAIKU
+#   if defined HAVE_HAIKU
 	  if (!flip)
 	    extra_ty = height;
 	  extra_tx = 0;
-#endif
+#   endif
 	}
       else if (rotation == 180)
 	{
@@ -3186,11 +3392,11 @@ image_set_transform (struct frame *f, struct image *img)
 	  sin_r = 0;
 	  rotate_flag = 1;
 
-#ifdef HAVE_HAIKU
+#   ifdef HAVE_HAIKU
 	  if (!flip)
 	    extra_tx = width;
 	  extra_ty = height;
-#endif
+#   endif
 	}
       else if (rotation == 270)
 	{
@@ -3200,29 +3406,33 @@ image_set_transform (struct frame *f, struct image *img)
 	  sin_r = -1;
 	  rotate_flag = 1;
 
-#ifdef HAVE_HAIKU
+#   ifdef HAVE_HAIKU
 	  extra_tx = width;
 
 	  if (flip)
 	    extra_ty = height;
-#endif
+#   endif
 	}
 
       if (0 < rotate_flag)
 	{
-#  if defined USE_CAIRO || defined HAVE_XRENDER || defined HAVE_ANDROID
+#   if defined USE_CAIRO || defined USE_SKIA || defined HAVE_XRENDER \
+     || defined HAVE_ANDROID
 	  /* 1. Translate so (0, 0) is in the center of the image.  */
-	  matrix3x3 t
-	    = { [0][0] = 1,
-					[1][1] = 1,
-		[2][0] = img->width*.5, [2][1] = img->height*.5, [2][2] = 1 };
+	  matrix3x3 t = { [0][0] = 1,
+			  [1][1] = 1,
+			  [2][0] = img->width * .5,
+			  [2][1] = img->height * .5,
+			  [2][2] = 1 };
 	  matrix3x3 u;
 	  matrix3x3_mult (t, matrix, u);
 
 	  /* 2. Rotate.  */
-	  matrix3x3 rot = { [0][0] = cos_r, [0][1] = -sin_r,
-			    [1][0] = sin_r, [1][1] = cos_r,
-							     [2][2] = 1 };
+	  matrix3x3 rot = { [0][0] = cos_r,
+			    [0][1] = -sin_r,
+			    [1][0] = sin_r,
+			    [1][1] = cos_r,
+			    [2][2] = 1 };
 	  matrix3x3 v;
 	  matrix3x3_mult (rot, u, v);
 
@@ -3235,42 +3445,46 @@ image_set_transform (struct frame *f, struct image *img)
 	      t[2][0] = -t[2][0];
 	    }
 	  matrix3x3_mult (t, v, matrix);
-#  else
+#   else
 	  /* 1. Translate so (0, 0) is in the center of the image.  */
-	  matrix3x3 t
-	    = { [0][0] = 1,
-					 [1][1] = 1,
-		[2][0] = img->width*-.5, [2][1] = img->height*-.5, [2][2] = 1 };
+	  matrix3x3 t = { [0][0] = 1,
+			  [1][1] = 1,
+			  [2][0] = img->width * -.5,
+			  [2][1] = img->height * -.5,
+			  [2][2] = 1 };
 	  matrix3x3 u;
 	  matrix3x3_mult (matrix, t, u);
 
 	  /* 2. Rotate.  */
-	  matrix3x3 rot = { [0][0] = cos_r,  [0][1] = sin_r,
-			    [1][0] = -sin_r, [1][1] = cos_r,
-							     [2][2] = 1 };
+	  matrix3x3 rot = { [0][0] = cos_r,
+			    [0][1] = sin_r,
+			    [1][0] = -sin_r,
+			    [1][1] = cos_r,
+			    [2][2] = 1 };
 	  matrix3x3 v;
 	  matrix3x3_mult (u, rot, v);
 
 	  /* 3. Translate back.  Flip horizontally if requested.  */
 	  t[2][0] = width * .5;
 	  t[2][1] = height * .5;
-	  if (flip) t[0][0] = -t[0][0];
+	  if (flip)
+	    t[0][0] = -t[0][0];
 	  matrix3x3_mult (v, t, matrix);
-#  endif
+#   endif
 	  img->width = width;
 	  img->height = height;
 	}
-# endif
-#else
+#  endif
+# else
       /* Calculate the inverse transform from the destination to the
 	 source.  The matrix is currently identity with scale
 	 applied.
 
-         This code makes more sense to me than what lies above.  But
-         I'm not touching what works.  */
+	 This code makes more sense to me than what lies above.  But
+	 I'm not touching what works.  */
 
-      if (rotation != 0 && rotation != 90
-	  && rotation != 180 && rotation != 270)
+      if (rotation != 0 && rotation != 90 && rotation != 180
+	  && rotation != 270)
 	{
 	  rotate_flag = 0;
 	  goto bail;
@@ -3345,54 +3559,79 @@ image_set_transform (struct frame *f, struct image *img)
 	  img->height = width;
 	  img->width = height;
 	}
-    bail:
-      ;
-#endif
+    bail:;
+# endif
     }
 
   if (rotate_flag < 0)
     image_error ("No native support for rotation by %g degrees",
 		 make_float (rotation));
 
-# if defined (HAVE_NS)
+# if defined(HAVE_NS)
   /* Under NS the transform is applied to the drawing surface at
      drawing time, so store it for later.  */
   ns_image_set_transform (img->pixmap, matrix);
   ns_image_set_smoothing (img->pixmap, smoothing);
+# elif defined USE_SKIA
+  memcpy (img->skia_transform, matrix, sizeof img->skia_transform);
+  img->skia_transform_smoothing = smoothing;
+  img->skia_transform_p = true;
+#  ifdef USE_CAIRO
+  /* For hybrid builds, also store in Cairo format for compatibility.
+   */
+  {
+    cairo_matrix_t cr_matrix
+      = { matrix[0][0], matrix[0][1], matrix[1][0],
+	  matrix[1][1], matrix[2][0], matrix[2][1] };
+    cairo_pattern_t *pattern = cairo_pattern_create_rgb (0, 0, 0);
+    cairo_pattern_set_matrix (pattern, &cr_matrix);
+    cairo_pattern_set_filter (pattern, smoothing
+					 ? CAIRO_FILTER_BEST
+					 : CAIRO_FILTER_NEAREST);
+    /* Dummy solid color pattern just to record pattern matrix.  */
+    img->cr_data = pattern;
+  }
+#  endif
 # elif defined USE_CAIRO
-  cairo_matrix_t cr_matrix = {matrix[0][0], matrix[0][1], matrix[1][0],
-			      matrix[1][1], matrix[2][0], matrix[2][1]};
+  cairo_matrix_t cr_matrix
+    = { matrix[0][0], matrix[0][1], matrix[1][0],
+	matrix[1][1], matrix[2][0], matrix[2][1] };
   cairo_pattern_t *pattern = cairo_pattern_create_rgb (0, 0, 0);
   cairo_pattern_set_matrix (pattern, &cr_matrix);
   cairo_pattern_set_filter (pattern, smoothing
-                            ? CAIRO_FILTER_BEST : CAIRO_FILTER_NEAREST);
+				       ? CAIRO_FILTER_BEST
+				       : CAIRO_FILTER_NEAREST);
   /* Dummy solid color pattern just to record pattern matrix.  */
   img->cr_data = pattern;
-# elif defined (HAVE_XRENDER)
+# elif defined(HAVE_XRENDER)
   if (img->picture)
     {
-      XTransform tmat
-	= {{{XDoubleToFixed (matrix[0][0]),
-             XDoubleToFixed (matrix[1][0]),
-             XDoubleToFixed (matrix[2][0])},
-	    {XDoubleToFixed (matrix[0][1]),
-             XDoubleToFixed (matrix[1][1]),
-             XDoubleToFixed (matrix[2][1])},
-	    {XDoubleToFixed (matrix[0][2]),
-             XDoubleToFixed (matrix[1][2]),
-             XDoubleToFixed (matrix[2][2])}}};
+      XTransform tmat = { { { XDoubleToFixed (matrix[0][0]),
+			      XDoubleToFixed (matrix[1][0]),
+			      XDoubleToFixed (matrix[2][0]) },
+			    { XDoubleToFixed (matrix[0][1]),
+			      XDoubleToFixed (matrix[1][1]),
+			      XDoubleToFixed (matrix[2][1]) },
+			    { XDoubleToFixed (matrix[0][2]),
+			      XDoubleToFixed (matrix[1][2]),
+			      XDoubleToFixed (matrix[2][2]) } } };
 
       XRenderSetPictureFilter (FRAME_X_DISPLAY (f), img->picture,
-                               smoothing ? FilterBest : FilterNearest, 0, 0);
-      XRenderSetPictureTransform (FRAME_X_DISPLAY (f), img->picture, &tmat);
+			       smoothing ? FilterBest : FilterNearest,
+			       0, 0);
+      XRenderSetPictureTransform (FRAME_X_DISPLAY (f), img->picture,
+				  &tmat);
 
       if (img->mask_picture)
-        {
-          XRenderSetPictureFilter (FRAME_X_DISPLAY (f), img->mask_picture,
-                                   smoothing ? FilterBest : FilterNearest, 0, 0);
-          XRenderSetPictureTransform (FRAME_X_DISPLAY (f), img->mask_picture,
-                                      &tmat);
-        }
+	{
+	  XRenderSetPictureFilter (FRAME_X_DISPLAY (f),
+				   img->mask_picture,
+				   smoothing ? FilterBest
+					     : FilterNearest,
+				   0, 0);
+	  XRenderSetPictureTransform (FRAME_X_DISPLAY (f),
+				      img->mask_picture, &tmat);
+	}
     }
 # elif defined HAVE_NTGUI
   /* Store the transform matrix for application at draw time.  */
@@ -3400,8 +3639,8 @@ image_set_transform (struct frame *f, struct image *img)
   img->xform.eM12 = matrix[0][1];
   img->xform.eM21 = matrix[1][0];
   img->xform.eM22 = matrix[1][1];
-  img->xform.eDx  = matrix[2][0];
-  img->xform.eDy  = matrix[2][1];
+  img->xform.eDx = matrix[2][0];
+  img->xform.eDy = matrix[2][1];
 # elif defined HAVE_HAIKU
   /* Store the transform in the struct image for later.  */
   memcpy (&img->transform, &matrix, sizeof matrix);
@@ -3428,15 +3667,13 @@ image_set_transform (struct frame *f, struct image *img)
   image = image_get_x_image (f, img, false);
 
   /* Make the transformed image.  */
-  transformed_image = android_create_image (image->depth,
-					    ANDROID_Z_PIXMAP,
-					    NULL, img->width,
-					    img->height);
+  transformed_image
+    = android_create_image (image->depth, ANDROID_Z_PIXMAP, NULL,
+			    img->width, img->height);
 
   /* Allocate memory for that image.  */
-  transformed_image->data
-    = xmalloc (transformed_image->bytes_per_line
-	       * transformed_image->height);
+  transformed_image->data = xmalloc (transformed_image->bytes_per_line
+				     * transformed_image->height);
 
   /* Do the transform.  */
   transform.m1 = matrix[0][0];
@@ -3462,7 +3699,7 @@ image_set_transform (struct frame *f, struct image *img)
 
   img->ximg = transformed_image;
 
-#ifndef ANDROID_STUBIFY
+#  ifndef ANDROID_STUBIFY
   /* Then replace the pixmap.  */
   android_free_pixmap (img->pixmap);
 
@@ -3471,9 +3708,9 @@ image_set_transform (struct frame *f, struct image *img)
   img->pixmap = android_create_pixmap (img->width, img->height,
 				       transformed_image->depth);
   android_put_image (img->pixmap, transformed_image);
-#else
+#  else
   emacs_abort ();
-#endif
+#  endif
 
   /* Now, transform the mask.  The mask should be depth 1, and is
      always transformed using a nearest neighbor filter.  */
@@ -3481,9 +3718,9 @@ image_set_transform (struct frame *f, struct image *img)
   if (img->mask_img || img->mask)
     {
       image = image_get_x_image (f, img, true);
-      transformed_image = android_create_image (1, ANDROID_Z_PIXMAP,
-						NULL, img->width,
-						img->height);
+      transformed_image
+	= android_create_image (1, ANDROID_Z_PIXMAP, NULL, img->width,
+				img->height);
       transformed_image->data
 	= xmalloc (transformed_image->bytes_per_line
 		   * transformed_image->height);
@@ -3498,24 +3735,25 @@ image_set_transform (struct frame *f, struct image *img)
 
       img->mask_img = transformed_image;
 
-#ifndef ANDROID_STUBIFY
+#  ifndef ANDROID_STUBIFY
       if (img->mask)
 	android_free_pixmap (img->mask);
 
       img->mask = ANDROID_NONE;
       img->mask = android_create_pixmap (img->width, img->height, 1);
       android_put_image (img->mask, transformed_image);
-#endif
+#  endif
     }
 
-  /* Done! */
-#endif
+    /* Done! */
+# endif
 }
 
 #endif /* HAVE_IMAGEMAGICK || HAVE_NATIVE_TRANSFORMS */
 
 /* Return the id of image with Lisp specification SPEC on frame F.
-   SPEC must be a valid Lisp image specification (see valid_image_p).  */
+   SPEC must be a valid Lisp image specification (see valid_image_p).
+ */
 
 ptrdiff_t
 lookup_image (struct frame *f, Lisp_Object spec, int face_id)
@@ -3575,11 +3813,11 @@ lookup_image (struct frame *f, Lisp_Object spec, int face_id)
 	  Lisp_Object value;
 
 	  value = image_spec_value (spec, QCwidth, NULL);
-	  img->width = (FIXNUMP (value)
-			? XFIXNAT (value) : DEFAULT_IMAGE_WIDTH);
+	  img->width = (FIXNUMP (value) ? XFIXNAT (value)
+					: DEFAULT_IMAGE_WIDTH);
 	  value = image_spec_value (spec, QCheight, NULL);
-	  img->height = (FIXNUMP (value)
-			 ? XFIXNAT (value) : DEFAULT_IMAGE_HEIGHT);
+	  img->height = (FIXNUMP (value) ? XFIXNAT (value)
+					 : DEFAULT_IMAGE_HEIGHT);
 	}
       else
 	{
@@ -3606,34 +3844,36 @@ lookup_image (struct frame *f, Lisp_Object spec, int face_id)
 
 	  relief = image_spec_value (spec, QCrelief, NULL);
 	  relief_bound = INT_MAX - max (img->hmargin, img->vmargin);
-	  if (RANGED_FIXNUMP (- relief_bound, relief, relief_bound))
+	  if (RANGED_FIXNUMP (-relief_bound, relief, relief_bound))
 	    {
 	      img->relief = XFIXNUM (relief);
 	      img->hmargin += eabs (img->relief);
 	      img->vmargin += eabs (img->relief);
 	    }
 
-	  if (! img->background_valid)
+	  if (!img->background_valid)
 	    {
 	      bg = image_spec_value (img->spec, QCbackground, NULL);
 	      if (!NILP (bg))
 		{
 		  img->background
-		    = image_alloc_image_color (f, img, bg, background);
+		    = image_alloc_image_color (f, img, bg,
+					       background);
 		  img->background_valid = 1;
 		}
 	    }
 
 	  /* Do image transformations and compute masks, unless we
 	     don't have the image yet.  */
-	  if (!EQ (builtin_lisp_symbol (img->type->type), Qpostscript))
+	  if (!EQ (builtin_lisp_symbol (img->type->type),
+		   Qpostscript))
 	    postprocess_image (f, img);
 
-          /* postprocess_image above may modify the image or the mask,
-             relying on the image's real width and height, so
-             image_set_transform must be called after it.  */
+	  /* postprocess_image above may modify the image or the mask,
+	     relying on the image's real width and height, so
+	     image_set_transform must be called after it.  */
 #ifdef HAVE_NATIVE_TRANSFORMS
-          image_set_transform (f, img);
+	  image_set_transform (f, img);
 #endif
 	}
 
@@ -3647,7 +3887,6 @@ lookup_image (struct frame *f, Lisp_Object spec, int face_id)
   /* Value is the image id.  */
   return img->id;
 }
-
 
 /* Cache image IMG in the image cache of frame F.  */
 
@@ -3670,7 +3909,8 @@ cache_image (struct frame *f, struct image *img)
 
   /* If no free slot found, maybe enlarge c->images.  */
   if (i == c->used && c->used == c->size)
-    c->images = xpalloc (c->images, &c->size, 1, -1, sizeof *c->images);
+    c->images
+      = xpalloc (c->images, &c->size, 1, -1, sizeof *c->images);
 
   /* Add IMG to c->images, and assign IMG an id.  */
   c->images[i] = img;
@@ -3687,8 +3927,7 @@ cache_image (struct frame *f, struct image *img)
   c->buckets[i] = img;
 }
 
-
-#if defined (HAVE_WEBP) || defined (HAVE_GIF)
+#if defined(HAVE_WEBP) || defined(HAVE_GIF)
 
 # ifdef HAVE_GIF
 struct gif_anim_handle
@@ -3773,14 +4012,15 @@ static void
 anim_prune_animation_cache (Lisp_Object clear)
 {
   struct anim_cache **pcache = &anim_cache;
-  struct timespec old = timespec_sub (current_timespec (),
-				      make_timespec (60, 0));
+  struct timespec old
+    = timespec_sub (current_timespec (), make_timespec (60, 0));
 
   while (*pcache)
     {
       struct anim_cache *cache = *pcache;
       if (EQ (clear, Qt)
-	  || (NILP (clear) && timespec_cmp (old, cache->update_time) > 0)
+	  || (NILP (clear)
+	      && timespec_cmp (old, cache->update_time) > 0)
 	  || EQ (clear, cache->spec))
 	{
 	  if (cache->destructor)
@@ -3804,11 +4044,11 @@ anim_get_animation_cache (Lisp_Object spec)
   while (1)
     {
       cache = *pcache;
-      if (! cache)
+      if (!cache)
 	{
-          *pcache = cache = anim_create_cache (spec);
-          break;
-        }
+	  *pcache = cache = anim_create_cache (spec);
+	  break;
+	}
       if (EQ (spec, cache->spec))
 	break;
       pcache = &cache->next;
@@ -3818,7 +4058,7 @@ anim_get_animation_cache (Lisp_Object spec)
   return cache;
 }
 
-#endif  /* HAVE_WEBP || HAVE_GIF */
+#endif /* HAVE_WEBP || HAVE_GIF */
 
 /* Mark Lisp objects in image IMG.  */
 static void
@@ -3845,18 +4085,17 @@ mark_image_cache (struct image_cache *c)
     }
 
 #if defined HAVE_WEBP || defined HAVE_GIF
-  for (struct anim_cache *cache = anim_cache; cache; cache = cache->next)
+  for (struct anim_cache *cache = anim_cache; cache;
+       cache = cache->next)
     mark_object (cache->spec);
 #endif
 }
-
-
 
 /***********************************************************************
-			  X / NS / W32 support code
-             Most of this code is shared with Android to make
-             it easier to maintain.
- ***********************************************************************/
+			  X / NS / W32 support code
+	     Most of this code is shared with Android to make
+	     it easier to maintain.
+  ***********************************************************************/
 
 #if defined HAVE_X_WINDOWS || defined HAVE_ANDROID
 
@@ -3869,17 +4108,18 @@ x_check_image_size (XImage *ximg, int width, int height)
   enum
   {
     XLIB_BYTES_MAX = min (INT_MAX, UINT_MAX),
-    X_IMAGE_BYTES_MAX = min (XLIB_BYTES_MAX, min (PTRDIFF_MAX, SIZE_MAX))
+    X_IMAGE_BYTES_MAX
+    = min (XLIB_BYTES_MAX, min (PTRDIFF_MAX, SIZE_MAX))
   };
 
   int bitmap_pad, depth, bytes_per_line;
   if (ximg)
     {
-#ifndef HAVE_ANDROID
+# ifndef HAVE_ANDROID
       bitmap_pad = ximg->bitmap_pad;
-#else
+# else
       bitmap_pad = (ximg->depth == 1 ? 8 : 32);
-#endif
+# endif
       depth = ximg->depth;
       bytes_per_line = ximg->bytes_per_line;
     }
@@ -3894,38 +4134,41 @@ x_check_image_size (XImage *ximg, int width, int height)
 }
 
 static bool
-x_create_x_image_and_pixmap (struct frame *f, int width, int height, int depth,
-			     XImage **ximg, Pixmap *pixmap)
+x_create_x_image_and_pixmap (struct frame *f, int width, int height,
+			     int depth, XImage **ximg, Pixmap *pixmap)
 {
-#ifndef HAVE_ANDROID
+# ifndef HAVE_ANDROID
   Display *display = FRAME_X_DISPLAY (f);
   Drawable drawable = FRAME_X_DRAWABLE (f);
-#endif
+# endif
 
   eassert (input_blocked_p ());
 
   if (depth <= 0)
     depth = FRAME_DISPLAY_INFO (f)->n_planes;
-#ifndef HAVE_ANDROID
-  *ximg = XCreateImage (display, FRAME_X_VISUAL (f),
-			depth, ZPixmap, 0, NULL, width, height,
-			depth > 16 ? 32 : depth > 8 ? 16 : 8, 0);
-#else
+# ifndef HAVE_ANDROID
+  *ximg = XCreateImage (display, FRAME_X_VISUAL (f), depth, ZPixmap,
+			0, NULL, width, height,
+			depth > 16  ? 32
+			: depth > 8 ? 16
+				    : 8,
+			0);
+# else
   *ximg = android_create_image (depth, ANDROID_Z_PIXMAP, NULL, width,
 				height);
-#endif
+# endif
   if (*ximg == NULL)
     {
       image_error ("Unable to allocate X image");
       return 0;
     }
 
-  if (! x_check_image_size (*ximg, width, height))
+  if (!x_check_image_size (*ximg, width, height))
     {
       x_destroy_x_image (*ximg);
       *ximg = NULL;
-      image_error ("Image too large (%dx%d)",
-		   make_fixnum (width), make_fixnum (height));
+      image_error ("Image too large (%dx%d)", make_fixnum (width),
+		   make_fixnum (height));
       return 0;
     }
 
@@ -3933,15 +4176,15 @@ x_create_x_image_and_pixmap (struct frame *f, int width, int height, int depth,
   (*ximg)->data = xmalloc ((*ximg)->bytes_per_line * height);
 
   /* Allocate a pixmap of the same size.  */
-#ifndef HAVE_ANDROID
+# ifndef HAVE_ANDROID
   *pixmap = XCreatePixmap (display, drawable, width, height, depth);
-#else
-#ifndef ANDROID_STUBIFY
+# else
+#  ifndef ANDROID_STUBIFY
   *pixmap = android_create_pixmap (width, height, depth);
-#else
+#  else
   emacs_abort ();
-#endif
-#endif
+#  endif
+# endif
   if (*pixmap == NO_PIXMAP)
     {
       x_destroy_x_image (*ximg);
@@ -3962,17 +4205,18 @@ x_destroy_x_image (XImage *ximg)
       ximg->data = NULL;
     }
 
-#ifndef HAVE_ANDROID
+# ifndef HAVE_ANDROID
   XDestroyImage (ximg);
-#else
+# else
   android_destroy_image (ximg);
-#endif
+# endif
 }
 
 # if !defined USE_CAIRO && defined HAVE_XRENDER
 /* Create and return an XRender Picture for XRender transforms.  */
 static Picture
-x_create_xrender_picture (struct frame *f, Emacs_Pixmap pixmap, int depth)
+x_create_xrender_picture (struct frame *f, Emacs_Pixmap pixmap,
+			  int depth)
 {
   Picture p = None;
   Display *display = FRAME_X_DISPLAY (f);
@@ -3981,33 +4225,39 @@ x_create_xrender_picture (struct frame *f, Emacs_Pixmap pixmap, int depth)
     {
       if (depth <= 0)
 	depth = FRAME_DISPLAY_INFO (f)->n_planes;
-      if (depth == 32 || depth == 24 || depth == 8 || depth == 4 || depth == 1)
-        {
-          /* FIXME: Do we need to handle all possible bit depths?
-             XRenderFindStandardFormat supports PictStandardARGB32,
-             PictStandardRGB24, PictStandardA8, PictStandardA4,
-             PictStandardA1, and PictStandardNUM (what is this?!).
+      if (depth == 32 || depth == 24 || depth == 8 || depth == 4
+	  || depth == 1)
+	{
+	  /* FIXME: Do we need to handle all possible bit depths?
+	     XRenderFindStandardFormat supports PictStandardARGB32,
+	     PictStandardRGB24, PictStandardA8, PictStandardA4,
+	     PictStandardA1, and PictStandardNUM (what is this?!).
 
-             XRenderFindFormat may support more, but I don't
-             understand the documentation.  */
-          XRenderPictFormat *format;
-          format = XRenderFindStandardFormat (display,
-                                              depth == 32 ? PictStandardARGB32
-                                              : depth == 24 ? PictStandardRGB24
-                                              : depth == 8 ? PictStandardA8
-                                              : depth == 4 ? PictStandardA4
-                                              : PictStandardA1);
+	     XRenderFindFormat may support more, but I don't
+	     understand the documentation.  */
+	  XRenderPictFormat *format;
+	  format
+	    = XRenderFindStandardFormat (display,
+					 depth == 32
+					   ? PictStandardARGB32
+					 : depth == 24
+					   ? PictStandardRGB24
+					 : depth == 8 ? PictStandardA8
+					 : depth == 4
+					   ? PictStandardA4
+					   : PictStandardA1);
 
-          /* Set the Picture repeat to "pad".  This means when
-             operations look at pixels outside the image area they
-             will use the value of the nearest real pixel instead of
-             using a transparent black pixel.  */
-          XRenderPictureAttributes attr;
-          unsigned long attr_mask = CPRepeat;
-          attr.repeat = RepeatPad;
+	  /* Set the Picture repeat to "pad".  This means when
+	     operations look at pixels outside the image area they
+	     will use the value of the nearest real pixel instead of
+	     using a transparent black pixel.  */
+	  XRenderPictureAttributes attr;
+	  unsigned long attr_mask = CPRepeat;
+	  attr.repeat = RepeatPad;
 
-          p = XRenderCreatePicture (display, pixmap, format, attr_mask, &attr);
-        }
+	  p = XRenderCreatePicture (display, pixmap, format,
+				    attr_mask, &attr);
+	}
       else
 	image_error ("Specified image bit depth is not supported by XRender");
     }
@@ -4023,13 +4273,16 @@ x_create_xrender_picture (struct frame *f, Emacs_Pixmap pixmap, int depth)
    If XIMG is null, assume it is a bitmap.  */
 
 static bool
-image_check_image_size (Emacs_Pix_Container ximg, int width, int height)
+image_check_image_size (Emacs_Pix_Container ximg, int width,
+			int height)
 {
-#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) && !defined USE_CAIRO
+#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) \
+  && !defined USE_CAIRO
   return x_check_image_size (ximg, width, height);
 #else
-  /* FIXME: Implement this check for the HAVE_NS and HAVE_NTGUI cases.
-     For now, assume that every image size is allowed on these systems.  */
+  /* FIXME: Implement this check for the HAVE_NS and HAVE_NTGUI
+     cases. For now, assume that every image size is allowed on
+     these systems.  */
   return 1;
 #endif
 }
@@ -4045,11 +4298,13 @@ image_check_image_size (Emacs_Pix_Container ximg, int width, int height)
    should indicate the bit depth of the image.  */
 
 static bool
-image_create_x_image_and_pixmap_1 (struct frame *f, int width, int height, int depth,
-                                   Emacs_Pix_Container *pimg,
-                                   Emacs_Pixmap *pixmap, Picture *picture)
+image_create_x_image_and_pixmap_1 (struct frame *f, int width,
+				   int height, int depth,
+				   Emacs_Pix_Container *pimg,
+				   Emacs_Pixmap *pixmap,
+				   Picture *picture)
 {
-#ifdef USE_CAIRO
+#if defined USE_CAIRO || defined USE_SKIA
   eassert (input_blocked_p ());
 
   /* Allocate a pixmap of the same size.  */
@@ -4064,7 +4319,8 @@ image_create_x_image_and_pixmap_1 (struct frame *f, int width, int height, int d
   *pimg = *pixmap;
   return 1;
 #elif defined HAVE_X_WINDOWS || defined HAVE_ANDROID
-  if (!x_create_x_image_and_pixmap (f, width, height, depth, pimg, pixmap))
+  if (!x_create_x_image_and_pixmap (f, width, height, depth, pimg,
+				    pixmap))
     return 0;
 # ifdef HAVE_XRENDER
   if (picture)
@@ -4109,8 +4365,8 @@ image_create_x_image_and_pixmap_1 (struct frame *f, int width, int height, int d
   if (depth == 0)
     depth = 24;
 
-  if (depth != 1 && depth != 4 && depth != 8
-      && depth != 16 && depth != 24 && depth != 32)
+  if (depth != 1 && depth != 4 && depth != 8 && depth != 16
+      && depth != 24 && depth != 32)
     {
       image_error ("Invalid image bit depth specified");
       return 0;
@@ -4127,13 +4383,15 @@ image_create_x_image_and_pixmap_1 (struct frame *f, int width, int height, int d
   if (depth < 16)
     palette_colors = 1 << (depth - 1);
 
-  *pimg = xmalloc (sizeof (XImage) + palette_colors * sizeof (RGBQUAD));
+  *pimg
+    = xmalloc (sizeof (XImage) + palette_colors * sizeof (RGBQUAD));
 
   header = &(*pimg)->info.bmiHeader;
   memset (&(*pimg)->info, 0, sizeof (BITMAPINFO));
   header->biSize = sizeof (*header);
   header->biWidth = width;
-  header->biHeight = -height;  /* negative indicates a top-down bitmap.  */
+  header->biHeight
+    = -height; /* negative indicates a top-down bitmap.  */
   header->biPlanes = 1;
   header->biBitCount = depth;
   header->biCompression = BI_RGB;
@@ -4149,17 +4407,17 @@ image_create_x_image_and_pixmap_1 (struct frame *f, int width, int height, int d
       /* bmiColors is a variable-length array declared by w32api
 	 headers as bmiColors[1], which triggers a warning under
 	 -Warray-bounds; shut that up.  */
-#     if GNUC_PREREQ (4, 4, 0)
-#      pragma GCC push_options
-#      pragma GCC diagnostic ignored "-Warray-bounds"
-#     endif
+# if GNUC_PREREQ(4, 4, 0)
+#  pragma GCC push_options
+#  pragma GCC diagnostic ignored "-Warray-bounds"
+# endif
       (*pimg)->info.bmiColors[1].rgbBlue = 255;
       (*pimg)->info.bmiColors[1].rgbGreen = 255;
       (*pimg)->info.bmiColors[1].rgbRed = 255;
       (*pimg)->info.bmiColors[1].rgbReserved = 0;
-#     if GNUC_PREREQ (4, 4, 0)
-#      pragma GCC pop_options
-#     endif
+# if GNUC_PREREQ(4, 4, 0)
+#  pragma GCC pop_options
+# endif
     }
 
   hdc = get_frame_dc (f);
@@ -4167,7 +4425,8 @@ image_create_x_image_and_pixmap_1 (struct frame *f, int width, int height, int d
   /* Create a DIBSection and raster array for the bitmap,
      and store its handle in *pixmap.  */
   *pixmap = CreateDIBSection (hdc, &(*pimg)->info,
-			      (depth < 16) ? DIB_PAL_COLORS : DIB_RGB_COLORS,
+			      (depth < 16) ? DIB_PAL_COLORS
+					   : DIB_RGB_COLORS,
 			      /* casting avoids a GCC warning */
 			      (void **) &(*pimg)->data, NULL, 0);
 
@@ -4201,32 +4460,33 @@ image_create_x_image_and_pixmap_1 (struct frame *f, int width, int height, int d
 #endif
 }
 
-
-/* Destroy Emacs_Pix_Container PIMG.  Free data associated with PIMG.  */
+/* Destroy Emacs_Pix_Container PIMG.  Free data associated with PIMG.
+ */
 
 static void
 image_destroy_x_image (Emacs_Pix_Container pimg)
 {
-#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) && !defined USE_CAIRO
+#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) \
+  && !defined USE_CAIRO
   x_destroy_x_image (pimg);
 #else
   eassert (input_blocked_p ());
   if (pimg)
     {
-#if defined USE_CAIRO || defined HAVE_HAIKU || defined HAVE_NS
-      /* On these systems, Emacs_Pix_Containers always point to the same
-	 data as pixmaps in `struct image', and therefore must never be
-	 freed separately.  */
-#endif	/* USE_CAIRO || HAVE_HAIKU || HAVE_NS */
-#ifdef HAVE_NTGUI
+# if defined USE_CAIRO || defined USE_SKIA || defined HAVE_HAIKU \
+   || defined HAVE_NS
+      /* On these systems, Emacs_Pix_Containers always point to the
+	 same data as pixmaps in `struct image', and therefore must
+	 never be freed separately.  */
+# endif /* USE_CAIRO || USE_SKIA || HAVE_HAIKU || HAVE_NS */
+# ifdef HAVE_NTGUI
       /* Data will be freed by DestroyObject.  */
       pimg->data = NULL;
       xfree (pimg);
-#endif /* HAVE_NTGUI */
+# endif /* HAVE_NTGUI */
     }
 #endif
 }
-
 
 /* Put Emacs_Pix_Container PIMG into pixmap PIXMAP on frame F.
    WIDTH and HEIGHT are width and height of both the image and
@@ -4234,9 +4494,10 @@ image_destroy_x_image (Emacs_Pix_Container pimg)
 
 static void
 gui_put_x_image (struct frame *f, Emacs_Pix_Container pimg,
-                 Emacs_Pixmap pixmap, int width, int height)
+		 Emacs_Pixmap pixmap, int width, int height)
 {
-#if defined USE_CAIRO || defined HAVE_HAIKU || defined HAVE_NS
+#if defined USE_CAIRO || defined USE_SKIA || defined HAVE_HAIKU \
+  || defined HAVE_NS
   eassert (pimg == pixmap);
 #elif defined HAVE_X_WINDOWS
   GC gc;
@@ -4244,20 +4505,21 @@ gui_put_x_image (struct frame *f, Emacs_Pix_Container pimg,
   eassert (input_blocked_p ());
   gc = XCreateGC (FRAME_X_DISPLAY (f), pixmap, 0, NULL);
   XPutImage (FRAME_X_DISPLAY (f), pixmap, gc, pimg, 0, 0, 0, 0,
-             pimg->width, pimg->height);
+	     pimg->width, pimg->height);
   XFreeGC (FRAME_X_DISPLAY (f), gc);
 #elif defined HAVE_ANDROID
   android_put_image (pixmap, pimg);
 #endif /* HAVE_ANDROID */
 }
 
-/* Thin wrapper for image_create_x_image_and_pixmap_1, so that it matches
-   with image_put_x_image.  */
+/* Thin wrapper for image_create_x_image_and_pixmap_1, so that it
+   matches with image_put_x_image.  */
 
 static bool
 image_create_x_image_and_pixmap (struct frame *f, struct image *img,
 				 int width, int height, int depth,
-				 Emacs_Pix_Container *ximg, bool mask_p)
+				 Emacs_Pix_Container *ximg,
+				 bool mask_p)
 {
   eassert ((!mask_p ? img->pixmap : img->mask) == NO_PIXMAP);
 
@@ -4265,22 +4527,25 @@ image_create_x_image_and_pixmap (struct frame *f, struct image *img,
 #if !defined USE_CAIRO && defined HAVE_XRENDER
   picture = !mask_p ? &img->picture : &img->mask_picture;
 #endif
-  return image_create_x_image_and_pixmap_1 (f, width, height, depth, ximg,
-                                            !mask_p ? &img->pixmap : &img->mask,
-                                            picture);
+  return image_create_x_image_and_pixmap_1 (f, width, height, depth,
+					    ximg,
+					    !mask_p ? &img->pixmap
+						    : &img->mask,
+					    picture);
 }
 
-/* Put pixel image PIMG into image IMG on frame F, as a mask if and only
-   if MASK_P.  On X, this simply records PIMG on a member of IMG, so
-   it can be put into the pixmap afterwards via image_sync_to_pixmaps.
-   On the other platforms, it puts PIMG into the pixmap, then frees
-   the pixel image and its buffer.  */
+/* Put pixel image PIMG into image IMG on frame F, as a mask if and
+   only if MASK_P.  On X, this simply records PIMG on a member of IMG,
+   so it can be put into the pixmap afterwards via
+   image_sync_to_pixmaps. On the other platforms, it puts PIMG into
+   the pixmap, then frees the pixel image and its buffer.  */
 
 static void
-image_put_x_image (struct frame *f, struct image *img, Emacs_Pix_Container ximg,
-		   bool mask_p)
+image_put_x_image (struct frame *f, struct image *img,
+		   Emacs_Pix_Container ximg, bool mask_p)
 {
-#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) && !defined USE_CAIRO
+#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) \
+  && !defined USE_CAIRO
   if (!mask_p)
     {
       eassert (img->ximg == NULL);
@@ -4293,12 +4558,13 @@ image_put_x_image (struct frame *f, struct image *img, Emacs_Pix_Container ximg,
     }
 #else
   gui_put_x_image (f, ximg, !mask_p ? img->pixmap : img->mask,
-                   img->width, img->height);
+		   img->width, img->height);
   image_destroy_x_image (ximg);
 #endif
 }
 
-#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) && !defined USE_CAIRO
+#if (defined HAVE_X_WINDOWS || defined HAVE_ANDROID) \
+  && !defined USE_CAIRO
 /* Put the X images recorded in IMG on frame F into pixmaps, then free
    the X images and their buffers.  */
 
@@ -4307,13 +4573,15 @@ image_sync_to_pixmaps (struct frame *f, struct image *img)
 {
   if (img->ximg)
     {
-      gui_put_x_image (f, img->ximg, img->pixmap, img->width, img->height);
+      gui_put_x_image (f, img->ximg, img->pixmap, img->width,
+		       img->height);
       image_destroy_x_image (img->ximg);
       img->ximg = NULL;
     }
   if (img->mask_img)
     {
-      gui_put_x_image (f, img->mask_img, img->mask, img->width, img->height);
+      gui_put_x_image (f, img->mask_img, img->mask, img->width,
+		       img->height);
       image_destroy_x_image (img->mask_img);
       img->mask_img = NULL;
     }
@@ -4326,8 +4594,8 @@ image_sync_to_pixmaps (struct frame *f, struct image *img)
    image_unget_x_image_or_dc.  */
 
 static HDC
-image_get_x_image_or_dc (struct frame *f, struct image *img, bool mask_p,
-			 HGDIOBJ *prev)
+image_get_x_image_or_dc (struct frame *f, struct image *img,
+			 bool mask_p, HGDIOBJ *prev)
 {
   HDC frame_dc = get_frame_dc (f);
   HDC ximg = CreateCompatibleDC (frame_dc);
@@ -4339,74 +4607,77 @@ image_get_x_image_or_dc (struct frame *f, struct image *img, bool mask_p,
 }
 
 static void
-image_unget_x_image_or_dc (struct image *img, bool mask_p,
-			   HDC ximg, HGDIOBJ prev)
+image_unget_x_image_or_dc (struct image *img, bool mask_p, HDC ximg,
+			   HGDIOBJ prev)
 {
   SelectObject (ximg, prev);
   DeleteDC (ximg);
 }
-#else  /* !HAVE_NTGUI */
+#else /* !HAVE_NTGUI */
 /* Get the X image for IMG on frame F.  The resulting X image data
    should be treated as read-only at least on X.  */
 
 static Emacs_Pix_Container
 image_get_x_image (struct frame *f, struct image *img, bool mask_p)
 {
-#if defined USE_CAIRO || defined (HAVE_HAIKU)
+# if defined USE_CAIRO || defined USE_SKIA || defined(HAVE_HAIKU)
   return !mask_p ? img->pixmap : img->mask;
-#elif defined HAVE_X_WINDOWS || defined HAVE_ANDROID
+# elif defined HAVE_X_WINDOWS || defined HAVE_ANDROID
   XImage *ximg_in_img = !mask_p ? img->ximg : img->mask_img;
 
   if (ximg_in_img)
     return ximg_in_img;
-#ifdef HAVE_XRENDER
+#  ifdef HAVE_XRENDER
   else if (img->picture)
-    return XGetImage (FRAME_X_DISPLAY (f), !mask_p ? img->pixmap : img->mask,
-		      0, 0, img->original_width, img->original_height, ~0, ZPixmap);
-#endif
-#ifndef HAVE_ANDROID
+    return XGetImage (FRAME_X_DISPLAY (f),
+		      !mask_p ? img->pixmap : img->mask, 0, 0,
+		      img->original_width, img->original_height, ~0,
+		      ZPixmap);
+#  endif
+#  ifndef HAVE_ANDROID
   else
-    return XGetImage (FRAME_X_DISPLAY (f), !mask_p ? img->pixmap : img->mask,
-		      0, 0, img->width, img->height, ~0, ZPixmap);
-#else
+    return XGetImage (FRAME_X_DISPLAY (f),
+		      !mask_p ? img->pixmap : img->mask, 0, 0,
+		      img->width, img->height, ~0, ZPixmap);
+#  else
   else
     return android_get_image (!mask_p ? img->pixmap : img->mask,
 			      ANDROID_Z_PIXMAP);
-#endif
-#elif defined (HAVE_NS)
+#  endif
+# elif defined(HAVE_NS)
   Emacs_Pix_Container pixmap = !mask_p ? img->pixmap : img->mask;
 
   ns_retain_object (pixmap);
   return pixmap;
-#endif
+# endif
 }
 
 static void
-image_unget_x_image (struct image *img, bool mask_p, Emacs_Pix_Container ximg)
+image_unget_x_image (struct image *img, bool mask_p,
+		     Emacs_Pix_Container ximg)
 {
-#ifdef USE_CAIRO
-#elif defined HAVE_X_WINDOWS || defined HAVE_ANDROID
+# ifdef USE_CAIRO
+# elif defined HAVE_X_WINDOWS || defined HAVE_ANDROID
   XImage *ximg_in_img = !mask_p ? img->ximg : img->mask_img;
 
   if (ximg_in_img)
     eassert (ximg == ximg_in_img);
-#ifdef HAVE_ANDROID
+#  ifdef HAVE_ANDROID
   else
     android_destroy_image (ximg);
-#else
+#  else
   else
     XDestroyImage (ximg);
-#endif
-#elif defined (HAVE_NS)
+#  endif
+# elif defined(HAVE_NS)
   ns_release_object (ximg);
-#endif
+# endif
 }
-#endif	/* !HAVE_NTGUI */
-
+#endif /* !HAVE_NTGUI */
 
 /***********************************************************************
-			      File Handling
- ***********************************************************************/
+			      File Handling
+  ***********************************************************************/
 
 /* Find image file FILE.  Look in data-directory/images, then
    x-bitmap-file-path.  Value is the full name of the file
@@ -4422,12 +4693,13 @@ image_find_image_fd (Lisp_Object file, image_fd *pfd)
   void *platform;
 
   /* TODO I think this should use something like image-load-path
-     instead.  Unfortunately, that can contain non-string elements.  */
+     instead.  Unfortunately, that can contain non-string elements. */
   search_path = Fcons (Fexpand_file_name (build_string ("images"),
 					  Vdata_directory),
 		       Vx_bitmap_file_path);
 
-  /* Try to find FILE in data-directory/images, then x-bitmap-file-path.  */
+  /* Try to find FILE in data-directory/images, then
+   * x-bitmap-file-path.  */
   platform = NULL;
   fd = openp (search_path, file, Qnil, &file_found,
 	      pfd ? Qt : make_fixnum (R_OK), false, false,
@@ -4500,8 +4772,8 @@ slurp_file (image_fd fd, ptrdiff_t *size)
       specpdl_ref count = SPECPDL_INDEX ();
       record_unwind_protect_ptr (fclose_unwind, fp);
 
-      if (sys_fstat (fileno (fp), &st) == 0
-	  && 0 <= st.st_size && st.st_size < min (PTRDIFF_MAX, SIZE_MAX))
+      if (sys_fstat (fileno (fp), &st) == 0 && 0 <= st.st_size
+	  && st.st_size < min (PTRDIFF_MAX, SIZE_MAX))
 	{
 	  /* Report an error if we read past the purported EOF.
 	     This can happen if the file grows as we read it.  */
@@ -4534,8 +4806,7 @@ slurp_file (image_fd fd, ptrdiff_t *size)
       /* Read one byte past the end of the file.  That allows
 	 detecting if the file grows as it is being read.  */
 
-      if (android_asset_read (fd, buf,
-			      st.st_size + 1) == st.st_size)
+      if (android_asset_read (fd, buf, st.st_size + 1) == st.st_size)
 	*size = st.st_size;
       else
 	{
@@ -4560,7 +4831,8 @@ slurp_file (image_fd fd, ptrdiff_t *size)
    IMAGE_TYPE describes the image type (e.g. "PNG").  */
 
 static char *
-slurp_image (Lisp_Object filename, ptrdiff_t *size, const char *image_type)
+slurp_image (Lisp_Object filename, ptrdiff_t *size,
+	     const char *image_type)
 {
   image_fd fd;
   Lisp_Object file = image_find_image_fd (filename, &fd);
@@ -4572,18 +4844,15 @@ slurp_image (Lisp_Object filename, ptrdiff_t *size, const char *image_type)
   char *result = slurp_file (fd, size);
   if (result == NULL)
     image_error ("Error loading %s image `%s'",
-		 build_unibyte_string (image_type),
-		 file);
+		 build_unibyte_string (image_type), file);
   return result;
 }
-
 
 /***********************************************************************
-			      XBM images
- ***********************************************************************/
+			      XBM images
+  ***********************************************************************/
 
 static bool xbm_file_p (Lisp_Object);
-
 
 /* Indices of image specification fields in xbm_format, below.  */
 
@@ -4611,25 +4880,23 @@ enum xbm_keyword_index
 /* Vector of image_keyword structures describing the format
    of valid XBM image specifications.  */
 
-static const struct image_keyword xbm_format[XBM_LAST] =
-{
-  {":type",		IMAGE_SYMBOL_VALUE,			1},
-  {":file",		IMAGE_STRING_VALUE,			0},
-  {":width",		IMAGE_POSITIVE_INTEGER_VALUE,		0},
-  {":height",		IMAGE_POSITIVE_INTEGER_VALUE,		0},
-  {":stride",		IMAGE_POSITIVE_INTEGER_VALUE,		0},
-  {":data",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":foreground",	IMAGE_STRING_OR_NIL_VALUE,		0},
-  {":background",	IMAGE_STRING_OR_NIL_VALUE,		0},
-  {":ascent",		IMAGE_ASCENT_VALUE,			0},
-  {":margin",		IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0},
-  {":relief",		IMAGE_INTEGER_VALUE,			0},
-  {":conversion",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":heuristic-mask",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":mask",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":data-width",	IMAGE_POSITIVE_INTEGER_VALUE,		0},
-  {":data-height",	IMAGE_POSITIVE_INTEGER_VALUE,		0}
-};
+static const struct image_keyword xbm_format[XBM_LAST]
+  = { { ":type", IMAGE_SYMBOL_VALUE, 1 },
+      { ":file", IMAGE_STRING_VALUE, 0 },
+      { ":width", IMAGE_POSITIVE_INTEGER_VALUE, 0 },
+      { ":height", IMAGE_POSITIVE_INTEGER_VALUE, 0 },
+      { ":stride", IMAGE_POSITIVE_INTEGER_VALUE, 0 },
+      { ":data", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":foreground", IMAGE_STRING_OR_NIL_VALUE, 0 },
+      { ":background", IMAGE_STRING_OR_NIL_VALUE, 0 },
+      { ":ascent", IMAGE_ASCENT_VALUE, 0 },
+      { ":margin", IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0 },
+      { ":relief", IMAGE_INTEGER_VALUE, 0 },
+      { ":conversion", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":heuristic-mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":data-width", IMAGE_POSITIVE_INTEGER_VALUE, 0 },
+      { ":data-height", IMAGE_POSITIVE_INTEGER_VALUE, 0 } };
 
 /* Tokens returned from xbm_scan.  */
 
@@ -4640,7 +4907,6 @@ enum xbm_token
   XBM_TK_OVERFLOW
 };
 
-
 /* Return true if OBJECT is a valid XBM-type image specification.
    A valid specification is a list starting with the symbol `image'.
    The rest of the list is a property list which must contain an
@@ -4650,8 +4916,8 @@ enum xbm_token
    an entry `:file FILENAME' where FILENAME is a string.
 
    If the specification is for a bitmap loaded from memory it must
-   contain `:data-width WIDTH', `:data-height HEIGHT', and `:data DATA',
-   where WIDTH and HEIGHT are integers > 0.  DATA may be:
+   contain `:data-width WIDTH', `:data-height HEIGHT', and `:data
+   DATA', where WIDTH and HEIGHT are integers > 0.  DATA may be:
 
    1. a string large enough to hold the bitmap data, i.e. it must
    have a size >= (WIDTH + 7) / 8 * HEIGHT
@@ -4743,8 +5009,9 @@ xbm_image_p (Lisp_Object object)
 	}
       else if (BOOL_VECTOR_P (data))
 	{
-	  if (height > 1 && stride != (width + CHAR_BIT - 1)
-	      / CHAR_BIT * CHAR_BIT)
+	  if (height > 1
+	      && stride
+		   != (width + CHAR_BIT - 1) / CHAR_BIT * CHAR_BIT)
 	    return 0;
 
 	  if (bool_vector_size (data) / height < stride)
@@ -4756,7 +5023,6 @@ xbm_image_p (Lisp_Object object)
 
   return 1;
 }
-
 
 /* Scan a bitmap file.  FP is the stream to read from.  Value is
    either an enumerator from enum xbm_token, or a character for a
@@ -4770,7 +5036,7 @@ xbm_scan (char **s, char *end, char *sval, int *ival)
   unsigned char c UNINIT;
   char *sval_end = sval + BUFSIZ;
 
- loop:
+loop:
 
   /* Skip white space.  */
   while (*s < end && (c = *(*s)++, c_isspace (c)))
@@ -4801,8 +5067,7 @@ xbm_scan (char **s, char *end, char *sval, int *ival)
 	  else if ('0' <= c && c <= '7')
 	    {
 	      value = c - '0';
-	      while (*s < end
-		     && (c = *(*s)++, '0' <= c && c <= '7'))
+	      while (*s < end && (c = *(*s)++, '0' <= c && c <= '7'))
 		{
 		  overflow |= ckd_mul (&value, value, 8);
 		  value += c - '0';
@@ -4812,8 +5077,7 @@ xbm_scan (char **s, char *end, char *sval, int *ival)
       else
 	{
 	  value = c - '0';
-	  while (*s < end
-		 && (c = *(*s)++, c_isdigit (c)))
+	  while (*s < end && (c = *(*s)++, c_isdigit (c)))
 	    {
 	      overflow |= ckd_mul (&value, value, 10);
 	      overflow |= ckd_add (&value, value, c - '0');
@@ -4901,27 +5165,27 @@ static HBITMAP
 w32_create_pixmap_from_bitmap_data (int width, int height, char *data)
 {
   static unsigned char swap_nibble[16]
-    = { 0x0, 0x8, 0x4, 0xc,    /* 0000 1000 0100 1100 */
-	0x2, 0xa, 0x6, 0xe,    /* 0010 1010 0110 1110 */
-	0x1, 0x9, 0x5, 0xd,    /* 0001 1001 0101 1101 */
-	0x3, 0xb, 0x7, 0xf };  /* 0011 1011 0111 1111 */
+    = { 0x0, 0x8, 0x4, 0xc,   /* 0000 1000 0100 1100 */
+	0x2, 0xa, 0x6, 0xe,   /* 0010 1010 0110 1110 */
+	0x1, 0x9, 0x5, 0xd,   /* 0001 1001 0101 1101 */
+	0x3, 0xb, 0x7, 0xf }; /* 0011 1011 0111 1111 */
   int i, j, w1, w2;
   unsigned char *bits, *p;
   HBITMAP bmp;
 
-  w1 = (width + 7) / 8;         /* nb of 8bits elt in X bitmap */
+  w1 = (width + 7) / 8;		/* nb of 8bits elt in X bitmap */
   w2 = ((width + 15) / 16) * 2; /* nb of 16bits elt in W32 bitmap */
   bits = alloca (height * w2);
   memset (bits, 0, height * w2);
   for (i = 0; i < height; i++)
     {
-      p = bits + i*w2;
+      p = bits + i * w2;
       for (j = 0; j < w1; j++)
 	{
 	  /* Bitswap XBM bytes to match how Windows does things.  */
 	  unsigned char c = *data++;
-	  *p++ = (unsigned char)((swap_nibble[c & 0xf] << 4)
-				 | (swap_nibble[(c>>4) & 0xf]));
+	  *p++ = (unsigned char) ((swap_nibble[c & 0xf] << 4)
+				  | (swap_nibble[(c >> 4) & 0xf]));
 	}
     }
   bmp = CreateBitmap (width, height, 1, 1, (char *) bits);
@@ -4947,8 +5211,8 @@ convert_mono_to_color_image (struct frame *f, struct image *img,
   SetTextColor (new_img_dc, foreground);
   SetBkColor (new_img_dc, background);
 
-  BitBlt (new_img_dc, 0, 0, img->width, img->height, old_img_dc,
-	  0, 0, SRCCOPY);
+  BitBlt (new_img_dc, 0, 0, img->width, img->height, old_img_dc, 0, 0,
+	  SRCCOPY);
 
   SelectObject (old_img_dc, old_prev);
   SelectObject (new_img_dc, new_prev);
@@ -4963,27 +5227,25 @@ convert_mono_to_color_image (struct frame *f, struct image *img,
 
 #endif /* HAVE_NTGUI */
 
-
 static void
-Create_Pixmap_From_Bitmap_Data (struct frame *f, struct image *img, char *data,
-				RGB_PIXEL_COLOR fg, RGB_PIXEL_COLOR bg,
+Create_Pixmap_From_Bitmap_Data (struct frame *f, struct image *img,
+				char *data, RGB_PIXEL_COLOR fg,
+				RGB_PIXEL_COLOR bg,
 				bool non_default_colors)
 {
 #ifdef USE_CAIRO
-  Emacs_Color fgbg[] = {{.pixel = fg}, {.pixel = bg}};
+  Emacs_Color fgbg[] = { { .pixel = fg }, { .pixel = bg } };
   FRAME_TERMINAL (f)->query_colors (f, fgbg, ARRAYELTS (fgbg));
   fg = lookup_rgb_color (f, fgbg[0].red, fgbg[0].green, fgbg[0].blue);
   bg = lookup_rgb_color (f, fgbg[1].red, fgbg[1].green, fgbg[1].blue);
   img->pixmap
-    = image_pix_container_create_from_bitmap_data (data, img->width,
+    = image_pix_container_create_from_bitmap_data (f, data, img->width,
 						   img->height, fg, bg);
 #elif defined HAVE_X_WINDOWS
   img->pixmap
     = XCreatePixmapFromBitmapData (FRAME_X_DISPLAY (f),
-				   FRAME_X_DRAWABLE (f),
-				   data,
-				   img->width, img->height,
-				   fg, bg,
+				   FRAME_X_DRAWABLE (f), data,
+				   img->width, img->height, fg, bg,
 				   FRAME_DISPLAY_INFO (f)->n_planes);
 # if !defined USE_CAIRO && defined HAVE_XRENDER
   if (img->pixmap)
@@ -4991,23 +5253,27 @@ Create_Pixmap_From_Bitmap_Data (struct frame *f, struct image *img, char *data,
 # endif
 
 #elif defined HAVE_ANDROID
-#ifndef ANDROID_STUBIFY
+# ifndef ANDROID_STUBIFY
   img->pixmap
-    = android_create_pixmap_from_bitmap_data (data, img->width, img->height,
-					      fg, bg,
-					      FRAME_DISPLAY_INFO (f)->n_planes);
-#else
+    = android_create_pixmap_from_bitmap_data (data, img->width,
+					      img->height, fg, bg,
+					      FRAME_DISPLAY_INFO (f)
+						->n_planes);
+# else
   emacs_abort ();
-#endif
+# endif
 #elif defined HAVE_NTGUI
   img->pixmap
-    = w32_create_pixmap_from_bitmap_data (img->width, img->height, data);
+    = w32_create_pixmap_from_bitmap_data (img->width, img->height,
+					  data);
 
-  /* If colors were specified, transfer the bitmap to a color one.  */
+  /* If colors were specified, transfer the bitmap to a color one.
+   */
   if (non_default_colors)
     convert_mono_to_color_image (f, img, fg, bg);
 #elif defined HAVE_NS
-  img->pixmap = ns_image_from_XBM (data, img->width, img->height, fg, bg);
+  img->pixmap
+    = ns_image_from_XBM (data, img->width, img->height, fg, bg);
 #elif defined HAVE_HAIKU
   img->pixmap = BBitmap_new (img->width, img->height, 0);
 
@@ -5025,8 +5291,6 @@ Create_Pixmap_From_Bitmap_Data (struct frame *f, struct image *img, char *data,
     }
 #endif
 }
-
-
 
 /* Replacement for XReadBitmapFileData which isn't available under old
    X versions.  CONTENTS is a pointer to a buffer to parse; END is the
@@ -5051,23 +5315,22 @@ xbm_read_bitmap_data (struct frame *f, char *contents, char *end,
   int value;
   int LA1;
 
-#define match() \
-     LA1 = xbm_scan (&s, end, buffer, &value)
+#define match() LA1 = xbm_scan (&s, end, buffer, &value)
 
-#define expect(TOKEN)		\
-  do				\
-    {				\
-      if (LA1 != (TOKEN)) 	\
-	goto failure;		\
-      match ();			\
-    }				\
+#define expect(TOKEN)     \
+  do                      \
+    {                     \
+      if (LA1 != (TOKEN)) \
+	goto failure;     \
+      match ();           \
+    }                     \
   while (0)
 
-#define expect_ident(IDENT)					\
-     if (LA1 == XBM_TK_IDENT && strcmp (buffer, IDENT) == 0)	\
-       match ();						\
-     else							\
-       goto failure
+#define expect_ident(IDENT)                               \
+  if (LA1 == XBM_TK_IDENT && strcmp (buffer, IDENT) == 0) \
+    match ();                                             \
+  else                                                    \
+    goto failure
 
   *width = *height = -1;
   if (data)
@@ -5132,11 +5395,11 @@ xbm_read_bitmap_data (struct frame *f, char *contents, char *end,
   expect ('=');
   expect ('{');
 
-  if (! image_check_image_size (0, *width, *height))
+  if (!image_check_image_size (0, *width, *height))
     {
       if (!inhibit_image_error)
-	image_error ("Image too large (%dx%d)",
-		     make_fixnum (*width), make_fixnum (*height));
+	image_error ("Image too large (%dx%d)", make_fixnum (*width),
+		     make_fixnum (*height));
       goto failure;
     }
   bytes_per_line = (*width + 7) / 8 + padding_p;
@@ -5176,10 +5439,10 @@ xbm_read_bitmap_data (struct frame *f, char *contents, char *end,
 	}
     }
 
- success:
+success:
   return 1;
 
- failure:
+failure:
 
   if (data && *data)
     {
@@ -5193,20 +5456,20 @@ xbm_read_bitmap_data (struct frame *f, char *contents, char *end,
 #undef expect_ident
 }
 
-
 /* Load XBM image IMG which will be displayed on frame F from buffer
    CONTENTS.  END is the end of the buffer.  Value is true if
    successful.  */
 
 static bool
-xbm_load_image (struct frame *f, struct image *img, char *contents, char *end)
+xbm_load_image (struct frame *f, struct image *img, char *contents,
+		char *end)
 {
   bool rc;
   char *data;
   bool success_p = 0;
 
-  rc = xbm_read_bitmap_data (f, contents, end, &img->width, &img->height,
-			     &data, 0);
+  rc = xbm_read_bitmap_data (f, contents, end, &img->width,
+			     &img->height, &data, 0);
 
   if (rc)
     {
@@ -5217,25 +5480,28 @@ xbm_load_image (struct frame *f, struct image *img, char *contents, char *end)
 
       eassert (img->width > 0 && img->height > 0);
 
-      /* Get foreground and background colors, maybe allocate colors.  */
+      /* Get foreground and background colors, maybe allocate colors.
+       */
       value = image_spec_value (img->spec, QCforeground, NULL);
       if (!NILP (value))
 	{
-	  foreground = image_alloc_image_color (f, img, value, foreground);
+	  foreground
+	    = image_alloc_image_color (f, img, value, foreground);
 	  non_default_colors = 1;
 	}
       value = image_spec_value (img->spec, QCbackground, NULL);
       if (!NILP (value))
 	{
-	  background = image_alloc_image_color (f, img, value, background);
+	  background
+	    = image_alloc_image_color (f, img, value, background);
 	  img->background = background;
 	  img->background_valid = 1;
 	  non_default_colors = 1;
 	}
 
       if (image_check_image_size (0, img->width, img->height))
-	Create_Pixmap_From_Bitmap_Data (f, img, data,
-					foreground, background,
+	Create_Pixmap_From_Bitmap_Data (f, img, data, foreground,
+					background,
 					non_default_colors);
       else
 	img->pixmap = NO_PIXMAP;
@@ -5244,7 +5510,8 @@ xbm_load_image (struct frame *f, struct image *img, char *contents, char *end)
       if (img->pixmap == NO_PIXMAP)
 	{
 	  image_clear_image (f, img);
-	  image_error ("Unable to create X pixmap for `%s'", img->spec);
+	  image_error ("Unable to create X pixmap for `%s'",
+		       img->spec);
 	}
       else
 	success_p = 1;
@@ -5255,7 +5522,6 @@ xbm_load_image (struct frame *f, struct image *img, char *contents, char *end)
   return success_p;
 }
 
-
 /* Value is true if DATA looks like an in-memory XBM file.  */
 
 static bool
@@ -5264,10 +5530,9 @@ xbm_file_p (Lisp_Object data)
   int w, h;
   return (STRINGP (data)
 	  && xbm_read_bitmap_data (NULL, SSDATA (data),
-				   SSDATA (data) + SBYTES (data),
-				   &w, &h, NULL, 1));
+				   SSDATA (data) + SBYTES (data), &w,
+				   &h, NULL, 1));
 }
-
 
 /* Fill image IMG which is used on frame F with pixmap data.  Value is
    true if successful.  */
@@ -5280,7 +5545,8 @@ xbm_load (struct frame *f, struct image *img)
 
   eassert (xbm_image_p (img->spec));
 
-  /* If IMG->spec specifies a file name, create a non-file spec from it.  */
+  /* If IMG->spec specifies a file name, create a non-file spec from
+   * it.  */
   file_name = image_spec_value (img->spec, QCfile, NULL);
   if (STRINGP (file_name))
     {
@@ -5324,24 +5590,25 @@ xbm_load (struct frame *f, struct image *img)
 	    }
 	}
 
-      /* Get foreground and background colors, maybe allocate colors.  */
+      /* Get foreground and background colors, maybe allocate colors.
+       */
       if (fmt[XBM_FOREGROUND].count
 	  && STRINGP (fmt[XBM_FOREGROUND].value))
 	{
-	  foreground = image_alloc_image_color (f,
-                                                img,
-                                                fmt[XBM_FOREGROUND].value,
-                                                foreground);
+	  foreground
+	    = image_alloc_image_color (f, img,
+				       fmt[XBM_FOREGROUND].value,
+				       foreground);
 	  non_default_colors = 1;
 	}
 
       if (fmt[XBM_BACKGROUND].count
 	  && STRINGP (fmt[XBM_BACKGROUND].value))
 	{
-	  background = image_alloc_image_color (f,
-                                                img,
-                                                fmt[XBM_BACKGROUND].value,
-                                                background);
+	  background
+	    = image_alloc_image_color (f, img,
+				       fmt[XBM_BACKGROUND].value,
+				       background);
 	  non_default_colors = 1;
 	}
 
@@ -5375,22 +5642,23 @@ xbm_load (struct frame *f, struct image *img)
 	    bits = (char *) bool_vector_data (data);
 
 #ifdef HAVE_NTGUI
-          {
-            char *invertedBits;
-            int nbytes, i;
-            /* Windows mono bitmaps are reversed compared with X.  */
-            invertedBits = bits;
-            nbytes = (img->width + CHAR_BIT - 1) / CHAR_BIT * img->height;
-            SAFE_NALLOCA (bits, 1, nbytes);
-            for (i = 0; i < nbytes; i++)
-              bits[i] = XBM_BIT_SHUFFLE (invertedBits[i]);
-          }
+	  {
+	    char *invertedBits;
+	    int nbytes, i;
+	    /* Windows mono bitmaps are reversed compared with X.  */
+	    invertedBits = bits;
+	    nbytes
+	      = (img->width + CHAR_BIT - 1) / CHAR_BIT * img->height;
+	    SAFE_NALLOCA (bits, 1, nbytes);
+	    for (i = 0; i < nbytes; i++)
+	      bits[i] = XBM_BIT_SHUFFLE (invertedBits[i]);
+	  }
 #endif
 	  /* Create the pixmap.  */
 
 	  if (image_check_image_size (0, img->width, img->height))
-	    Create_Pixmap_From_Bitmap_Data (f, img, bits,
-					    foreground, background,
+	    Create_Pixmap_From_Bitmap_Data (f, img, bits, foreground,
+					    background,
 					    non_default_colors);
 	  else
 	    img->pixmap = NO_PIXMAP;
@@ -5399,7 +5667,8 @@ xbm_load (struct frame *f, struct image *img)
 	    success_p = 1;
 	  else
 	    {
-	      image_error ("Unable to create pixmap for XBM image `%s'",
+	      image_error ("Unable to create pixmap for XBM image "
+			   "`%s'",
 			   img->spec);
 	      image_clear_image (f, img);
 	    }
@@ -5410,15 +5679,13 @@ xbm_load (struct frame *f, struct image *img)
 
   return success_p;
 }
-
-
 
 /***********************************************************************
-			      XPM images
- ***********************************************************************/
+			      XPM images
+  ***********************************************************************/
 
-#if defined (HAVE_XPM) || defined (HAVE_NS) || defined (HAVE_PGTK) \
-  || defined (HAVE_ANDROID)
+#if defined(HAVE_XPM) || defined(HAVE_NS) || defined(HAVE_PGTK) \
+  || defined(HAVE_ANDROID)
 
 static bool xpm_image_p (Lisp_Object object);
 static bool xpm_load (struct frame *f, struct image *img);
@@ -5426,30 +5693,31 @@ static bool xpm_load (struct frame *f, struct image *img);
 #endif /* HAVE_XPM || HAVE_NS */
 
 #ifdef HAVE_XPM
-#ifdef HAVE_NTGUI
+# ifdef HAVE_NTGUI
 /* Indicate to xpm.h that we don't have Xlib.  */
-#define FOR_MSW
+#  define FOR_MSW
 /* simx.h in xpm defines XColor and XImage differently than Emacs.  */
-/* It also defines Display the same way as Emacs, but gcc 3.3 still barfs.  */
-#define XColor xpm_XColor
-#define XImage xpm_XImage
-#define Display xpm_Display
-#ifdef CYGWIN
-#include "noX/xpm.h"
-#else  /* not CYGWIN */
-#include "X11/xpm.h"
-#endif	/* not CYGWIN */
-#undef FOR_MSW
-#undef XColor
-#undef XImage
-#undef Display
-#else  /* not HAVE_NTGUI */
-#include "X11/xpm.h"
-#endif /* not HAVE_NTGUI */
-#endif /* HAVE_XPM */
+/* It also defines Display the same way as Emacs, but gcc 3.3 still
+ * barfs.  */
+#  define XColor xpm_XColor
+#  define XImage xpm_XImage
+#  define Display xpm_Display
+#  ifdef CYGWIN
+#   include "noX/xpm.h"
+#  else /* not CYGWIN */
+#   include "X11/xpm.h"
+#  endif /* not CYGWIN */
+#  undef FOR_MSW
+#  undef XColor
+#  undef XImage
+#  undef Display
+# else /* not HAVE_NTGUI */
+#  include "X11/xpm.h"
+# endif /* not HAVE_NTGUI */
+#endif	/* HAVE_XPM */
 
-#if defined HAVE_XPM || defined USE_CAIRO || defined HAVE_NS	\
-  || defined HAVE_HAIKU || defined HAVE_ANDROID
+#if defined HAVE_XPM || defined USE_CAIRO || defined USE_SKIA \
+  || defined HAVE_NS || defined HAVE_HAIKU || defined HAVE_ANDROID
 
 /* Indices of image specification fields in xpm_format, below.  */
 
@@ -5469,43 +5737,42 @@ enum xpm_keyword_index
   XPM_LAST
 };
 
-#if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU	\
-  || defined HAVE_PGTK || defined HAVE_ANDROID
+# if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU \
+   || defined HAVE_PGTK || defined HAVE_ANDROID
 /* Vector of image_keyword structures describing the format
    of valid XPM image specifications.  */
 
-static const struct image_keyword xpm_format[XPM_LAST] =
-{
-  {":type",		IMAGE_SYMBOL_VALUE,			1},
-  {":file",		IMAGE_STRING_VALUE,			0},
-  {":data",		IMAGE_STRING_VALUE,			0},
-  {":ascent",		IMAGE_ASCENT_VALUE,			0},
-  {":margin",		IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0},
-  {":relief",		IMAGE_INTEGER_VALUE,			0},
-  {":conversion",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":heuristic-mask",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":mask",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":color-symbols",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":background",	IMAGE_STRING_OR_NIL_VALUE,		0}
-};
-#endif	/* HAVE_XPM || HAVE_NS || HAVE_HAIKU || HAVE_PGTK */
+static const struct image_keyword xpm_format[XPM_LAST]
+  = { { ":type", IMAGE_SYMBOL_VALUE, 1 },
+      { ":file", IMAGE_STRING_VALUE, 0 },
+      { ":data", IMAGE_STRING_VALUE, 0 },
+      { ":ascent", IMAGE_ASCENT_VALUE, 0 },
+      { ":margin", IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0 },
+      { ":relief", IMAGE_INTEGER_VALUE, 0 },
+      { ":conversion", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":heuristic-mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":color-symbols", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":background", IMAGE_STRING_OR_NIL_VALUE, 0 } };
+# endif /* HAVE_XPM || HAVE_NS || HAVE_HAIKU || HAVE_PGTK */
 
-#if defined HAVE_X_WINDOWS && !defined USE_CAIRO
+# if defined HAVE_X_WINDOWS && !defined USE_CAIRO
 
 /* Define ALLOC_XPM_COLORS if we can use Emacs's own color allocation
    functions for allocating image colors.  Our own functions handle
    color allocation failures more gracefully than the ones on the XPM
    lib.  */
 
-#if defined XpmAllocColor && defined XpmFreeColors && defined XpmColorClosure
-#define ALLOC_XPM_COLORS
-#endif
-#endif /* HAVE_X_WINDOWS && !USE_CAIRO */
+#  if defined XpmAllocColor && defined XpmFreeColors \
+    && defined XpmColorClosure
+#   define ALLOC_XPM_COLORS
+#  endif
+# endif /* HAVE_X_WINDOWS && !USE_CAIRO */
 
-#ifdef ALLOC_XPM_COLORS
+# ifdef ALLOC_XPM_COLORS
 
-static struct xpm_cached_color *xpm_cache_color (struct frame *, char *,
-                                                 XColor *, int);
+static struct xpm_cached_color *
+xpm_cache_color (struct frame *, char *, XColor *, int);
 
 /* An entry in a hash table used to cache color definitions of named
    colors.  This cache is necessary to speed up XPM image loading in
@@ -5530,7 +5797,7 @@ struct xpm_cached_color
 /* The hash table used for the color cache, and its bucket vector
    size (which should be prime).  */
 
-#define XPM_COLOR_CACHE_BUCKETS 1009
+#  define XPM_COLOR_CACHE_BUCKETS 1009
 static struct xpm_cached_color **xpm_color_cache;
 
 /* Initialize the color cache.  */
@@ -5552,7 +5819,8 @@ xpm_init_color_cache (struct frame *f, XpmAttributes *attrs)
 	  {
 	    color.pixel = lookup_rgb_color (f, color.red, color.green,
 					    color.blue);
-	    xpm_cache_color (f, attrs->colorsymbols[i].name, &color, -1);
+	    xpm_cache_color (f, attrs->colorsymbols[i].name, &color,
+			     -1);
 	  }
     }
 }
@@ -5587,13 +5855,13 @@ xpm_color_bucket (char *color_name)
   return hash % XPM_COLOR_CACHE_BUCKETS;
 }
 
-
 /* On frame F, cache values COLOR for color with name COLOR_NAME.
    BUCKET, if >= 0, is a precomputed bucket index.  Value is the cache
    entry added.  */
 
 static struct xpm_cached_color *
-xpm_cache_color (struct frame *f, char *color_name, XColor *color, int bucket)
+xpm_cache_color (struct frame *f, char *color_name, XColor *color,
+		 int bucket)
 {
   if (bucket < 0)
     bucket = xpm_color_bucket (color_name);
@@ -5627,15 +5895,16 @@ xpm_lookup_color (struct frame *f, char *color_name, XColor *color)
     *color = p->color;
   else if (x_parse_color (f, color_name, color))
     {
-      color->pixel = lookup_rgb_color (f, color->red, color->green,
-				       color->blue);
+      color->pixel
+	= lookup_rgb_color (f, color->red, color->green, color->blue);
       p = xpm_cache_color (f, color_name, color, h);
     }
   /* You get `opaque' at least from ImageMagick converting pbm to xpm
      with transparency, and it's useful.  */
   else if (strcmp ("opaque", color_name) == 0)
     {
-      memset (color, 0, sizeof (XColor));  /* Is this necessary/correct?  */
+      memset (color, 0,
+	      sizeof (XColor)); /* Is this necessary/correct?  */
       color->pixel = FRAME_FOREGROUND_PIXEL (f);
       p = xpm_cache_color (f, color_name, color, h);
     }
@@ -5643,45 +5912,43 @@ xpm_lookup_color (struct frame *f, char *color_name, XColor *color)
   return p != NULL;
 }
 
-
 /* Callback for allocating color COLOR_NAME.  Called from the XPM lib.
    CLOSURE is a pointer to the frame on which we allocate the
    color.  Return in *COLOR the allocated color.  Value is non-zero
    if successful.  */
 
 static int
-xpm_alloc_color (Display *dpy, Colormap cmap, char *color_name, XColor *color,
-		 void *closure)
+xpm_alloc_color (Display *dpy, Colormap cmap, char *color_name,
+		 XColor *color, void *closure)
 {
   return xpm_lookup_color (closure, color_name, color);
 }
-
 
 /* Callback for freeing NPIXELS colors contained in PIXELS.  CLOSURE
    is a pointer to the frame on which we allocate the color.  Value is
    non-zero if successful.  */
 
 static int
-xpm_free_colors (Display *dpy, Colormap cmap, Pixel *pixels, int npixels, void *closure)
+xpm_free_colors (Display *dpy, Colormap cmap, Pixel *pixels,
+		 int npixels, void *closure)
 {
   return 1;
 }
 
-#endif /* ALLOC_XPM_COLORS */
+# endif /* ALLOC_XPM_COLORS */
 
-
-#ifdef WINDOWSNT
+# ifdef WINDOWSNT
 
 /* XPM library details.  */
 
-DEF_DLL_FN (void, XpmFreeAttributes, (XpmAttributes *));
+DEF_DLL_FN (void, XpmFreeAttributes, (XpmAttributes *) );
 DEF_DLL_FN (int, XpmCreateImageFromBuffer,
-	    (Display *, char *, xpm_XImage **,
-	     xpm_XImage **, XpmAttributes *));
+	    (Display *, char *, xpm_XImage **, xpm_XImage **,
+	     XpmAttributes *) );
 DEF_DLL_FN (int, XpmReadFileToImage,
-	    (Display *, char *, xpm_XImage **,
-	     xpm_XImage **, XpmAttributes *));
-DEF_DLL_FN (void, XImageFree, (xpm_XImage *));
+	    (Display *, char *, xpm_XImage **, xpm_XImage **,
+	     XpmAttributes *) );
+DEF_DLL_FN (void, XImageFree, (xpm_XImage *) );
 
 static bool
 init_xpm_functions (void)
@@ -5698,20 +5965,20 @@ init_xpm_functions (void)
   return 1;
 }
 
-# undef XImageFree
-# undef XpmCreateImageFromBuffer
-# undef XpmFreeAttributes
-# undef XpmReadFileToImage
+#  undef XImageFree
+#  undef XpmCreateImageFromBuffer
+#  undef XpmFreeAttributes
+#  undef XpmReadFileToImage
 
-# define XImageFree fn_XImageFree
-# define XpmCreateImageFromBuffer fn_XpmCreateImageFromBuffer
-# define XpmFreeAttributes fn_XpmFreeAttributes
-# define XpmReadFileToImage fn_XpmReadFileToImage
+#  define XImageFree fn_XImageFree
+#  define XpmCreateImageFromBuffer fn_XpmCreateImageFromBuffer
+#  define XpmFreeAttributes fn_XpmFreeAttributes
+#  define XpmReadFileToImage fn_XpmReadFileToImage
 
-#endif /* WINDOWSNT */
+# endif /* WINDOWSNT */
 
-#if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU	\
-  || defined HAVE_PGTK || defined HAVE_ANDROID
+# if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU \
+   || defined HAVE_PGTK || defined HAVE_ANDROID
 /* Value is true if COLOR_SYMBOLS is a valid color symbols list
    for XPM images.  Such a list must consist of conses whose car and
    cdr are strings.  */
@@ -5722,8 +5989,7 @@ xpm_valid_color_symbols_p (Lisp_Object color_symbols)
   while (CONSP (color_symbols))
     {
       Lisp_Object sym = XCAR (color_symbols);
-      if (!CONSP (sym)
-	  || !STRINGP (XCAR (sym))
+      if (!CONSP (sym) || !STRINGP (XCAR (sym))
 	  || !STRINGP (XCDR (sym)))
 	break;
       color_symbols = XCDR (color_symbols);
@@ -5739,17 +6005,20 @@ xpm_image_p (Lisp_Object object)
 {
   struct image_keyword fmt[XPM_LAST];
   memcpy (fmt, xpm_format, sizeof fmt);
-  return (parse_image_spec (object, fmt, XPM_LAST, Qxpm)
-	  /* Either `:file' or `:data' must be present.  */
-	  && fmt[XPM_FILE].count + fmt[XPM_DATA].count == 1
-	  /* Either no `:color-symbols' or it's a list of conses
-	     whose car and cdr are strings.  */
-	  && (! fmt[XPM_COLOR_SYMBOLS].count
-	      || xpm_valid_color_symbols_p (fmt[XPM_COLOR_SYMBOLS].value)));
+  return (
+    parse_image_spec (object, fmt, XPM_LAST, Qxpm)
+    /* Either `:file' or `:data' must be present.  */
+    && fmt[XPM_FILE].count + fmt[XPM_DATA].count == 1
+    /* Either no `:color-symbols' or it's a list of conses
+       whose car and cdr are strings.  */
+    && (!fmt[XPM_COLOR_SYMBOLS].count
+	|| xpm_valid_color_symbols_p (fmt[XPM_COLOR_SYMBOLS].value)));
 }
-#endif	/* HAVE_XPM || HAVE_NS || HAVE_HAIKU || HAVE_PGTK || HAVE_ANDROID */
+# endif /* HAVE_XPM || HAVE_NS || HAVE_HAIKU || HAVE_PGTK || \
+	   HAVE_ANDROID */
 
-#endif /* HAVE_XPM || USE_CAIRO || HAVE_NS || HAVE_HAIKU || HAVE_ANDROID */
+#endif /* HAVE_XPM || USE_CAIRO || HAVE_NS || HAVE_HAIKU || \
+	  HAVE_ANDROID */
 
 #if defined HAVE_XPM && defined HAVE_X_WINDOWS && !defined USE_GTK
 ptrdiff_t
@@ -5768,16 +6037,17 @@ x_create_bitmap_from_xpm_data (struct frame *f, const char **bits)
   attrs.valuemask |= XpmVisual;
   attrs.valuemask |= XpmColormap;
 
-#ifdef ALLOC_XPM_COLORS
+# ifdef ALLOC_XPM_COLORS
   attrs.color_closure = f;
   attrs.alloc_color = xpm_alloc_color;
   attrs.free_colors = xpm_free_colors;
   attrs.valuemask |= XpmAllocColor | XpmFreeColors | XpmColorClosure;
   xpm_init_color_cache (f, &attrs);
-#endif
+# endif
 
-  rc = XpmCreatePixmapFromData (FRAME_X_DISPLAY (f), FRAME_X_DRAWABLE (f),
-				(char **) bits, &bitmap, &mask, &attrs);
+  rc = XpmCreatePixmapFromData (FRAME_X_DISPLAY (f),
+				FRAME_X_DRAWABLE (f), (char **) bits,
+				&bitmap, &mask, &attrs);
   if (rc != XpmSuccess)
     {
       XpmFreeAttributes (&attrs);
@@ -5793,13 +6063,13 @@ x_create_bitmap_from_xpm_data (struct frame *f, const char **bits)
   dpyinfo->bitmaps[id - 1].width = attrs.width;
   dpyinfo->bitmaps[id - 1].depth = attrs.depth;
   dpyinfo->bitmaps[id - 1].refcount = 1;
-#ifdef USE_CAIRO
+# ifdef USE_CAIRO
   dpyinfo->bitmaps[id - 1].stipple = NULL;
-#endif	/* USE_CAIRO */
+# endif /* USE_CAIRO */
 
-#ifdef ALLOC_XPM_COLORS
+# ifdef ALLOC_XPM_COLORS
   xpm_free_color_cache ();
-#endif
+# endif
   XpmFreeAttributes (&attrs);
   return id;
 }
@@ -5808,7 +6078,7 @@ x_create_bitmap_from_xpm_data (struct frame *f, const char **bits)
 /* Load image IMG which will be displayed on frame F.  Value is
    true if successful.  */
 
-#if defined HAVE_XPM && !defined USE_CAIRO
+#if defined HAVE_XPM && !defined USE_CAIRO && !defined USE_SKIA
 
 static bool
 xpm_load (struct frame *f, struct image *img)
@@ -5818,42 +6088,42 @@ xpm_load (struct frame *f, struct image *img)
   Lisp_Object specified_file, color_symbols;
   USE_SAFE_ALLOCA;
 
-#ifdef HAVE_NTGUI
+# ifdef HAVE_NTGUI
   HDC hdc;
-  xpm_XImage * xpm_image = NULL, * xpm_mask = NULL;
-#endif /* HAVE_NTGUI */
+  xpm_XImage *xpm_image = NULL, *xpm_mask = NULL;
+# endif /* HAVE_NTGUI */
 
   /* Configure the XPM lib.  Use the visual of frame F.  Allocate
      close colors.  Return colors allocated.  */
   memset (&attrs, 0, sizeof attrs);
 
-#ifndef HAVE_NTGUI
+# ifndef HAVE_NTGUI
   attrs.visual = FRAME_X_VISUAL (f);
   attrs.colormap = FRAME_X_COLORMAP (f);
   attrs.depth = FRAME_DISPLAY_INFO (f)->n_planes;
   attrs.valuemask |= XpmVisual;
   attrs.valuemask |= XpmColormap;
   attrs.valuemask |= XpmDepth;
-#endif /* HAVE_NTGUI */
+# endif /* HAVE_NTGUI */
 
-#ifdef ALLOC_XPM_COLORS
+# ifdef ALLOC_XPM_COLORS
   /* Allocate colors with our own functions which handle
      failing color allocation more gracefully.  */
   attrs.color_closure = f;
   attrs.alloc_color = xpm_alloc_color;
   attrs.free_colors = xpm_free_colors;
   attrs.valuemask |= XpmAllocColor | XpmFreeColors | XpmColorClosure;
-#else /* not ALLOC_XPM_COLORS */
+# else /* not ALLOC_XPM_COLORS */
   /* Let the XPM lib allocate colors.  */
   attrs.valuemask |= XpmReturnAllocPixels;
-#ifdef XpmAllocCloseColors
+#  ifdef XpmAllocCloseColors
   attrs.alloc_close_colors = 1;
   attrs.valuemask |= XpmAllocCloseColors;
-#else /* not XpmAllocCloseColors */
+#  else	 /* not XpmAllocCloseColors */
   attrs.closeness = 600;
   attrs.valuemask |= XpmCloseness;
-#endif /* not XpmAllocCloseColors */
-#endif /* ALLOC_XPM_COLORS */
+#  endif /* not XpmAllocCloseColors */
+# endif	 /* ALLOC_XPM_COLORS */
 
   /* If image specification contains symbolic color definitions, add
      these to `attrs'.  */
@@ -5878,8 +6148,7 @@ xpm_load (struct frame *f, struct image *img)
       attrs.colorsymbols = xpm_syms;
 
       /* Fill the color symbol array.  */
-      for (tail = color_symbols, i = 0;
-	   CONSP (tail);
+      for (tail = color_symbols, i = 0; CONSP (tail);
 	   ++i, tail = XCDR (tail))
 	{
 	  Lisp_Object name;
@@ -5905,21 +6174,22 @@ xpm_load (struct frame *f, struct image *img)
 	}
     }
 
-  /* Create a pixmap for the image, either from a file, or from a
-     string buffer containing data in the same format as an XPM file.  */
-#ifdef ALLOC_XPM_COLORS
+    /* Create a pixmap for the image, either from a file, or from a
+       string buffer containing data in the same format as an XPM
+       file.  */
+# ifdef ALLOC_XPM_COLORS
   xpm_init_color_cache (f, &attrs);
-#endif
+# endif
 
   specified_file = image_spec_value (img->spec, QCfile, NULL);
 
-#ifdef HAVE_NTGUI
+# ifdef HAVE_NTGUI
   {
     HDC frame_dc = get_frame_dc (f);
     hdc = CreateCompatibleDC (frame_dc);
     release_frame_dc (f, frame_dc);
   }
-#endif /* HAVE_NTGUI */
+# endif /* HAVE_NTGUI */
 
   if (STRINGP (specified_file))
     {
@@ -5927,31 +6197,29 @@ xpm_load (struct frame *f, struct image *img)
       if (!STRINGP (file))
 	{
 	  image_not_found_error (specified_file);
-#ifdef ALLOC_XPM_COLORS
+# ifdef ALLOC_XPM_COLORS
 	  xpm_free_color_cache ();
-#endif
+# endif
 	  SAFE_FREE ();
 	  return false;
 	}
 
       file = ENCODE_FILE (file);
-#ifdef HAVE_NTGUI
-#ifdef WINDOWSNT
+# ifdef HAVE_NTGUI
+#  ifdef WINDOWSNT
       /* FILE is encoded in UTF-8, but image libraries on Windows
 	 support neither UTF-8 nor UTF-16 encoded file names.  So we
 	 need to re-encode it in ANSI.  */
       file = ansi_encode_filename (file);
-#endif
+#  endif
       /* XpmReadFileToPixmap is not available in the Windows port of
 	 libxpm.  But XpmReadFileToImage almost does what we want.  */
-      rc = XpmReadFileToImage (&hdc, SSDATA (file),
-			       &xpm_image, &xpm_mask,
-			       &attrs);
-#else
+      rc = XpmReadFileToImage (&hdc, SSDATA (file), &xpm_image,
+			       &xpm_mask, &attrs);
+# else
       rc = XpmReadFileToImage (FRAME_X_DISPLAY (f), SSDATA (file),
-			       &img->ximg, &img->mask_img,
-			       &attrs);
-#endif /* HAVE_NTGUI */
+			       &img->ximg, &img->mask_img, &attrs);
+# endif /* HAVE_NTGUI */
     }
   else
     {
@@ -5959,89 +6227,95 @@ xpm_load (struct frame *f, struct image *img)
       if (!STRINGP (buffer))
 	{
 	  image_invalid_data_error (buffer);
-#ifdef ALLOC_XPM_COLORS
+# ifdef ALLOC_XPM_COLORS
 	  xpm_free_color_cache ();
-#endif
+# endif
 	  SAFE_FREE ();
 	  return 0;
 	}
-#ifdef HAVE_NTGUI
-      /* XpmCreatePixmapFromBuffer is not available in the Windows port
-	 of libxpm.  But XpmCreateImageFromBuffer almost does what we want.  */
+# ifdef HAVE_NTGUI
+      /* XpmCreatePixmapFromBuffer is not available in the Windows
+	 port of libxpm.  But XpmCreateImageFromBuffer almost does
+	 what we want.  */
       rc = XpmCreateImageFromBuffer (&hdc, SSDATA (buffer),
-				     &xpm_image, &xpm_mask,
-				     &attrs);
-#else
-      rc = XpmCreateImageFromBuffer (FRAME_X_DISPLAY (f), SSDATA (buffer),
-				     &img->ximg, &img->mask_img,
-				     &attrs);
-#endif /* HAVE_NTGUI */
+				     &xpm_image, &xpm_mask, &attrs);
+# else
+      rc = XpmCreateImageFromBuffer (FRAME_X_DISPLAY (f),
+				     SSDATA (buffer), &img->ximg,
+				     &img->mask_img, &attrs);
+# endif /* HAVE_NTGUI */
     }
 
-#ifdef HAVE_X_WINDOWS
+# ifdef HAVE_X_WINDOWS
   if (rc == XpmSuccess)
     {
-      img->pixmap = XCreatePixmap (FRAME_X_DISPLAY (f), FRAME_X_DRAWABLE (f),
-				   img->ximg->width, img->ximg->height,
-				   img->ximg->depth);
+      img->pixmap
+	= XCreatePixmap (FRAME_X_DISPLAY (f), FRAME_X_DRAWABLE (f),
+			 img->ximg->width, img->ximg->height,
+			 img->ximg->depth);
       if (img->pixmap == NO_PIXMAP)
 	{
 	  image_clear_image (f, img);
 	  rc = XpmNoMemory;
 	}
       else
-        {
-# if !defined USE_CAIRO && defined HAVE_XRENDER
-          img->picture = x_create_xrender_picture (f, img->pixmap,
-                                                   img->ximg->depth);
-# endif
-          if (img->mask_img)
-            {
-              img->mask = XCreatePixmap (FRAME_X_DISPLAY (f), FRAME_X_DRAWABLE (f),
-                                         img->mask_img->width,
-                                         img->mask_img->height,
-                                         img->mask_img->depth);
-              if (img->mask == NO_PIXMAP)
-                {
-                  image_clear_image (f, img);
-                  rc = XpmNoMemory;
-                }
-# if !defined USE_CAIRO && defined HAVE_XRENDER
-              else
-                img->mask_picture = x_create_xrender_picture
-                  (f, img->mask, img->mask_img->depth);
-# endif
-            }
-        }
+	{
+#  if !defined USE_CAIRO && defined HAVE_XRENDER
+	  img->picture = x_create_xrender_picture (f, img->pixmap,
+						   img->ximg->depth);
+#  endif
+	  if (img->mask_img)
+	    {
+	      img->mask = XCreatePixmap (FRAME_X_DISPLAY (f),
+					 FRAME_X_DRAWABLE (f),
+					 img->mask_img->width,
+					 img->mask_img->height,
+					 img->mask_img->depth);
+	      if (img->mask == NO_PIXMAP)
+		{
+		  image_clear_image (f, img);
+		  rc = XpmNoMemory;
+		}
+#  if !defined USE_CAIRO && defined HAVE_XRENDER
+	      else
+		img->mask_picture
+		  = x_create_xrender_picture (f, img->mask,
+					      img->mask_img->depth);
+#  endif
+	    }
+	}
     }
-#endif
+# endif
 
   if (rc == XpmSuccess)
     {
-#if defined (COLOR_TABLE_SUPPORT) && defined (ALLOC_XPM_COLORS)
+# if defined(COLOR_TABLE_SUPPORT) && defined(ALLOC_XPM_COLORS)
       img->colors = colors_in_color_table (&img->ncolors);
-#else /* not ALLOC_XPM_COLORS */
+# else /* not ALLOC_XPM_COLORS */
       int i;
 
-#ifdef HAVE_NTGUI
+#  ifdef HAVE_NTGUI
       /* W32 XPM uses XImage to wrap what W32 Emacs calls a Pixmap,
 	 plus some duplicate attributes.  */
       if (xpm_image && xpm_image->bitmap)
 	{
 	  img->pixmap = xpm_image->bitmap;
-	  /* XImageFree in libXpm frees XImage struct without destroying
-	     the bitmap, which is what we want.  */
+	  /* XImageFree in libXpm frees XImage struct without
+	     destroying the bitmap, which is what we want.  */
 	  XImageFree (xpm_image);
 	}
       if (xpm_mask && xpm_mask->bitmap)
 	{
-	  /* The mask appears to be inverted compared with what we expect.
+	  /* The mask appears to be inverted compared with what we
+	     expect.
 	     TODO: invert our expectations.  See other places where we
-	     have to invert bits because our idea of masks is backwards.  */
+	     have to invert bits because our idea of masks is
+	     backwards.  */
 	  HGDIOBJ old_obj;
 	  old_obj = SelectObject (hdc, xpm_mask->bitmap);
 
-	  PatBlt (hdc, 0, 0, xpm_mask->width, xpm_mask->height, DSTINVERT);
+	  PatBlt (hdc, 0, 0, xpm_mask->width, xpm_mask->height,
+		  DSTINVERT);
 	  SelectObject (hdc, old_obj);
 
 	  img->mask = xpm_mask->bitmap;
@@ -6050,41 +6324,44 @@ xpm_load (struct frame *f, struct image *img)
 	}
 
       DeleteDC (hdc);
-#endif /* HAVE_NTGUI */
+#  endif /* HAVE_NTGUI */
 
       /* Remember allocated colors.  */
-      img->colors = xnmalloc (attrs.nalloc_pixels, sizeof *img->colors);
+      img->colors
+	= xnmalloc (attrs.nalloc_pixels, sizeof *img->colors);
       img->ncolors = attrs.nalloc_pixels;
       for (i = 0; i < attrs.nalloc_pixels; ++i)
 	{
 	  img->colors[i] = attrs.alloc_pixels[i];
-#ifdef DEBUG_X_COLORS
+#  ifdef DEBUG_X_COLORS
 	  register_color (img->colors[i]);
-#endif
+#  endif
 	}
-#endif /* not ALLOC_XPM_COLORS */
+# endif /* not ALLOC_XPM_COLORS */
 
       img->width = attrs.width;
       img->height = attrs.height;
       eassert (img->width > 0 && img->height > 0);
 
-      /* The call to XpmFreeAttributes below frees attrs.alloc_pixels.  */
+      /* The call to XpmFreeAttributes below frees attrs.alloc_pixels.
+       */
       XpmFreeAttributes (&attrs);
 
-#ifdef HAVE_X_WINDOWS
-      /* Maybe fill in the background field while we have ximg handy.  */
+# ifdef HAVE_X_WINDOWS
+      /* Maybe fill in the background field while we have ximg handy.
+       */
       IMAGE_BACKGROUND (img, f, img->ximg);
       if (img->mask_img)
 	/* Fill in the background_transparent field while we have the
 	   mask handy.  */
 	image_background_transparent (img, f, img->mask_img);
-#endif
+# endif
     }
   else
     {
-#ifdef HAVE_NTGUI
+# ifdef HAVE_NTGUI
       DeleteDC (hdc);
-#endif /* HAVE_NTGUI */
+# endif /* HAVE_NTGUI */
 
       switch (rc)
 	{
@@ -6110,31 +6387,34 @@ xpm_load (struct frame *f, struct image *img)
 	}
     }
 
-#ifdef ALLOC_XPM_COLORS
+# ifdef ALLOC_XPM_COLORS
   xpm_free_color_cache ();
-#endif
+# endif
   SAFE_FREE ();
   return rc == XpmSuccess;
 }
 
-#endif /* HAVE_XPM && !USE_CAIRO */
+#endif /* HAVE_XPM && !USE_CAIRO && !USE_SKIA */
 
-#if (defined USE_CAIRO && defined HAVE_XPM)	\
-  || (defined HAVE_NS && !defined HAVE_XPM)	\
-  || (defined HAVE_HAIKU && !defined HAVE_XPM)  \
-  || (defined HAVE_PGTK && !defined HAVE_XPM)	\
+#if (defined USE_CAIRO && defined HAVE_XPM)    \
+  || (defined USE_SKIA && defined HAVE_XPM)    \
+  || (defined HAVE_NS && !defined HAVE_XPM)    \
+  || (defined HAVE_HAIKU && !defined HAVE_XPM) \
+  || (defined HAVE_PGTK && !defined HAVE_XPM)  \
   || (defined HAVE_ANDROID && !defined HAVE_XPM)
 
 /* XPM support functions for NS, Haiku and Android where libxpm is not
    available, and for Cairo.  Only XPM version 3 (without any
    extensions) is supported.  */
 
-static void xpm_put_color_table_v (Lisp_Object, const char *,
-                                   int, Lisp_Object);
-static Lisp_Object xpm_get_color_table_v (Lisp_Object, const char *, int);
-static void xpm_put_color_table_h (Lisp_Object, const char *,
-                                   int, Lisp_Object);
-static Lisp_Object xpm_get_color_table_h (Lisp_Object, const char *, int);
+static void xpm_put_color_table_v (Lisp_Object, const char *, int,
+				   Lisp_Object);
+static Lisp_Object xpm_get_color_table_v (Lisp_Object, const char *,
+					  int);
+static void xpm_put_color_table_h (Lisp_Object, const char *, int,
+				   Lisp_Object);
+static Lisp_Object xpm_get_color_table_h (Lisp_Object, const char *,
+					  int);
 
 /* Tokens returned from xpm_scan.  */
 
@@ -6153,7 +6433,8 @@ enum xpm_token
    length of the corresponding token, respectively.  */
 
 static int
-xpm_scan (const char **s, const char *end, const char **beg, ptrdiff_t *len)
+xpm_scan (const char **s, const char *end, const char **beg,
+	  ptrdiff_t *len)
 {
   unsigned char c;
 
@@ -6170,9 +6451,9 @@ xpm_scan (const char **s, const char *end, const char **beg, ptrdiff_t *len)
 	{
 	  *beg = *s - 1;
 	  while (*s < end
-		 && (c = **s, c_isalnum (c)
-		     || c == '_' || c == '-' || c == '+'))
-	      ++*s;
+		 && (c = **s, c_isalnum (c) || c == '_' || c == '-'
+				|| c == '+'))
+	    ++*s;
 	  *len = *s - *beg;
 	  return XPM_TK_IDENT;
 	}
@@ -6219,10 +6500,10 @@ xpm_scan (const char **s, const char *end, const char **beg, ptrdiff_t *len)
    hash table is used.  */
 
 static Lisp_Object
-xpm_make_color_table_v (void (**put_func) (Lisp_Object, const char *, int,
-                                           Lisp_Object),
-                        Lisp_Object (**get_func) (Lisp_Object, const char *,
-                                                  int))
+xpm_make_color_table_v (void (**put_func) (Lisp_Object, const char *,
+					   int, Lisp_Object),
+			Lisp_Object (**get_func) (Lisp_Object,
+						  const char *, int))
 {
   *put_func = xpm_put_color_table_v;
   *get_func = xpm_get_color_table_v;
@@ -6231,9 +6512,8 @@ xpm_make_color_table_v (void (**put_func) (Lisp_Object, const char *, int,
 
 static void
 xpm_put_color_table_v (Lisp_Object color_table,
-                       const char *chars_start,
-                       int chars_len,
-                       Lisp_Object color)
+		       const char *chars_start, int chars_len,
+		       Lisp_Object color)
 {
   unsigned char uc = *chars_start;
   ASET (color_table, uc, color);
@@ -6241,18 +6521,17 @@ xpm_put_color_table_v (Lisp_Object color_table,
 
 static Lisp_Object
 xpm_get_color_table_v (Lisp_Object color_table,
-                       const char *chars_start,
-                       int chars_len)
+		       const char *chars_start, int chars_len)
 {
   unsigned char uc = *chars_start;
   return AREF (color_table, uc);
 }
 
 static Lisp_Object
-xpm_make_color_table_h (void (**put_func) (Lisp_Object, const char *, int,
-                                           Lisp_Object),
-                        Lisp_Object (**get_func) (Lisp_Object, const char *,
-                                                  int))
+xpm_make_color_table_h (void (**put_func) (Lisp_Object, const char *,
+					   int, Lisp_Object),
+			Lisp_Object (**get_func) (Lisp_Object,
+						  const char *, int))
 {
   *put_func = xpm_put_color_table_h;
   *get_func = xpm_get_color_table_h;
@@ -6261,9 +6540,8 @@ xpm_make_color_table_h (void (**put_func) (Lisp_Object, const char *, int,
 
 static void
 xpm_put_color_table_h (Lisp_Object color_table,
-                       const char *chars_start,
-                       int chars_len,
-                       Lisp_Object color)
+		       const char *chars_start, int chars_len,
+		       Lisp_Object color)
 {
   struct Lisp_Hash_Table *table = XHASH_TABLE (color_table);
   Lisp_Object chars = make_unibyte_string (chars_start, chars_len);
@@ -6275,8 +6553,7 @@ xpm_put_color_table_h (Lisp_Object color_table,
 
 static Lisp_Object
 xpm_get_color_table_h (Lisp_Object color_table,
-                       const char *chars_start,
-                       int chars_len)
+		       const char *chars_start, int chars_len)
 {
   struct Lisp_Hash_Table *table = XHASH_TABLE (color_table);
   ptrdiff_t i =
@@ -6285,7 +6562,8 @@ xpm_get_color_table_h (Lisp_Object color_table,
   return i >= 0 ? HASH_VALUE (table, i) : Qnil;
 }
 
-enum xpm_color_key {
+enum xpm_color_key
+{
   XPM_COLOR_KEY_S,
   XPM_COLOR_KEY_M,
   XPM_COLOR_KEY_G4,
@@ -6293,7 +6571,8 @@ enum xpm_color_key {
   XPM_COLOR_KEY_C
 };
 
-static const char xpm_color_key_strings[][4] = {"s", "m", "g4", "g", "c"};
+static const char xpm_color_key_strings[][4]
+  = { "s", "m", "g4", "g", "c" };
 
 static int
 xpm_str_to_color_key (const char *s)
@@ -6325,10 +6604,8 @@ xpm_str_to_int (char **buf)
 }
 
 static bool
-xpm_load_image (struct frame *f,
-                struct image *img,
-                const char *contents,
-                const char *end)
+xpm_load_image (struct frame *f, struct image *img,
+		const char *contents, const char *end)
 {
   const char *s = contents, *beg, *str;
   char buffer[BUFSIZ];
@@ -6336,33 +6613,33 @@ xpm_load_image (struct frame *f,
   int num_colors, chars_per_pixel;
   ptrdiff_t len;
   int LA1;
-  void (*put_color_table) (Lisp_Object, const char *, int, Lisp_Object);
+  void (*put_color_table) (Lisp_Object, const char *, int,
+			   Lisp_Object);
   Lisp_Object (*get_color_table) (Lisp_Object, const char *, int);
   Lisp_Object frame, color_symbols, color_table;
   int best_key;
-#if !defined (HAVE_NS)
+# if !defined(HAVE_NS)
   bool have_mask = false;
-#endif
+# endif
   Emacs_Pix_Container ximg = NULL, mask_img = NULL;
 
-#define match() \
-     LA1 = xpm_scan (&s, end, &beg, &len)
+# define match() LA1 = xpm_scan (&s, end, &beg, &len)
 
-#define expect(TOKEN)		\
-  do				\
-    {				\
-      if (LA1 != (TOKEN)) 	\
-	goto failure;		\
-      match ();			\
-    }				\
-  while (0)
+# define expect(TOKEN)     \
+   do                      \
+     {                     \
+       if (LA1 != (TOKEN)) \
+	 goto failure;     \
+       match ();           \
+     }                     \
+   while (0)
 
-#define expect_ident(IDENT)					\
-     if (LA1 == XPM_TK_IDENT \
-         && strlen (IDENT) == len && memcmp (IDENT, beg, len) == 0)	\
-       match ();						\
-     else							\
-       goto failure
+# define expect_ident(IDENT)                        \
+   if (LA1 == XPM_TK_IDENT && strlen (IDENT) == len \
+       && memcmp (IDENT, beg, len) == 0)            \
+     match ();                                      \
+   else                                             \
+     goto failure
 
   if (!(end - s >= 9 && memcmp (s, "/* XPM */", 9) == 0))
     goto failure;
@@ -6397,12 +6674,13 @@ xpm_load_image (struct frame *f,
       goto failure;
     }
 
-  if (!image_create_x_image_and_pixmap (f, img, width, height, 0, &ximg, 0)
-#ifndef HAVE_NS
+  if (!image_create_x_image_and_pixmap (f, img, width, height, 0,
+					&ximg, 0)
+# ifndef HAVE_NS
       || !image_create_x_image_and_pixmap (f, img, width, height, 1,
 					   &mask_img, 1)
-#endif
-      )
+# endif
+  )
     {
       image_error ("Image too large");
       goto failure;
@@ -6412,30 +6690,32 @@ xpm_load_image (struct frame *f,
 
   XSETFRAME (frame, f);
 
-#ifndef HAVE_ANDROID
+# ifndef HAVE_ANDROID
   if (!NILP (Fxw_display_color_p (frame)))
     best_key = XPM_COLOR_KEY_C;
   else if (!NILP (Fx_display_grayscale_p (frame)))
-    best_key = (XFIXNAT (Fx_display_planes (frame)) > 2
-		? XPM_COLOR_KEY_G : XPM_COLOR_KEY_G4);
+    best_key
+      = (XFIXNAT (Fx_display_planes (frame)) > 2 ? XPM_COLOR_KEY_G
+						 : XPM_COLOR_KEY_G4);
   else
     best_key = XPM_COLOR_KEY_M;
-#else /* HAVE_ANDROID */
-  /* The color-loading loop has not been taught to progressively settle
-     for less optimal color keys if no colors are defined for best_key,
-     and since libXpm is not available on Android, there is no better
-     option than delegating the task of mapping whatever color values
-     are provided to B/W or grayscale to the display driver.  */
+# else	/* HAVE_ANDROID */
+  /* The color-loading loop has not been taught to progressively
+     settle for less optimal color keys if no colors are defined for
+     best_key, and since libXpm is not available on Android, there is
+     no better option than delegating the task of mapping whatever
+     color values are provided to B/W or grayscale to the display
+     driver.  */
   best_key = XPM_COLOR_KEY_C;
-#endif /* !HAVE_ANDROID */
+# endif /* !HAVE_ANDROID */
 
   color_symbols = image_spec_value (img->spec, QCcolor_symbols, NULL);
   if (chars_per_pixel == 1)
-    color_table = xpm_make_color_table_v (&put_color_table,
-					  &get_color_table);
+    color_table
+      = xpm_make_color_table_v (&put_color_table, &get_color_table);
   else
-    color_table = xpm_make_color_table_h (&put_color_table,
-					  &get_color_table);
+    color_table
+      = xpm_make_color_table_h (&put_color_table, &get_color_table);
 
   while (num_colors-- > 0)
     {
@@ -6487,42 +6767,54 @@ xpm_load_image (struct frame *f,
       color_val = Qnil;
       if (!NILP (color_symbols) && !NILP (symbol_color))
 	{
-	  Lisp_Object specified_color = Fassoc (symbol_color, color_symbols, Qnil);
+	  Lisp_Object specified_color
+	    = Fassoc (symbol_color, color_symbols, Qnil);
 
-	  if (CONSP (specified_color) && STRINGP (XCDR (specified_color)))
+	  if (CONSP (specified_color)
+	      && STRINGP (XCDR (specified_color)))
 	    {
-	      if (xstrcasecmp (SSDATA (XCDR (specified_color)), "None") == 0)
+	      if (xstrcasecmp (SSDATA (XCDR (specified_color)),
+			       "None")
+		  == 0)
 		color_val = Qt;
-	      else if (FRAME_TERMINAL (f)->defined_color_hook
-                       (f, SSDATA (XCDR (specified_color)), &cdef, false, false))
-		color_val
-		  = make_fixnum (lookup_rgb_color (f, cdef.red, cdef.green,
-						   cdef.blue));
+	      else if (FRAME_TERMINAL (f)
+			 ->defined_color_hook (f,
+					       SSDATA (XCDR (
+						 specified_color)),
+					       &cdef, false, false))
+		color_val = make_fixnum (
+		  lookup_rgb_color (f, cdef.red, cdef.green,
+				    cdef.blue));
 	    }
 	}
       if (NILP (color_val) && max_color)
 	{
 	  if (xstrcasecmp (max_color, "None") == 0)
 	    color_val = Qt;
-	  else if (FRAME_TERMINAL (f)->defined_color_hook
-                   (f, max_color, &cdef, false, false))
-	    color_val = make_fixnum (lookup_rgb_color (f, cdef.red, cdef.green,
-						       cdef.blue));
+	  else if (FRAME_TERMINAL (f)->defined_color_hook (f,
+							   max_color,
+							   &cdef,
+							   false,
+							   false))
+	    color_val = make_fixnum (
+	      lookup_rgb_color (f, cdef.red, cdef.green, cdef.blue));
 	}
       if (!NILP (color_val))
-	(*put_color_table) (color_table, beg, chars_per_pixel, color_val);
+	(*put_color_table) (color_table, beg, chars_per_pixel,
+			    color_val);
 
       expect (',');
     }
 
   unsigned long frame_fg = FRAME_FOREGROUND_PIXEL (f);
-#ifdef USE_CAIRO
+# if defined USE_CAIRO || defined USE_SKIA
   {
-    Emacs_Color color = {.pixel = frame_fg};
+    Emacs_Color color = { .pixel = frame_fg };
     FRAME_TERMINAL (f)->query_colors (f, &color, 1);
-    frame_fg = lookup_rgb_color (f, color.red, color.green, color.blue);
+    frame_fg
+      = lookup_rgb_color (f, color.red, color.green, color.blue);
   }
-#endif
+# endif
   for (y = 0; y < height; y++)
     {
       expect (XPM_TK_STRING);
@@ -6531,19 +6823,21 @@ xpm_load_image (struct frame *f,
 	goto failure;
       for (x = 0; x < width; x++, str += chars_per_pixel)
 	{
-	  Lisp_Object color_val =
-	    (*get_color_table) (color_table, str, chars_per_pixel);
+	  Lisp_Object color_val
+	    = (*get_color_table) (color_table, str, chars_per_pixel);
 
 	  PUT_PIXEL (ximg, x, y,
-		     FIXNUMP (color_val) ? XFIXNUM (color_val) : frame_fg);
-#ifndef HAVE_NS
+		     FIXNUMP (color_val) ? XFIXNUM (color_val)
+					 : frame_fg);
+# ifndef HAVE_NS
 	  PUT_PIXEL (mask_img, x, y,
-		     (!EQ (color_val, Qt) ? PIX_MASK_DRAW
-		      : (have_mask = true, PIX_MASK_RETAIN)));
-#else
-          if (EQ (color_val, Qt))
-            ns_set_alpha (ximg, x, y, 0);
-#endif
+		     (!EQ (color_val, Qt)
+			? PIX_MASK_DRAW
+			: (have_mask = true, PIX_MASK_RETAIN)));
+# else
+	  if (EQ (color_val, Qt))
+	    ns_set_alpha (ximg, x, y, 0);
+# endif
 	}
       if (y + 1 < height)
 	expect (',');
@@ -6557,7 +6851,7 @@ xpm_load_image (struct frame *f,
     IMAGE_BACKGROUND (img, f, ximg);
 
   image_put_x_image (f, img, ximg, 0);
-#ifndef HAVE_NS
+# ifndef HAVE_NS
   if (have_mask)
     {
       /* Fill in the background_transparent field while we have the
@@ -6571,10 +6865,10 @@ xpm_load_image (struct frame *f,
       image_destroy_x_image (mask_img);
       image_clear_image_1 (f, img, CLEAR_IMAGE_MASK);
     }
-#endif
+# endif
   return 1;
 
- failure:
+failure:
   image_error ("Invalid XPM3 file (%s)", img->spec);
   if (ximg)
     {
@@ -6585,19 +6879,19 @@ xpm_load_image (struct frame *f,
     }
   return 0;
 
-#undef match
-#undef expect
-#undef expect_ident
+# undef match
+# undef expect
+# undef expect_ident
 }
 
 static bool
-xpm_load (struct frame *f,
-          struct image *img)
+xpm_load (struct frame *f, struct image *img)
 {
   bool success_p = 0;
   Lisp_Object file_name;
 
-  /* If IMG->spec specifies a file name, create a non-file spec from it.  */
+  /* If IMG->spec specifies a file name, create a non-file spec from
+   * it.  */
   file_name = image_spec_value (img->spec, QCfile, NULL);
   if (STRINGP (file_name))
     {
@@ -6626,17 +6920,17 @@ xpm_load (struct frame *f,
   return success_p;
 }
 
-#endif /* HAVE_NS && !HAVE_XPM */
-
-
+#endif /* USE_CAIRO || USE_SKIA || HAVE_NS || HAVE_HAIKU || \
+	  HAVE_PGTK || HAVE_ANDROID (internal XPM parser) */
 
 /***********************************************************************
-			     Color table
- ***********************************************************************/
+			     Color table
+  ***********************************************************************/
 
 #ifdef COLOR_TABLE_SUPPORT
 
-/* An entry in the color table mapping an RGB color to a pixel color.  */
+/* An entry in the color table mapping an RGB color to a pixel color.
+ */
 
 struct ct_color
 {
@@ -6649,7 +6943,7 @@ struct ct_color
 
 /* The bucket vector size to use.  Must be prime.  */
 
-#define CT_SIZE 101
+# define CT_SIZE 101
 
 /* Value is a hash of the RGB color given by R, G, and B.  */
 
@@ -6668,9 +6962,8 @@ static struct ct_color **ct_table;
 static int ct_colors_allocated;
 enum
 {
-  ct_colors_allocated_max =
-    min (INT_MAX,
-	 min (PTRDIFF_MAX, SIZE_MAX) / sizeof (unsigned long))
+  ct_colors_allocated_max = min (INT_MAX, min (PTRDIFF_MAX, SIZE_MAX)
+					    / sizeof (unsigned long))
 };
 
 /* Initialize the color table.  */
@@ -6682,7 +6975,6 @@ init_color_table (void)
   ct_table = xzalloc (size);
   ct_colors_allocated = 0;
 }
-
 
 /* Free memory associated with the color table.  */
 
@@ -6702,7 +6994,6 @@ free_color_table (void)
   xfree (ct_table);
   ct_table = NULL;
 }
-
 
 /* Value is a pixel color for RGB color R, G, B on frame F.  If an
    entry for that color already is in the color table, return the
@@ -6742,19 +7033,18 @@ lookup_rgb_color (struct frame *f, int r, int g, int b)
 
   if (p == NULL)
     {
-
-#ifdef HAVE_X_WINDOWS
+# ifdef HAVE_X_WINDOWS
       XColor color;
       Colormap cmap;
       bool rc;
-#else
+# else
       COLORREF color;
-#endif
+# endif
 
       if (ct_colors_allocated_max <= ct_colors_allocated)
 	return FRAME_FOREGROUND_PIXEL (f);
 
-#ifdef HAVE_X_WINDOWS
+# ifdef HAVE_X_WINDOWS
       color.red = r;
       color.green = g;
       color.blue = b;
@@ -6775,12 +7065,12 @@ lookup_rgb_color (struct frame *f, int r, int g, int b)
       else
 	return FRAME_FOREGROUND_PIXEL (f);
 
-#else
-#ifdef HAVE_NTGUI
+# else
+#  ifdef HAVE_NTGUI
       color = PALETTERGB (r, g, b);
-#else
+#  else
       color = RGB_TO_ULONG (r, g, b);
-#endif /* HAVE_NTGUI */
+#  endif /* HAVE_NTGUI */
       ++ct_colors_allocated;
       p = xmalloc (sizeof *p);
       p->r = r;
@@ -6789,13 +7079,11 @@ lookup_rgb_color (struct frame *f, int r, int g, int b)
       p->pixel = color;
       p->next = ct_table[i];
       ct_table[i] = p;
-#endif /* HAVE_X_WINDOWS */
-
+# endif	 /* HAVE_X_WINDOWS */
     }
 
   return p->pixel;
 }
-
 
 /* Look up pixel color PIXEL which is used on frame F in the color
    table.  If not already present, allocate it.  Value is PIXEL.  */
@@ -6819,19 +7107,19 @@ lookup_pixel_color (struct frame *f, unsigned long pixel)
       if (ct_colors_allocated >= ct_colors_allocated_max)
 	return FRAME_FOREGROUND_PIXEL (f);
 
-#ifdef HAVE_X_WINDOWS
+# ifdef HAVE_X_WINDOWS
       cmap = FRAME_X_COLORMAP (f);
       color.pixel = pixel;
       x_query_colors (f, &color, 1);
       rc = x_alloc_nearest_color (f, cmap, &color);
-#else
+# else
       block_input ();
       cmap = DefaultColormapOfScreen (FRAME_X_SCREEN (f));
       color.pixel = pixel;
       XQueryColor (NULL, cmap, &color);
       rc = x_alloc_nearest_color (f, cmap, &color);
       unblock_input ();
-#endif /* HAVE_X_WINDOWS */
+# endif /* HAVE_X_WINDOWS */
 
       if (rc)
 	{
@@ -6850,7 +7138,6 @@ lookup_pixel_color (struct frame *f, unsigned long pixel)
     }
   return p->pixel;
 }
-
 
 /* Value is a vector of all pixel colors contained in the color table,
    allocated via xmalloc.  Set *N to the number of colors.  */
@@ -6885,15 +7172,16 @@ colors_in_color_table (int *n)
 static unsigned long
 lookup_rgb_color (struct frame *f, int r, int g, int b)
 {
-#ifdef HAVE_NTGUI
+# ifdef HAVE_NTGUI
   return PALETTERGB (r >> 8, g >> 8, b >> 8);
-#elif defined USE_CAIRO || defined HAVE_NS || defined HAVE_HAIKU	\
-  || defined HAVE_ANDROID
+# elif defined USE_CAIRO || defined USE_SKIA || defined HAVE_NS \
+   || defined HAVE_HAIKU || defined HAVE_ANDROID
   return RGB_TO_ULONG (r >> 8, g >> 8, b >> 8);
-#else
+# else
   xsignal1 (Qfile_error,
-	    build_string ("This Emacs mishandles this image file type"));
-#endif
+	    build_string (
+	      "This Emacs mishandles this image file type"));
+# endif
 }
 
 static void
@@ -6901,27 +7189,26 @@ init_color_table (void)
 {
 }
 #endif /* COLOR_TABLE_SUPPORT */
-
 
 /***********************************************************************
-			      Algorithms
- ***********************************************************************/
+			      Algorithms
+  ***********************************************************************/
 
 /* Edge detection matrices for different edge-detection
    strategies.  */
 
 static int emboss_matrix[9] = {
-   /* x - 1	x	x + 1  */
-        2,     -1,  	  0,		/* y - 1 */
-       -1,      0,        1,		/* y     */
-        0,      1,       -2		/* y + 1 */
+  /* x - 1	x	x + 1  */
+  2,  -1, 0, /* y - 1 */
+  -1, 0,  1, /* y     */
+  0,  1,  -2 /* y + 1 */
 };
 
 static int laplace_matrix[9] = {
-   /* x - 1	x	x + 1  */
-        1,      0,  	  0,		/* y - 1 */
-        0,      0,        0,		/* y     */
-        0,      0,       -1		/* y + 1 */
+  /* x - 1	x	x + 1  */
+  1, 0, 0, /* y - 1 */
+  0, 0, 0, /* y     */
+  0, 0, -1 /* y + 1 */
 };
 
 /* Value is the intensity of the color whose red/green/blue values
@@ -6929,12 +7216,12 @@ static int laplace_matrix[9] = {
 
 #define COLOR_INTENSITY(R, G, B) ((2 * (R) + 3 * (G) + (B)) / 6)
 
-
-/* On frame F, return an array of Emacs_Color structures describing image
-   IMG->pixmap.  Each Emacs_Color structure has its pixel color set.  RGB_P
-   means also fill the red/green/blue members of the Emacs_Color
-   structures.  Value is a pointer to the array of Emacs_Color structures,
-   allocated with xmalloc; it must be freed by the caller.  */
+/* On frame F, return an array of Emacs_Color structures describing
+   image IMG->pixmap.  Each Emacs_Color structure has its pixel color
+   set.  RGB_P means also fill the red/green/blue members of the
+   Emacs_Color structures.  Value is a pointer to the array of
+   Emacs_Color structures, allocated with xmalloc; it must be freed by
+   the caller.  */
 
 static Emacs_Color *
 image_to_emacs_colors (struct frame *f, struct image *img, bool rgb_p)
@@ -6948,29 +7235,29 @@ image_to_emacs_colors (struct frame *f, struct image *img, bool rgb_p)
 #endif /* HAVE_NTGUI */
 
   if (ckd_mul (&nbytes, sizeof *colors, img->width)
-      || ckd_mul (&nbytes, nbytes, img->height)
-      || SIZE_MAX < nbytes)
+      || ckd_mul (&nbytes, nbytes, img->height) || SIZE_MAX < nbytes)
     memory_full (SIZE_MAX);
   colors = xmalloc (nbytes);
 
   /* Get the X image or create a memory device context for IMG. */
   ximg = image_get_x_image_or_dc (f, img, 0, &prev);
 
-  /* Fill the `pixel' members of the Emacs_Color array.  I wished there
-     were an easy and portable way to circumvent XGetPixel.  */
+  /* Fill the `pixel' members of the Emacs_Color array.  I wished
+     there were an easy and portable way to circumvent XGetPixel.  */
   p = colors;
   for (y = 0; y < img->height; ++y)
     {
-#if !defined USE_CAIRO && !defined HAVE_NS && !defined HAVE_HAIKU	\
-  && !defined HAVE_ANDROID
+#if !defined USE_CAIRO && !defined USE_SKIA && !defined HAVE_NS \
+  && !defined HAVE_HAIKU && !defined HAVE_ANDROID
       Emacs_Color *row = p;
       for (x = 0; x < img->width; ++x, ++p)
 	p->pixel = GET_PIXEL (ximg, x, y);
       if (rgb_p)
-        {
-          FRAME_TERMINAL (f)->query_colors (f, row, img->width);
-        }
-#else  /* USE_CAIRO || HAVE_NS || HAVE_HAIKU || HAVE_ANDROID */
+	{
+	  FRAME_TERMINAL (f)->query_colors (f, row, img->width);
+	}
+#else  /* USE_CAIRO || USE_SKIA || HAVE_NS || HAVE_HAIKU || \
+	  HAVE_ANDROID */
       for (x = 0; x < img->width; ++x, ++p)
 	{
 	  p->pixel = GET_PIXEL (ximg, x, y);
@@ -6981,7 +7268,7 @@ image_to_emacs_colors (struct frame *f, struct image *img, bool rgb_p)
 	      p->blue = BLUE16_FROM_ULONG (p->pixel);
 	    }
 	}
-#endif	/* USE_CAIRO || HAVE_NS || HAVE_ANDROID */
+#endif /* USE_CAIRO || USE_SKIA || HAVE_NS || HAVE_ANDROID */
     }
 
   image_unget_x_image_or_dc (img, 0, ximg, prev);
@@ -6999,7 +7286,7 @@ static void
 XPutPixel (XImage *ximg, int x, int y, COLORREF color)
 {
   int width = ximg->info.bmiHeader.biWidth;
-  unsigned char * pixel;
+  unsigned char *pixel;
 
   /* True color images.  */
   if (ximg->info.bmiHeader.biBitCount == 24)
@@ -7035,12 +7322,14 @@ XPutPixel (XImage *ximg, int x, int y, COLORREF color)
 
 #endif /* HAVE_NTGUI */
 
-/* Create IMG->pixmap from an array COLORS of Emacs_Color structures, whose
-   RGB members are set.  F is the frame on which this all happens.
-   COLORS will be freed; an existing IMG->pixmap will be freed, too.  */
+/* Create IMG->pixmap from an array COLORS of Emacs_Color structures,
+   whose RGB members are set.  F is the frame on which this all
+   happens. COLORS will be freed; an existing IMG->pixmap will be
+   freed, too.  */
 
 static void
-image_from_emacs_colors (struct frame *f, struct image *img, Emacs_Color *colors)
+image_from_emacs_colors (struct frame *f, struct image *img,
+			 Emacs_Color *colors)
 {
   int x, y;
   Emacs_Pix_Container ximage;
@@ -7054,7 +7343,8 @@ image_from_emacs_colors (struct frame *f, struct image *img, Emacs_Color *colors
 
   init_color_table ();
 
-  image_clear_image_1 (f, img, CLEAR_IMAGE_PIXMAP | CLEAR_IMAGE_COLORS);
+  image_clear_image_1 (f, img,
+		       CLEAR_IMAGE_PIXMAP | CLEAR_IMAGE_COLORS);
   image_create_x_image_and_pixmap (f, img, img->width, img->height, 0,
 				   &ximage, 0);
   p = colors;
@@ -7075,7 +7365,6 @@ image_from_emacs_colors (struct frame *f, struct image *img, Emacs_Color *colors
 #endif /* COLOR_TABLE_SUPPORT */
 }
 
-
 /* On frame F, perform edge-detection on image IMG.
 
    MATRIX is a nine-element array specifying the transformation
@@ -7085,8 +7374,8 @@ image_from_emacs_colors (struct frame *f, struct image *img, Emacs_Color *colors
    outgoing image.  */
 
 static void
-image_detect_edges (struct frame *f, struct image *img,
-                    int *matrix, int color_adjust)
+image_detect_edges (struct frame *f, struct image *img, int *matrix,
+		    int color_adjust)
 {
   Emacs_Color *colors = image_to_emacs_colors (f, img, 1);
   Emacs_Color *new, *p;
@@ -7106,17 +7395,17 @@ image_detect_edges (struct frame *f, struct image *img,
   for (y = 0; y < img->height; ++y)
     {
       p = COLOR (new, 0, y);
-      p->red = p->green = p->blue = 0xffff/2;
+      p->red = p->green = p->blue = 0xffff / 2;
       p = COLOR (new, img->width - 1, y);
-      p->red = p->green = p->blue = 0xffff/2;
+      p->red = p->green = p->blue = 0xffff / 2;
     }
 
   for (x = 1; x < img->width - 1; ++x)
     {
       p = COLOR (new, x, 0);
-      p->red = p->green = p->blue = 0xffff/2;
+      p->red = p->green = p->blue = 0xffff / 2;
       p = COLOR (new, x, img->height - 1);
-      p->red = p->green = p->blue = 0xffff/2;
+      p->red = p->green = p->blue = 0xffff / 2;
     }
 
   for (y = 1; y < img->height - 1; ++y)
@@ -7131,8 +7420,8 @@ image_detect_edges (struct frame *f, struct image *img,
 	  for (yy = y - 1; yy < y + 2; ++yy)
 	    for (xx = x - 1; xx < x + 2; ++xx, ++i)
 	      if (matrix[i])
-	        {
-	          Emacs_Color *t = COLOR (colors, xx, yy);
+		{
+		  Emacs_Color *t = COLOR (colors, xx, yy);
 		  r += matrix[i] * t->red;
 		  g += matrix[i] * t->green;
 		  b += matrix[i] * t->blue;
@@ -7151,7 +7440,6 @@ image_detect_edges (struct frame *f, struct image *img,
 #undef COLOR
 }
 
-
 /* Perform the pre-defined `emboss' edge-detection on image IMG
    on frame F.  */
 
@@ -7160,7 +7448,6 @@ image_emboss (struct frame *f, struct image *img)
 {
   image_detect_edges (f, img, emboss_matrix, 0xffff / 2);
 }
-
 
 /* Transform image IMG which is used on frame F with a Laplace
    edge-detection algorithm.  The result is an image that can be used
@@ -7171,7 +7458,6 @@ image_laplace (struct frame *f, struct image *img)
 {
   image_detect_edges (f, img, laplace_matrix, 45000);
 }
-
 
 /* Perform edge-detection on image IMG on frame F, with specified
    transformation matrix MATRIX and color-adjustment COLOR_ADJUST.
@@ -7186,15 +7472,14 @@ image_laplace (struct frame *f, struct image *img)
 
 static void
 image_edge_detection (struct frame *f, struct image *img,
-                      Lisp_Object matrix, Lisp_Object color_adjust)
+		      Lisp_Object matrix, Lisp_Object color_adjust)
 {
   int i = 0;
   int trans[9];
 
   if (CONSP (matrix))
     {
-      for (i = 0;
-	   i < 9 && CONSP (matrix) && NUMBERP (XCAR (matrix));
+      for (i = 0; i < 9 && CONSP (matrix) && NUMBERP (XCAR (matrix));
 	   ++i, matrix = XCDR (matrix))
 	trans[i] = XFLOATINT (XCAR (matrix));
     }
@@ -7211,22 +7496,24 @@ image_edge_detection (struct frame *f, struct image *img,
     image_detect_edges (f, img, trans, XFLOATINT (color_adjust));
 }
 
-
-#if defined HAVE_X_WINDOWS || defined USE_CAIRO || defined HAVE_HAIKU	\
-  || defined HAVE_ANDROID
+#if defined HAVE_X_WINDOWS || defined USE_CAIRO || defined USE_SKIA \
+  || defined HAVE_HAIKU || defined HAVE_ANDROID
 
 static void
-image_pixmap_draw_cross (struct frame *f, Emacs_Pixmap pixmap,
-			 int x, int y, unsigned int width, unsigned int height,
-			 unsigned long color)
+image_pixmap_draw_cross (struct frame *f, Emacs_Pixmap pixmap, int x,
+			 int y, unsigned int width,
+			 unsigned int height, unsigned long color)
 {
-#ifdef USE_CAIRO
+# ifdef USE_CAIRO
   cairo_surface_t *surface
-    = cairo_image_surface_create_for_data ((unsigned char *) pixmap->data,
-					   (pixmap->bits_per_pixel == 32
-					    ? CAIRO_FORMAT_RGB24
-					    : CAIRO_FORMAT_A8),
-					   pixmap->width, pixmap->height,
+    = cairo_image_surface_create_for_data ((unsigned char *)
+					     pixmap->data,
+					   (pixmap->bits_per_pixel
+						== 32
+					      ? CAIRO_FORMAT_RGB24
+					      : CAIRO_FORMAT_A8),
+					   pixmap->width,
+					   pixmap->height,
 					   pixmap->bytes_per_line);
   cairo_t *cr = cairo_create (surface);
   cairo_surface_destroy (surface);
@@ -7235,12 +7522,38 @@ image_pixmap_draw_cross (struct frame *f, Emacs_Pixmap pixmap,
 			BLUE_FROM_ULONG (color) / 255.0);
   cairo_move_to (cr, x + 0.5, y + 0.5);
   cairo_rel_line_to (cr, width - 1, height - 1);
-  cairo_rel_move_to (cr, 0, - (height - 1));
-  cairo_rel_line_to (cr, - (width - 1), height - 1);
+  cairo_rel_move_to (cr, 0, -(height - 1));
+  cairo_rel_line_to (cr, -(width - 1), height - 1);
   cairo_set_line_width (cr, 1);
   cairo_stroke (cr);
   cairo_destroy (cr);
-#elif HAVE_X_WINDOWS
+# elif defined USE_SKIA
+  /* For Skia without Cairo, draw the cross directly on the pixel
+   * data.  */
+  if (pixmap && pixmap->data && pixmap->bits_per_pixel == 32)
+    {
+      uint32_t *data = (uint32_t *) pixmap->data;
+      int stride = pixmap->bytes_per_line / 4;
+      uint32_t pixel = 0xFF000000 | (color & 0xFFFFFF); /* ARGB */
+
+      /* Draw diagonal line from top-left to bottom-right.  */
+      for (unsigned int i = 0; i < width && i < height; i++)
+	{
+	  int px = x + i, py = y + i;
+	  if (px >= 0 && px < pixmap->width && py >= 0
+	      && py < pixmap->height)
+	    data[py * stride + px] = pixel;
+	}
+      /* Draw diagonal line from bottom-left to top-right.  */
+      for (unsigned int i = 0; i < width && i < height; i++)
+	{
+	  int px = x + i, py = y + height - 1 - i;
+	  if (px >= 0 && px < pixmap->width && py >= 0
+	      && py < pixmap->height)
+	    data[py * stride + px] = pixel;
+	}
+    }
+# elif HAVE_X_WINDOWS
   Display *dpy = FRAME_X_DISPLAY (f);
   GC gc = XCreateGC (dpy, pixmap, 0, NULL);
 
@@ -7248,10 +7561,10 @@ image_pixmap_draw_cross (struct frame *f, Emacs_Pixmap pixmap,
   XDrawLine (dpy, pixmap, gc, x, y, x + width - 1, y + height - 1);
   XDrawLine (dpy, pixmap, gc, x, y + height - 1, x + width - 1, y);
   XFreeGC (dpy, gc);
-#elif HAVE_HAIKU
+# elif HAVE_HAIKU
   be_draw_cross_on_pixmap (pixmap, x, y, width, height, color);
-#elif HAVE_ANDROID
-#ifndef ANDROID_STUBIFY
+# elif HAVE_ANDROID
+#  ifndef ANDROID_STUBIFY
   struct android_gc *gc;
 
   gc = android_create_gc (0, NULL);
@@ -7259,13 +7572,13 @@ image_pixmap_draw_cross (struct frame *f, Emacs_Pixmap pixmap,
   android_draw_line (pixmap, gc, x, y, x + width - 1, y + height - 1);
   android_draw_line (pixmap, gc, x, y + height - 1, x + width - 1, y);
   android_free_gc (gc);
-#else
+#  else
   emacs_abort ();
-#endif
-#endif
+#  endif
+# endif
 }
 
-#endif	/* HAVE_X_WINDOWS || USE_CAIRO || HAVE_HAIKU */
+#endif /* HAVE_X_WINDOWS || USE_CAIRO || HAVE_HAIKU */
 
 /* Transform image IMG on frame F so that it looks disabled.  */
 
@@ -7290,8 +7603,7 @@ image_disable_image (struct frame *f, struct image *img)
       const int l = 30000;
 
       for (p = colors, end = colors + img->width * img->height;
-	   p < end;
-	   ++p)
+	   p < end; ++p)
 	{
 	  int i = COLOR_INTENSITY (p->red, p->green, p->blue);
 	  int i2 = (0xffff - h - l) * i / 0xffff + l;
@@ -7306,25 +7618,27 @@ image_disable_image (struct frame *f, struct image *img)
   if (n_planes < 2 || cross_disabled_images)
     {
 #ifndef HAVE_NTGUI
-#ifndef HAVE_NS  /* TODO: NS support, however this not needed for toolbars */
+# ifndef HAVE_NS /* TODO: NS support, however this not needed for \
+		    toolbars */
 
-#if !defined USE_CAIRO && !defined HAVE_HAIKU && !defined HAVE_ANDROID
-#define CrossForeground(f) BLACK_PIX_DEFAULT (f)
-#define MaskForeground(f)  WHITE_PIX_DEFAULT (f)
-#else  /* USE_CAIRO || HAVE_HAIKU */
-#define CrossForeground(f) 0
-#define MaskForeground(f)  PIX_MASK_DRAW
-#endif	/* USE_CAIRO || HAVE_HAIKU */
+#  if !defined USE_CAIRO && !defined USE_SKIA && !defined HAVE_HAIKU \
+    && !defined HAVE_ANDROID
+#   define CrossForeground(f) BLACK_PIX_DEFAULT (f)
+#   define MaskForeground(f) WHITE_PIX_DEFAULT (f)
+#  else /* USE_CAIRO || USE_SKIA || HAVE_HAIKU */
+#   define CrossForeground(f) 0
+#   define MaskForeground(f) PIX_MASK_DRAW
+#  endif /* USE_CAIRO || USE_SKIA || HAVE_HAIKU */
 
-#if !defined USE_CAIRO && !defined HAVE_HAIKU
+#  if !defined USE_CAIRO && !defined USE_SKIA && !defined HAVE_HAIKU
       image_sync_to_pixmaps (f, img);
-#endif	/* !USE_CAIRO && !HAVE_HAIKU */
-      image_pixmap_draw_cross (f, img->pixmap, 0, 0, img->width, img->height,
-			       CrossForeground (f));
+#  endif /* !USE_CAIRO && !USE_SKIA && !HAVE_HAIKU */
+      image_pixmap_draw_cross (f, img->pixmap, 0, 0, img->width,
+			       img->height, CrossForeground (f));
       if (img->mask)
-	image_pixmap_draw_cross (f, img->mask, 0, 0, img->width, img->height,
-				 MaskForeground (f));
-#endif /* !HAVE_NS */
+	image_pixmap_draw_cross (f, img->mask, 0, 0, img->width,
+				 img->height, MaskForeground (f));
+# endif /* !HAVE_NS */
 #else
       HDC hdc, bmpdc;
       HGDIOBJ prev;
@@ -7356,7 +7670,6 @@ image_disable_image (struct frame *f, struct image *img)
     }
 }
 
-
 /* Build a mask for image IMG which is used on frame F.  FILE is the
    name of an image file, for error messages.  HOW determines how to
    determine the background color of IMG.  If it is a list '(R G B)',
@@ -7366,7 +7679,7 @@ image_disable_image (struct frame *f, struct image *img)
 
 static void
 image_build_heuristic_mask (struct frame *f, struct image *img,
-                            Lisp_Object how)
+			    Lisp_Object how)
 {
   Emacs_Pix_Context ximg;
 #ifdef HAVE_NTGUI
@@ -7384,12 +7697,12 @@ image_build_heuristic_mask (struct frame *f, struct image *img,
     image_clear_image_1 (f, img, CLEAR_IMAGE_MASK);
 
 #ifndef HAVE_NTGUI
-#ifndef HAVE_NS
+# ifndef HAVE_NS
   /* Create an image and pixmap serving as mask.  */
-  if (! image_create_x_image_and_pixmap (f, img, img->width, img->height, 1,
-					 &mask_img, 1))
+  if (!image_create_x_image_and_pixmap (f, img, img->width,
+					img->height, 1, &mask_img, 1))
     return;
-#endif /* !HAVE_NS */
+# endif /* !HAVE_NS */
 #else
   /* Create the bit array serving as mask.  */
   row_width = (img->width + 7) / 8;
@@ -7400,7 +7713,8 @@ image_build_heuristic_mask (struct frame *f, struct image *img,
   ximg = image_get_x_image_or_dc (f, img, 0, &prev);
 
   /* Determine the background color of ximg.  If HOW is `(R G B)'
-     take that as color.  Otherwise, use the image's background color. */
+     take that as color.  Otherwise, use the image's background color.
+   */
   use_img_background = 1;
 
   if (CONSP (how))
@@ -7423,33 +7737,36 @@ image_build_heuristic_mask (struct frame *f, struct image *img,
 # endif
 #else  /* USE_CAIRO */
 	  bg = lookup_rgb_color (f, rgb[0], rgb[1], rgb[2]);
-#endif	/* USE_CAIRO */
+#endif /* USE_CAIRO */
 	  use_img_background = 0;
 	}
     }
 
   if (use_img_background)
-    bg = four_corners_best (ximg, img->corners, img->width, img->height);
+    bg = four_corners_best (ximg, img->corners, img->width,
+			    img->height);
 
   /* Set all bits in mask_img to 1 whose color in ximg is different
      from the background color bg.  */
 #ifndef HAVE_NTGUI
   for (y = 0; y < img->height; ++y)
     for (x = 0; x < img->width; ++x)
-#ifndef HAVE_NS
-      PUT_PIXEL (mask_img, x, y, (GET_PIXEL (ximg, x, y) != bg
-				  ? PIX_MASK_DRAW : PIX_MASK_RETAIN));
-#else
+# ifndef HAVE_NS
+      PUT_PIXEL (mask_img, x, y,
+		 (GET_PIXEL (ximg, x, y) != bg ? PIX_MASK_DRAW
+					       : PIX_MASK_RETAIN));
+# else
       if (XGetPixel (ximg, x, y) == bg)
-        ns_set_alpha (ximg, x, y, 0);
-#endif /* HAVE_NS */
-#ifndef HAVE_NS
-  /* Fill in the background_transparent field while we have the mask handy. */
+	ns_set_alpha (ximg, x, y, 0);
+# endif /* HAVE_NS */
+# ifndef HAVE_NS
+  /* Fill in the background_transparent field while we have the mask
+   * handy. */
   image_background_transparent (img, f, mask_img);
 
   /* Put mask_img into the image.  */
   image_put_x_image (f, img, mask_img, 1);
-#endif /* !HAVE_NS */
+# endif /* !HAVE_NS */
 #else
   for (y = 0; y < img->height; ++y)
     for (x = 0; x < img->width; ++x)
@@ -7460,23 +7777,25 @@ image_build_heuristic_mask (struct frame *f, struct image *img,
       }
 
   /* Create the mask image.  */
-  img->mask = w32_create_pixmap_from_bitmap_data (img->width, img->height,
-						  mask_img);
-  /* Fill in the background_transparent field while we have the mask handy. */
+  img->mask
+    = w32_create_pixmap_from_bitmap_data (img->width, img->height,
+					  mask_img);
+  /* Fill in the background_transparent field while we have the mask
+   * handy. */
   SelectObject (ximg, img->mask);
   image_background_transparent (img, f, ximg);
 
-  /* Was: image_destroy_x_image ((XImagePtr )mask_img); which seems bogus ++kfs */
+  /* Was: image_destroy_x_image ((XImagePtr )mask_img); which seems
+   * bogus ++kfs */
   xfree (mask_img);
 #endif /* HAVE_NTGUI */
 
   image_unget_x_image_or_dc (img, 0, ximg, prev);
 }
-
 
 /***********************************************************************
-		       PBM (mono, gray, color)
- ***********************************************************************/
+		       PBM (mono, gray, color)
+  ***********************************************************************/
 
 /* Indices of image specification fields in pbm_format, below.  */
 
@@ -7499,20 +7818,18 @@ enum pbm_keyword_index
 /* Vector of image_keyword structures describing the format
    of valid user-defined image specifications.  */
 
-static const struct image_keyword pbm_format[PBM_LAST] =
-{
-  {":type",		IMAGE_SYMBOL_VALUE,			1},
-  {":file",		IMAGE_STRING_VALUE,			0},
-  {":data",		IMAGE_STRING_VALUE,			0},
-  {":ascent",		IMAGE_ASCENT_VALUE,			0},
-  {":margin",		IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0},
-  {":relief",		IMAGE_INTEGER_VALUE,			0},
-  {":conversion",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":heuristic-mask",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":mask",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":foreground",	IMAGE_STRING_OR_NIL_VALUE,		0},
-  {":background",	IMAGE_STRING_OR_NIL_VALUE,		0}
-};
+static const struct image_keyword pbm_format[PBM_LAST]
+  = { { ":type", IMAGE_SYMBOL_VALUE, 1 },
+      { ":file", IMAGE_STRING_VALUE, 0 },
+      { ":data", IMAGE_STRING_VALUE, 0 },
+      { ":ascent", IMAGE_ASCENT_VALUE, 0 },
+      { ":margin", IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0 },
+      { ":relief", IMAGE_INTEGER_VALUE, 0 },
+      { ":conversion", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":heuristic-mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":foreground", IMAGE_STRING_OR_NIL_VALUE, 0 },
+      { ":background", IMAGE_STRING_OR_NIL_VALUE, 0 } };
 
 /* Return true if OBJECT is a valid PBM image specification.  */
 
@@ -7529,7 +7846,6 @@ pbm_image_p (Lisp_Object object)
   /* Must specify either :data or :file.  */
   return fmt[PBM_DATA].count + fmt[PBM_FILE].count == 1;
 }
-
 
 /* Get next char skipping comments in Netpbm header.  Returns -1 at
    end of input.  */
@@ -7553,7 +7869,6 @@ pbm_next_char (char **s, char *end)
   return -1;
 }
 
-
 /* Scan a decimal number from *S and return it.  Advance *S while
    reading the number.  END is the end of the string.  Value is -1 at
    end of input.  */
@@ -7572,7 +7887,7 @@ pbm_scan_number (char **s, char *end)
       /* Read decimal number.  */
       val = c - '0';
       while ((c = pbm_next_char (s, end)) != -1 && c_isdigit (c))
-        val = 10 * val + c - '0';
+	val = 10 * val + c - '0';
     }
 
   return val;
@@ -7597,7 +7912,6 @@ pbm_scan_index (char **s, bool two_byte)
   return n;
 }
 
-
 /* Load PBM image IMG for use on frame F.  */
 
 static bool
@@ -7607,7 +7921,12 @@ pbm_load (struct frame *f, struct image *img)
   int x, y;
   int width, height, max_color_idx = 0;
   Lisp_Object specified_file;
-  enum {PBM_MONO, PBM_GRAY, PBM_COLOR} type;
+  enum
+  {
+    PBM_MONO,
+    PBM_GRAY,
+    PBM_COLOR
+  } type;
   char *contents = NULL;
   char *end, *p;
   Emacs_Pix_Container ximg;
@@ -7699,7 +8018,8 @@ pbm_load (struct frame *f, struct image *img)
       goto error;
     }
 
-  if (!image_create_x_image_and_pixmap (f, img, width, height, 0, &ximg, 0))
+  if (!image_create_x_image_and_pixmap (f, img, width, height, 0,
+					&ximg, 0))
     goto error;
 
   /* Initialize the color hash table.  */
@@ -7716,24 +8036,30 @@ pbm_load (struct frame *f, struct image *img)
       memcpy (fmt, pbm_format, sizeof fmt);
       parse_image_spec (img->spec, fmt, PBM_LAST, Qpbm);
 
-      /* Get foreground and background colors, maybe allocate colors.  */
+      /* Get foreground and background colors, maybe allocate colors.
+       */
       if (fmt[PBM_FOREGROUND].count
 	  && STRINGP (fmt[PBM_FOREGROUND].value))
-	fg = image_alloc_image_color (f, img, fmt[PBM_FOREGROUND].value, fg);
+	fg = image_alloc_image_color (f, img,
+				      fmt[PBM_FOREGROUND].value, fg);
       if (fmt[PBM_BACKGROUND].count
 	  && STRINGP (fmt[PBM_BACKGROUND].value))
 	{
-	  bg = image_alloc_image_color (f, img, fmt[PBM_BACKGROUND].value, bg);
+	  bg
+	    = image_alloc_image_color (f, img,
+				       fmt[PBM_BACKGROUND].value, bg);
 	  img->background = bg;
 	  img->background_valid = 1;
 	}
 
 #ifdef USE_CAIRO
       {
-	Emacs_Color fgbg[] = {{.pixel = fg}, {.pixel = bg}};
+	Emacs_Color fgbg[] = { { .pixel = fg }, { .pixel = bg } };
 	FRAME_TERMINAL (f)->query_colors (f, fgbg, ARRAYELTS (fgbg));
-	fg = lookup_rgb_color (f, fgbg[0].red, fgbg[0].green, fgbg[0].blue);
-	bg = lookup_rgb_color (f, fgbg[1].red, fgbg[1].green, fgbg[1].blue);
+	fg = lookup_rgb_color (f, fgbg[0].red, fgbg[0].green,
+			       fgbg[0].blue);
+	bg = lookup_rgb_color (f, fgbg[1].red, fgbg[1].green,
+			       fgbg[1].blue);
       }
 #endif
       for (y = 0; y < height; ++y)
@@ -7747,7 +8073,8 @@ pbm_load (struct frame *f, struct image *img)
 		      {
 			image_destroy_x_image (ximg);
 			image_clear_image (f, img);
-			image_error ("Invalid image size in image `%s'",
+			image_error ("Invalid image size in image "
+				     "`%s'",
 				     img->spec);
 			goto error;
 		      }
@@ -7760,7 +8087,8 @@ pbm_load (struct frame *f, struct image *img)
 	      {
 		int c = 0;
 		/* Skip white-space and comments.  */
-		while ((c = pbm_next_char (&p, end)) != -1 && c_isspace (c))
+		while ((c = pbm_next_char (&p, end)) != -1
+		       && c_isspace (c))
 		  ;
 
 		if (c == '0' || c == '1')
@@ -7814,7 +8142,8 @@ pbm_load (struct frame *f, struct image *img)
 	    if (r < 0 || g < 0 || b < 0)
 	      {
 		image_destroy_x_image (ximg);
-		image_error ("Invalid pixel value in image `%s'", img->spec);
+		image_error ("Invalid pixel value in image `%s'",
+			     img->spec);
 		goto error;
 	      }
 
@@ -7841,7 +8170,7 @@ pbm_load (struct frame *f, struct image *img)
 
   if (NILP (image_spec_value (img->spec, QCbackground, NULL)))
     /* Casting avoids a GCC warning.  */
-    IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context)ximg);
+    IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context) ximg);
 
   /* Put ximg into the image.  */
   image_put_x_image (f, img, ximg, 0);
@@ -7853,11 +8182,10 @@ pbm_load (struct frame *f, struct image *img)
   xfree (contents);
   return 1;
 }
-
 
 /***********************************************************************
-			    NATIVE IMAGE HANDLING
- ***********************************************************************/
+			    NATIVE IMAGE HANDLING
+  ***********************************************************************/
 
 #if HAVE_NATIVE_IMAGE_API
 static bool
@@ -7875,8 +8203,9 @@ image_can_use_native_api (Lisp_Object type)
 }
 
 /*
- * These functions are actually defined in the OS-native implementation file.
- * Currently, for Windows GDI+ interface, w32image.c, and nsimage.m for macOS.
+ * These functions are actually defined in the OS-native
+ * implementation file. Currently, for Windows GDI+ interface,
+ * w32image.c, and nsimage.m for macOS.
  */
 
 /* Indices of image specification fields in native format, below.  */
@@ -7913,7 +8242,7 @@ static const struct image_keyword native_image_format[NATIVE_IMAGE_LAST] =
   {":index",		IMAGE_NON_NEGATIVE_INTEGER_VALUE,	0}
 };
 
-/* Return true if OBJECT is a valid native API image specification.  */
+/* Return true if OBJECT is a valid native API image specification. */
 
 static bool
 native_image_p (Lisp_Object object)
@@ -7925,7 +8254,8 @@ native_image_p (Lisp_Object object)
     return false;
 
   /* Must specify either the :data or :file keyword.  */
-  return fmt[NATIVE_IMAGE_FILE].count + fmt[NATIVE_IMAGE_DATA].count == 1;
+  return fmt[NATIVE_IMAGE_FILE].count + fmt[NATIVE_IMAGE_DATA].count
+	 == 1;
 }
 
 static bool
@@ -7938,26 +8268,26 @@ native_image_load (struct frame *f, struct image *img)
 
 # ifdef HAVE_NTGUI
   return w32_load_image (f, img, image_file,
-                         image_spec_value (img->spec, QCdata, NULL));
+			 image_spec_value (img->spec, QCdata, NULL));
 # elif defined HAVE_NS
   return ns_load_image (f, img, image_file,
-                        image_spec_value (img->spec, QCdata, NULL));
+			image_spec_value (img->spec, QCdata, NULL));
 # elif defined HAVE_HAIKU
   return haiku_load_image (f, img, image_file,
-			   image_spec_value (img->spec, QCdata, NULL));
+			   image_spec_value (img->spec, QCdata,
+					     NULL));
 # else
   return 0;
 # endif
 }
 
-#endif	/* HAVE_NATIVE_IMAGE_API */
-
+#endif /* HAVE_NATIVE_IMAGE_API */
 
 /***********************************************************************
-				 PNG
- ***********************************************************************/
+				 PNG
+  ***********************************************************************/
 
-#if defined (HAVE_PNG)
+#if defined(HAVE_PNG)
 
 /* Indices of image specification fields in png_format, below.  */
 
@@ -7979,19 +8309,17 @@ enum png_keyword_index
 /* Vector of image_keyword structures describing the format
    of valid user-defined image specifications.  */
 
-static const struct image_keyword png_format[PNG_LAST] =
-{
-  {":type",		IMAGE_SYMBOL_VALUE,			1},
-  {":data",		IMAGE_STRING_VALUE,			0},
-  {":file",		IMAGE_STRING_VALUE,			0},
-  {":ascent",		IMAGE_ASCENT_VALUE,			0},
-  {":margin",		IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0},
-  {":relief",		IMAGE_INTEGER_VALUE,			0},
-  {":conversion",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":heuristic-mask",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":mask",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":background",	IMAGE_STRING_OR_NIL_VALUE,		0}
-};
+static const struct image_keyword png_format[PNG_LAST]
+  = { { ":type", IMAGE_SYMBOL_VALUE, 1 },
+      { ":data", IMAGE_STRING_VALUE, 0 },
+      { ":file", IMAGE_STRING_VALUE, 0 },
+      { ":ascent", IMAGE_ASCENT_VALUE, 0 },
+      { ":margin", IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0 },
+      { ":relief", IMAGE_INTEGER_VALUE, 0 },
+      { ":conversion", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":heuristic-mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":background", IMAGE_STRING_OR_NIL_VALUE, 0 } };
 
 /* Return true if OBJECT is a valid PNG image specification.  */
 
@@ -8010,7 +8338,6 @@ png_image_p (Lisp_Object object)
 
 #endif /* HAVE_PNG */
 
-
 #ifdef HAVE_PNG
 
 # ifdef WINDOWSNT
@@ -8019,28 +8346,31 @@ png_image_p (Lisp_Object object)
 DEF_DLL_FN (png_voidp, png_get_io_ptr, (png_structp));
 DEF_DLL_FN (int, png_sig_cmp, (png_bytep, png_size_t, png_size_t));
 DEF_DLL_FN (png_structp, png_create_read_struct,
-	    (png_const_charp, png_voidp, png_error_ptr, png_error_ptr));
+	    (png_const_charp, png_voidp, png_error_ptr,
+	     png_error_ptr));
 DEF_DLL_FN (png_infop, png_create_info_struct, (png_structp));
 DEF_DLL_FN (void, png_destroy_read_struct,
 	    (png_structpp, png_infopp, png_infopp));
-DEF_DLL_FN (void, png_set_read_fn, (png_structp, png_voidp, png_rw_ptr));
-DEF_DLL_FN (void, png_set_sig_bytes, (png_structp, int));
+DEF_DLL_FN (void, png_set_read_fn,
+	    (png_structp, png_voidp, png_rw_ptr));
+DEF_DLL_FN (void, png_set_sig_bytes, (png_structp, int) );
 DEF_DLL_FN (void, png_read_info, (png_structp, png_infop));
 DEF_DLL_FN (png_uint_32, png_get_IHDR,
 	    (png_structp, png_infop, png_uint_32 *, png_uint_32 *,
-	     int *, int *, int *, int *, int *));
+	     int *, int *, int *, int *, int *) );
 #  ifdef PNG_tRNS_SUPPORTED
-DEF_DLL_FN (png_uint_32, png_get_tRNS, (png_structp, png_infop, png_bytep *,
-					int *, png_color_16p *));
+DEF_DLL_FN (png_uint_32, png_get_tRNS,
+	    (png_structp, png_infop, png_bytep *, int *,
+	     png_color_16p *) );
 #  endif
 DEF_DLL_FN (void, png_set_strip_16, (png_structp));
 DEF_DLL_FN (void, png_set_expand, (png_structp));
 DEF_DLL_FN (void, png_set_gray_to_rgb, (png_structp));
 DEF_DLL_FN (int, png_set_interlace_handling, (png_structp));
 DEF_DLL_FN (void, png_set_background,
-	    (png_structp, png_color_16p, int, int, double));
+	    (png_structp, png_color_16p, int, int, double) );
 DEF_DLL_FN (png_uint_32, png_get_bKGD,
-	    (png_structp, png_infop, png_color_16p *));
+	    (png_structp, png_infop, png_color_16p *) );
 DEF_DLL_FN (void, png_read_update_info, (png_structp, png_infop));
 DEF_DLL_FN (png_byte, png_get_channels, (png_structp, png_infop));
 DEF_DLL_FN (png_size_t, png_get_rowbytes, (png_structp, png_infop));
@@ -8051,7 +8381,7 @@ DEF_DLL_FN (void, png_error, (png_structp, png_const_charp));
 #  if (PNG_LIBPNG_VER >= 10500)
 DEF_DLL_FN (void, png_longjmp, (png_structp, int) PNG_NORETURN);
 DEF_DLL_FN (jmp_buf *, png_set_longjmp_fn,
-	    (png_structp, png_longjmp_ptr, size_t));
+	    (png_structp, png_longjmp_ptr, size_t) );
 #  endif /* libpng version >= 1.5 */
 
 static bool
@@ -8147,9 +8477,9 @@ init_png_functions (void)
 
 # endif /* WINDOWSNT */
 
-/* Fast implementations of setjmp and longjmp.  Although setjmp and longjmp
-   will do, POSIX _setjmp and _longjmp (if available) are often faster.
-   Do not use sys_setjmp, as PNG supports only jmp_buf.
+/* Fast implementations of setjmp and longjmp.  Although setjmp and
+   longjmp will do, POSIX _setjmp and _longjmp (if available) are
+   often faster. Do not use sys_setjmp, as PNG supports only jmp_buf.
    It's OK if the longjmp substitute restores the signal mask.  */
 # ifdef HAVE__SETJMP
 #  define FAST_SETJMP(j) _setjmp (j)
@@ -8166,7 +8496,7 @@ init_png_functions (void)
 /* In libpng version 1.5, the jmpbuf member is hidden. (Bug#7908)  */
 #  define PNG_LONGJMP(ptr) png_longjmp (ptr, 1)
 #  define PNG_JMPBUF(ptr) \
-     (*png_set_longjmp_fn (ptr, FAST_LONGJMP, sizeof (jmp_buf)))
+    (*png_set_longjmp_fn (ptr, FAST_LONGJMP, sizeof (jmp_buf)))
 # endif
 
 /* Error and warning handlers installed when the PNG library
@@ -8182,7 +8512,6 @@ my_png_error (png_struct *png_ptr, const char *msg)
   PNG_LONGJMP (png_ptr);
 }
 
-
 static void
 my_png_warning (png_struct *png_ptr, const char *msg)
 {
@@ -8194,18 +8523,18 @@ my_png_warning (png_struct *png_ptr, const char *msg)
 
 struct png_memory_storage
 {
-  unsigned char *bytes;		/* The data       */
-  ptrdiff_t len;		/* How big is it? */
-  ptrdiff_t index;		/* Where are we?  */
+  unsigned char *bytes; /* The data       */
+  ptrdiff_t len;	/* How big is it? */
+  ptrdiff_t index;	/* Where are we?  */
 };
-
 
 /* Function set as reader function when reading PNG image from memory.
    PNG_PTR is a pointer to the PNG control structure.  Copy LENGTH
    bytes from the input to DATA.  */
 
 static void
-png_read_from_memory (png_structp png_ptr, png_bytep data, png_size_t length)
+png_read_from_memory (png_structp png_ptr, png_bytep data,
+		      png_size_t length)
 {
   struct png_memory_storage *tbr = png_get_io_ptr (png_ptr);
 
@@ -8216,13 +8545,13 @@ png_read_from_memory (png_structp png_ptr, png_bytep data, png_size_t length)
   tbr->index = tbr->index + length;
 }
 
-
 /* Function set as reader function when reading PNG image from a file.
    PNG_PTR is a pointer to the PNG control structure.  Copy LENGTH
    bytes from the input to DATA.  */
 
 static void
-png_read_from_file (png_structp png_ptr, png_bytep data, png_size_t length)
+png_read_from_file (png_structp png_ptr, png_bytep data,
+		    png_size_t length)
 {
   FILE *fp = png_get_io_ptr (png_ptr);
 
@@ -8230,13 +8559,13 @@ png_read_from_file (png_structp png_ptr, png_bytep data, png_size_t length)
     png_error (png_ptr, "Read error");
 }
 
-
 /* Load PNG image IMG for use on frame F.  Value is true if
    successful.  */
 
 struct png_load_context
 {
-  /* These are members so that longjmp doesn't munge local variables.  */
+  /* These are members so that longjmp doesn't munge local variables.
+   */
   png_struct *png_ptr;
   png_info *info_ptr;
   png_info *end_info;
@@ -8246,7 +8575,8 @@ struct png_load_context
 };
 
 static bool
-png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
+png_load_body (struct frame *f, struct image *img,
+	       struct png_load_context *c)
 {
   Lisp_Object specified_file, specified_data;
   FILE *fp = NULL;
@@ -8262,7 +8592,7 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
   png_byte channels;
   png_uint_32 row_bytes;
   bool transparent_p;
-  struct png_memory_storage tbr;  /* Data to be read */
+  struct png_memory_storage tbr; /* Data to be read */
   ptrdiff_t nbytes;
   Emacs_Pix_Container ximg;
 
@@ -8276,8 +8606,9 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
       Lisp_Object file = image_find_image_file (specified_file);
 
       if (!STRINGP (file)
-	  || (fd = emacs_open (SSDATA (ENCODE_FILE (file)),
-			       O_RDONLY, 0)) < 0)
+	  || (fd
+	      = emacs_open (SSDATA (ENCODE_FILE (file)), O_RDONLY, 0))
+	       < 0)
 	{
 	  image_not_found_error (specified_file);
 	  return false;
@@ -8326,9 +8657,8 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
     }
 
   /* Initialize read and info structs for PNG lib.  */
-  png_ptr = png_create_read_struct (PNG_LIBPNG_VER_STRING,
-				       NULL, my_png_error,
-				       my_png_warning);
+  png_ptr = png_create_read_struct (PNG_LIBPNG_VER_STRING, NULL,
+				    my_png_error, my_png_warning);
   if (png_ptr)
     {
       info_ptr = png_create_info_struct (png_ptr);
@@ -8342,14 +8672,16 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
   c->pixels = pixels;
   c->rows = rows;
 
-  if (! (info_ptr && end_info))
+  if (!(info_ptr && end_info))
     {
-      png_destroy_read_struct (&c->png_ptr, &c->info_ptr, &c->end_info);
+      png_destroy_read_struct (&c->png_ptr, &c->info_ptr,
+			       &c->end_info);
       png_ptr = 0;
     }
-  if (! png_ptr)
+  if (!png_ptr)
     {
-      if (fp) emacs_fclose (fp);
+      if (fp)
+	emacs_fclose (fp);
       return 0;
     }
 
@@ -8362,7 +8694,8 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
     error:
       c = c_volatile;
       if (c->png_ptr)
-	png_destroy_read_struct (&c->png_ptr, &c->info_ptr, &c->end_info);
+	png_destroy_read_struct (&c->png_ptr, &c->info_ptr,
+				 &c->end_info);
       xfree (c->pixels);
       xfree (c->rows);
       if (c->fp)
@@ -8385,11 +8718,11 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
 
   png_set_sig_bytes (png_ptr, sizeof sig);
   png_read_info (png_ptr, info_ptr);
-  png_get_IHDR (png_ptr, info_ptr, &width, &height, &bit_depth, &color_type,
-		&interlace_type, NULL, NULL);
+  png_get_IHDR (png_ptr, info_ptr, &width, &height, &bit_depth,
+		&color_type, &interlace_type, NULL, NULL);
 
-  if (! (width <= INT_MAX && height <= INT_MAX
-	 && check_image_size (f, width, height)))
+  if (!(width <= INT_MAX && height <= INT_MAX
+	&& check_image_size (f, width, height)))
     {
       image_size_error ();
       goto error;
@@ -8397,7 +8730,8 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
 
   /* Create the X image and pixmap now, so that the work below can be
      omitted if the image is too large for X.  */
-  if (!image_create_x_image_and_pixmap (f, img, width, height, 0, &ximg, 0))
+  if (!image_create_x_image_and_pixmap (f, img, width, height, 0,
+					&ximg, 0))
     goto error;
 
   /* If image contains simply transparency data, we prefer to
@@ -8406,7 +8740,8 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
 # ifdef PNG_tRNS_SUPPORTED
   png_bytep trans_alpha;
   int num_trans;
-  if (png_get_tRNS (png_ptr, info_ptr, &trans_alpha, &num_trans, NULL))
+  if (png_get_tRNS (png_ptr, info_ptr, &trans_alpha, &num_trans,
+		    NULL))
     {
       transparent_p = true;
       if (trans_alpha)
@@ -8449,13 +8784,12 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
 	 current frame background, ignoring any default background
 	 color set by the image.  */
       if (STRINGP (specified_bg)
-	  ? FRAME_TERMINAL (f)->defined_color_hook (f,
-                                                    SSDATA (specified_bg),
-                                                    &color,
-                                                    false,
-                                                    false)
-	  : (FRAME_TERMINAL (f)->query_frame_background_color (f, &color),
-             true))
+	    ? FRAME_TERMINAL (f)
+		->defined_color_hook (f, SSDATA (specified_bg),
+				      &color, false, false)
+	    : (FRAME_TERMINAL (f)
+		 ->query_frame_background_color (f, &color),
+	       true))
 	/* The user specified `:background', use that.  */
 	{
 	  int shift = bit_depth == 16 ? 0 : 8;
@@ -8473,10 +8807,11 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
   png_read_update_info (png_ptr, info_ptr);
 
   /* Get number of channels.  Valid values are 1 for grayscale images
-     and images with a palette, 2 for grayscale images with transparency
-     information (alpha channel), 3 for RGB images, and 4 for RGB
-     images with alpha channel, i.e. RGBA.  If conversions above were
-     sufficient we should only have 3 or 4 channels here.  */
+     and images with a palette, 2 for grayscale images with
+     transparency information (alpha channel), 3 for RGB images, and 4
+     for RGB images with alpha channel, i.e. RGBA.  If conversions
+     above were sufficient we should only have 3 or 4 channels here.
+   */
   channels = png_get_channels (png_ptr, info_ptr);
   eassert (channels == 3 || channels == 4);
 
@@ -8532,23 +8867,26 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
 	  /* An alpha channel, aka mask channel, associates variable
 	     transparency with an image.  Where other image formats
 	     support binary transparency---fully transparent or fully
-	     opaque---PNG allows up to 254 levels of partial transparency.
-	     The PNG library implements partial transparency by combining
-	     the image with a specified background color.
+	     opaque---PNG allows up to 254 levels of partial
+	     transparency. The PNG library implements partial
+	     transparency by combining the image with a specified
+	     background color.
 
 	     I'm not sure how to handle this here nicely: because the
-	     background on which the image is displayed may change, for
-	     real alpha channel support, it would be necessary to create
-	     a new image for each possible background.
+	     background on which the image is displayed may change,
+	     for real alpha channel support, it would be necessary to
+	     create a new image for each possible background.
 
 	     What I'm doing now is that a mask is created if we have
 	     boolean transparency information.  Otherwise I'm using
-	     the frame's background color to combine the image with.  */
+	     the frame's background color to combine the image with.
+	   */
 
 	  if (channels == 4)
 	    {
 	      if (mask_img)
-		PUT_PIXEL (mask_img, x, y, *p > 0 ? PIX_MASK_DRAW : PIX_MASK_RETAIN);
+		PUT_PIXEL (mask_img, x, y,
+			   *p > 0 ? PIX_MASK_DRAW : PIX_MASK_RETAIN);
 	      ++p;
 	    }
 	}
@@ -8588,7 +8926,7 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
 
   /* Maybe fill in the background field while we have ximg handy.
      Casting avoids a GCC warning.  */
-  IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context)ximg);
+  IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context) ximg);
 
   /* Put ximg into the image.  */
   image_put_x_image (f, img, ximg, 0);
@@ -8598,7 +8936,8 @@ png_load_body (struct frame *f, struct image *img, struct png_load_context *c)
     {
       /* Fill in the background_transparent field while we have the
 	 mask handy.  Casting avoids a GCC warning.  */
-      image_background_transparent (img, f, (Emacs_Pix_Context)mask_img);
+      image_background_transparent (img, f,
+				    (Emacs_Pix_Context) mask_img);
 
       image_put_x_image (f, img, mask_img, 1);
     }
@@ -8614,14 +8953,12 @@ png_load (struct frame *f, struct image *img)
 }
 
 #endif /* HAVE_PNG */
-
-
 
 /***********************************************************************
-				 JPEG
- ***********************************************************************/
+				 JPEG
+  ***********************************************************************/
 
-#if defined (HAVE_JPEG)
+#if defined(HAVE_JPEG)
 
 /* Indices of image specification fields in jpeg_format, below.  */
 
@@ -8643,19 +8980,17 @@ enum jpeg_keyword_index
 /* Vector of image_keyword structures describing the format
    of valid user-defined image specifications.  */
 
-static const struct image_keyword jpeg_format[JPEG_LAST] =
-{
-  {":type",		IMAGE_SYMBOL_VALUE,			1},
-  {":data",		IMAGE_STRING_VALUE,			0},
-  {":file",		IMAGE_STRING_VALUE,			0},
-  {":ascent",		IMAGE_ASCENT_VALUE,			0},
-  {":margin",		IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0},
-  {":relief",		IMAGE_INTEGER_VALUE,			0},
-  {":conversions",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":heuristic-mask",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":mask",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":background",	IMAGE_STRING_OR_NIL_VALUE,		0}
-};
+static const struct image_keyword jpeg_format[JPEG_LAST]
+  = { { ":type", IMAGE_SYMBOL_VALUE, 1 },
+      { ":data", IMAGE_STRING_VALUE, 0 },
+      { ":file", IMAGE_STRING_VALUE, 0 },
+      { ":ascent", IMAGE_ASCENT_VALUE, 0 },
+      { ":margin", IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0 },
+      { ":relief", IMAGE_INTEGER_VALUE, 0 },
+      { ":conversions", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":heuristic-mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":background", IMAGE_STRING_OR_NIL_VALUE, 0 } };
 
 /* Return true if OBJECT is a valid JPEG image specification.  */
 
@@ -8683,9 +9018,10 @@ jpeg_image_p (Lisp_Object object)
 #  undef HAVE_STDLIB_H
 # endif
 
-# if defined (HAVE_NTGUI) && !defined (__WIN32__)
-/* In older releases of the jpeg library, jpeglib.h will define boolean
-   differently depending on __WIN32__, so make sure it is defined.  */
+# if defined(HAVE_NTGUI) && !defined(__WIN32__)
+/* In older releases of the jpeg library, jpeglib.h will define
+   boolean differently depending on __WIN32__, so make sure it is
+   defined.  */
 #  define __WIN32__ 1
 # endif
 
@@ -8706,13 +9042,14 @@ jpeg_image_p (Lisp_Object object)
 # if defined CYGWIN && defined HAVE_NTGUI
 #  define boolean jpeg_boolean
 # endif
-# include <jpeglib.h>
 # include <jerror.h>
+# include <jpeglib.h>
 
 # ifdef WINDOWSNT
 
 /* JPEG library details.  */
-DEF_DLL_FN (void, jpeg_CreateDecompress, (j_decompress_ptr, int, size_t));
+DEF_DLL_FN (void, jpeg_CreateDecompress,
+	    (j_decompress_ptr, int, size_t) );
 DEF_DLL_FN (boolean, jpeg_start_decompress, (j_decompress_ptr));
 DEF_DLL_FN (boolean, jpeg_finish_decompress, (j_decompress_ptr));
 DEF_DLL_FN (void, jpeg_destroy_decompress, (j_decompress_ptr));
@@ -8720,8 +9057,9 @@ DEF_DLL_FN (int, jpeg_read_header, (j_decompress_ptr, boolean));
 DEF_DLL_FN (JDIMENSION, jpeg_read_scanlines,
 	    (j_decompress_ptr, JSAMPARRAY, JDIMENSION));
 DEF_DLL_FN (struct jpeg_error_mgr *, jpeg_std_error,
-	    (struct jpeg_error_mgr *));
-DEF_DLL_FN (boolean, jpeg_resync_to_restart, (j_decompress_ptr, int));
+	    (struct jpeg_error_mgr *) );
+DEF_DLL_FN (boolean, jpeg_resync_to_restart,
+	    (j_decompress_ptr, int) );
 
 static bool
 init_jpeg_functions (void)
@@ -8761,7 +9099,8 @@ init_jpeg_functions (void)
 #  define jpeg_std_error fn_jpeg_std_error
 
 /* Wrapper since we can't directly assign the function pointer
-   to another function pointer that was declared more completely easily.  */
+   to another function pointer that was declared more completely
+   easily.  */
 static boolean
 jpeg_resync_to_restart_wrapper (j_decompress_ptr cinfo, int desired)
 {
@@ -8781,22 +9120,21 @@ struct my_jpeg_error_mgr
      variables.  */
   struct jpeg_decompress_struct cinfo;
   enum
-    {
-      MY_JPEG_ERROR_EXIT,
-      MY_JPEG_INVALID_IMAGE_SIZE,
-      MY_JPEG_CANNOT_CREATE_X
-    } failure_code;
+  {
+    MY_JPEG_ERROR_EXIT,
+    MY_JPEG_INVALID_IMAGE_SIZE,
+    MY_JPEG_CANNOT_CREATE_X
+  } failure_code;
 };
-
 
 static AVOID
 my_error_exit (j_common_ptr cinfo)
 {
-  struct my_jpeg_error_mgr *mgr = (struct my_jpeg_error_mgr *) cinfo->err;
+  struct my_jpeg_error_mgr *mgr
+    = (struct my_jpeg_error_mgr *) cinfo->err;
   mgr->failure_code = MY_JPEG_ERROR_EXIT;
   sys_longjmp (mgr->setjmp_buffer, 1);
 }
-
 
 /* Init source method for JPEG data source manager.  Called by
    jpeg_read_header before any data is actually read.  See
@@ -8807,7 +9145,6 @@ our_common_init_source (j_decompress_ptr cinfo)
 {
 }
 
-
 /* Method to terminate data source.  Called by
    jpeg_finish_decompress after all data has been processed.  */
 
@@ -8815,7 +9152,6 @@ static void
 our_common_term_source (j_decompress_ptr cinfo)
 {
 }
-
 
 /* Fill input buffer method for JPEG data source manager.  Called
    whenever more data is needed.  We read the whole image in one step,
@@ -8837,12 +9173,12 @@ our_memory_fill_input_buffer (j_decompress_ptr cinfo)
   return 1;
 }
 
-
 /* Method to skip over NUM_BYTES bytes in the image data.  CINFO->src
    is the JPEG data source manager.  */
 
 static void
-our_memory_skip_input_data (j_decompress_ptr cinfo, long int num_bytes)
+our_memory_skip_input_data (j_decompress_ptr cinfo,
+			    long int num_bytes)
 {
   struct jpeg_source_mgr *src = cinfo->src;
 
@@ -8856,7 +9192,6 @@ our_memory_skip_input_data (j_decompress_ptr cinfo, long int num_bytes)
     }
 }
 
-
 /* Set up the JPEG lib for reading an image from DATA which contains
    LEN bytes.  CINFO is the decompression info structure created for
    reading the image.  */
@@ -8866,7 +9201,7 @@ jpeg_memory_src (j_decompress_ptr cinfo, JOCTET *data, ptrdiff_t len)
 {
   struct jpeg_source_mgr *src = cinfo->src;
 
-  if (! src)
+  if (!src)
     {
       /* First time for this JPEG object?  */
       src = cinfo->mem->alloc_small ((j_common_ptr) cinfo,
@@ -8878,12 +9213,12 @@ jpeg_memory_src (j_decompress_ptr cinfo, JOCTET *data, ptrdiff_t len)
   src->init_source = our_common_init_source;
   src->fill_input_buffer = our_memory_fill_input_buffer;
   src->skip_input_data = our_memory_skip_input_data;
-  src->resync_to_restart = jpeg_resync_to_restart; /* Use default method.  */
+  src->resync_to_restart
+    = jpeg_resync_to_restart; /* Use default method.  */
   src->term_source = our_common_term_source;
   src->bytes_in_buffer = len;
   src->next_input_byte = data;
 }
-
 
 struct jpeg_stdio_mgr
 {
@@ -8893,11 +9228,9 @@ struct jpeg_stdio_mgr
   JOCTET *buffer;
 };
 
-
 /* Size of buffer to read JPEG from file.
    Not too big, as we want to use alloc_small.  */
-#define JPEG_STDIO_BUFFER_SIZE 8192
-
+# define JPEG_STDIO_BUFFER_SIZE 8192
 
 /* Fill input buffer method for JPEG data source manager.  Called
    whenever more data is needed.  The data is read from a FILE *.  */
@@ -8912,23 +9245,23 @@ our_stdio_fill_input_buffer (j_decompress_ptr cinfo)
     {
       ptrdiff_t bytes;
 
-      bytes = fread (src->buffer, 1, JPEG_STDIO_BUFFER_SIZE, src->file);
+      bytes
+	= fread (src->buffer, 1, JPEG_STDIO_BUFFER_SIZE, src->file);
       if (bytes > 0)
-        src->mgr.bytes_in_buffer = bytes;
+	src->mgr.bytes_in_buffer = bytes;
       else
-        {
-          WARNMS (cinfo, JWRN_JPEG_EOF);
-          src->finished = 1;
-          src->buffer[0] = (JOCTET) 0xFF;
-          src->buffer[1] = (JOCTET) JPEG_EOI;
-          src->mgr.bytes_in_buffer = 2;
-        }
+	{
+	  WARNMS (cinfo, JWRN_JPEG_EOF);
+	  src->finished = 1;
+	  src->buffer[0] = (JOCTET) 0xFF;
+	  src->buffer[1] = (JOCTET) JPEG_EOI;
+	  src->mgr.bytes_in_buffer = 2;
+	}
       src->mgr.next_input_byte = src->buffer;
     }
 
   return 1;
 }
-
 
 /* Method to skip over NUM_BYTES bytes in the image data.  CINFO->src
    is the JPEG data source manager.  */
@@ -8942,22 +9275,21 @@ our_stdio_skip_input_data (j_decompress_ptr cinfo, long int num_bytes)
   while (num_bytes > 0 && !src->finished)
     {
       if (num_bytes <= src->mgr.bytes_in_buffer)
-        {
-          src->mgr.bytes_in_buffer -= num_bytes;
-          src->mgr.next_input_byte += num_bytes;
-          break;
-        }
+	{
+	  src->mgr.bytes_in_buffer -= num_bytes;
+	  src->mgr.next_input_byte += num_bytes;
+	  break;
+	}
       else
-        {
-          num_bytes -= src->mgr.bytes_in_buffer;
-          src->mgr.bytes_in_buffer = 0;
-          src->mgr.next_input_byte = NULL;
+	{
+	  num_bytes -= src->mgr.bytes_in_buffer;
+	  src->mgr.bytes_in_buffer = 0;
+	  src->mgr.next_input_byte = NULL;
 
-          our_stdio_fill_input_buffer (cinfo);
-        }
+	  our_stdio_fill_input_buffer (cinfo);
+	}
     }
 }
-
 
 /* Set up the JPEG lib for reading an image from a FILE *.
    CINFO is the decompression info structure created for
@@ -8968,7 +9300,7 @@ jpeg_file_src (j_decompress_ptr cinfo, FILE *fp)
 {
   struct jpeg_stdio_mgr *src = (struct jpeg_stdio_mgr *) cinfo->src;
 
-  if (! src)
+  if (!src)
     {
       /* First time for this JPEG object?  */
       src = cinfo->mem->alloc_small ((j_common_ptr) cinfo,
@@ -8984,7 +9316,8 @@ jpeg_file_src (j_decompress_ptr cinfo, FILE *fp)
   src->mgr.init_source = our_common_init_source;
   src->mgr.fill_input_buffer = our_stdio_fill_input_buffer;
   src->mgr.skip_input_data = our_stdio_skip_input_data;
-  src->mgr.resync_to_restart = jpeg_resync_to_restart; /* Use default.  */
+  src->mgr.resync_to_restart
+    = jpeg_resync_to_restart; /* Use default.  */
   src->mgr.term_source = our_common_term_source;
   src->mgr.bytes_in_buffer = 0;
   src->mgr.next_input_byte = NULL;
@@ -9014,8 +9347,9 @@ jpeg_load_body (struct frame *f, struct image *img,
       int fd;
       Lisp_Object file = image_find_image_file (specified_file);
       if (!STRINGP (file)
-	  || (fd = emacs_open (SSDATA (ENCODE_FILE (file)),
-			       O_RDONLY, 0)) < 0)
+	  || (fd
+	      = emacs_open (SSDATA (ENCODE_FILE (file)), O_RDONLY, 0))
+	       < 0)
 	{
 	  image_not_found_error (specified_file);
 	  return false;
@@ -9052,7 +9386,8 @@ jpeg_load_body (struct frame *f, struct image *img,
 	case MY_JPEG_ERROR_EXIT:
 	  {
 	    char buf[JMSG_LENGTH_MAX];
-	    mgr->cinfo.err->format_message ((j_common_ptr) &mgr->cinfo, buf);
+	    mgr->cinfo.err
+	      ->format_message ((j_common_ptr) &mgr->cinfo, buf);
 	    image_error ("Error reading JPEG image `%s': %s",
 			 img->spec, build_string (buf));
 	    break;
@@ -9090,7 +9425,8 @@ jpeg_load_body (struct frame *f, struct image *img,
 
   /* Create the JPEG decompression object.  Let it read from fp.
 	 Read the JPEG image header.  */
-  jpeg_CreateDecompress (&mgr->cinfo, JPEG_LIB_VERSION, sizeof *&mgr->cinfo);
+  jpeg_CreateDecompress (&mgr->cinfo, JPEG_LIB_VERSION,
+			 sizeof *&mgr->cinfo);
 
   if (NILP (specified_data))
     jpeg_file_src (&mgr->cinfo, fp);
@@ -9166,7 +9502,7 @@ jpeg_load_body (struct frame *f, struct image *img,
   /* Maybe fill in the background field while we have ximg handy. */
   if (NILP (image_spec_value (img->spec, QCbackground, NULL)))
     /* Casting avoids a GCC warning.  */
-    IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context)ximg);
+    IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context) ximg);
 
   /* Put ximg into the image.  */
   image_put_x_image (f, img, ximg, 0);
@@ -9181,14 +9517,12 @@ jpeg_load (struct frame *f, struct image *img)
 }
 
 #endif /* !HAVE_JPEG */
-
-
 
 /***********************************************************************
-				 TIFF
- ***********************************************************************/
+				 TIFF
+  ***********************************************************************/
 
-#if defined (HAVE_TIFF)
+#if defined(HAVE_TIFF)
 
 /* Indices of image specification fields in tiff_format, below.  */
 
@@ -9211,20 +9545,18 @@ enum tiff_keyword_index
 /* Vector of image_keyword structures describing the format
    of valid user-defined image specifications.  */
 
-static const struct image_keyword tiff_format[TIFF_LAST] =
-{
-  {":type",		IMAGE_SYMBOL_VALUE,			1},
-  {":data",		IMAGE_STRING_VALUE,			0},
-  {":file",		IMAGE_STRING_VALUE,			0},
-  {":ascent",		IMAGE_ASCENT_VALUE,			0},
-  {":margin",		IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0},
-  {":relief",		IMAGE_INTEGER_VALUE,			0},
-  {":conversions",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":heuristic-mask",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":mask",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":background",	IMAGE_STRING_OR_NIL_VALUE,		0},
-  {":index",		IMAGE_NON_NEGATIVE_INTEGER_VALUE,	0}
-};
+static const struct image_keyword tiff_format[TIFF_LAST]
+  = { { ":type", IMAGE_SYMBOL_VALUE, 1 },
+      { ":data", IMAGE_STRING_VALUE, 0 },
+      { ":file", IMAGE_STRING_VALUE, 0 },
+      { ":ascent", IMAGE_ASCENT_VALUE, 0 },
+      { ":margin", IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0 },
+      { ":relief", IMAGE_INTEGER_VALUE, 0 },
+      { ":conversions", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":heuristic-mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":background", IMAGE_STRING_OR_NIL_VALUE, 0 },
+      { ":index", IMAGE_NON_NEGATIVE_INTEGER_VALUE, 0 } };
 
 /* Return true if OBJECT is a valid TIFF image specification.  */
 
@@ -9248,25 +9580,28 @@ tiff_image_p (Lisp_Object object)
 # include <tiffio.h>
 
 /* libtiff version 4.3.0 deprecated uint32 typedef.  */
-#if TIFFLIB_VERSION >= 20210416
-# define UINT32 uint32_t
-#else
-# define UINT32 uint32
-#endif
+# if TIFFLIB_VERSION >= 20210416
+#  define UINT32 uint32_t
+# else
+#  define UINT32 uint32
+# endif
 
 # ifdef WINDOWSNT
 
 /* TIFF library details.  */
-DEF_DLL_FN (TIFFErrorHandler, TIFFSetErrorHandler, (TIFFErrorHandler));
-DEF_DLL_FN (TIFFErrorHandler, TIFFSetWarningHandler, (TIFFErrorHandler));
-DEF_DLL_FN (TIFF *, TIFFOpen, (const char *, const char *));
+DEF_DLL_FN (TIFFErrorHandler, TIFFSetErrorHandler,
+	    (TIFFErrorHandler));
+DEF_DLL_FN (TIFFErrorHandler, TIFFSetWarningHandler,
+	    (TIFFErrorHandler));
+DEF_DLL_FN (TIFF *, TIFFOpen, (const char *, const char *) );
 DEF_DLL_FN (TIFF *, TIFFClientOpen,
 	    (const char *, const char *, thandle_t, TIFFReadWriteProc,
-	     TIFFReadWriteProc, TIFFSeekProc, TIFFCloseProc, TIFFSizeProc,
-	     TIFFMapFileProc, TIFFUnmapFileProc));
+	     TIFFReadWriteProc, TIFFSeekProc, TIFFCloseProc,
+	     TIFFSizeProc, TIFFMapFileProc, TIFFUnmapFileProc));
 DEF_DLL_FN (int, TIFFGetField, (TIFF *, ttag_t, ...));
-DEF_DLL_FN (int, TIFFReadRGBAImage, (TIFF *, UINT32, UINT32, UINT32 *, int));
-DEF_DLL_FN (void, TIFFClose, (TIFF *));
+DEF_DLL_FN (int, TIFFReadRGBAImage,
+	    (TIFF *, UINT32, UINT32, UINT32 *, int) );
+DEF_DLL_FN (void, TIFFClose, (TIFF *) );
 DEF_DLL_FN (int, TIFFSetDirectory, (TIFF *, tdir_t));
 
 static bool
@@ -9308,7 +9643,6 @@ init_tiff_functions (void)
 
 # endif /* WINDOWSNT */
 
-
 /* Reading from a memory buffer for TIFF images Based on the PNG
    memory source, but we have to provide a lot of extra functions.
    Blah.
@@ -9323,8 +9657,7 @@ typedef struct
   unsigned char *bytes;
   ptrdiff_t len;
   ptrdiff_t index;
-}
-tiff_memory_source;
+} tiff_memory_source;
 
 static tsize_t
 tiff_read_from_memory (thandle_t data, tdata_t buf, tsize_t size)
@@ -9351,19 +9684,19 @@ tiff_seek_in_memory (thandle_t data, toff_t off, int whence)
 
   switch (whence)
     {
-    case SEEK_SET:		/* Go from beginning of source.  */
+    case SEEK_SET: /* Go from beginning of source.  */
       idx = off;
       break;
 
-    case SEEK_END:		/* Go from end of source.  */
+    case SEEK_END: /* Go from end of source.  */
       idx = src->len + off;
       break;
 
-    case SEEK_CUR:		/* Go from current position.  */
+    case SEEK_CUR: /* Go from current position.  */
       idx = src->index + off;
       break;
 
-    default:			/* Invalid `whence'.   */
+    default: /* Invalid `whence'.   */
       return -1;
     }
 
@@ -9404,14 +9737,14 @@ tiff_size_of_memory (thandle_t data)
    compiler error compiling tiff_handler, see Bugzilla bug #17406
    (https://gcc.gnu.org/bugzilla/show_bug.cgi?id=17406).  Declaring
    this function as external works around that problem.  */
-# if defined (__MINGW32__) && __GNUC__ == 3
+# if defined(__MINGW32__) && __GNUC__ == 3
 #  define MINGW_STATIC
 # else
 #  define MINGW_STATIC static
 # endif
 
-MINGW_STATIC void
-tiff_handler (const char *, const char *, const char *, va_list)
+MINGW_STATIC void tiff_handler (const char *, const char *,
+				const char *, va_list)
   ATTRIBUTE_FORMAT_PRINTF (3, 0);
 MINGW_STATIC void
 tiff_handler (const char *log_format, const char *title,
@@ -9437,15 +9770,14 @@ tiff_error_handler (const char *title, const char *format, va_list ap)
   tiff_handler ("TIFF error: %s %s", title, format, ap);
 }
 
-
 static void tiff_warning_handler (const char *, const char *, va_list)
   ATTRIBUTE_FORMAT_PRINTF (2, 0);
 static void
-tiff_warning_handler (const char *title, const char *format, va_list ap)
+tiff_warning_handler (const char *title, const char *format,
+		      va_list ap)
 {
   tiff_handler ("TIFF warning: %s %s", title, format, ap);
 }
-
 
 /* Load TIFF image IMG for use on frame F.  Value is true if
    successful.  */
@@ -9505,18 +9837,17 @@ tiff_load (struct frame *f, struct image *img)
       memsrc.len = SBYTES (specified_data);
       memsrc.index = 0;
 
-      tiff = TIFFClientOpen ("memory_source", "r", (thandle_t)&memsrc,
-			     tiff_read_from_memory,
-			     tiff_write_from_memory,
-			     tiff_seek_in_memory,
-			     tiff_close_memory,
-			     tiff_size_of_memory,
-			     tiff_mmap_memory,
-			     tiff_unmap_memory);
+      tiff
+	= TIFFClientOpen ("memory_source", "r", (thandle_t) &memsrc,
+			  tiff_read_from_memory,
+			  tiff_write_from_memory, tiff_seek_in_memory,
+			  tiff_close_memory, tiff_size_of_memory,
+			  tiff_mmap_memory, tiff_unmap_memory);
 
       if (!tiff)
 	{
-	  image_error ("Cannot open memory source for `%s'", img->spec);
+	  image_error ("Cannot open memory source for `%s'",
+		       img->spec);
 	  return 0;
 	}
     }
@@ -9525,8 +9856,9 @@ tiff_load (struct frame *f, struct image *img)
   if (FIXNUMP (image))
     {
       EMACS_INT ino = XFIXNAT (image);
-      if (! (TYPE_MINIMUM (tdir_t) <= ino && ino <= TYPE_MAXIMUM (tdir_t)
-	     && TIFFSetDirectory (tiff, ino)))
+      if (!(TYPE_MINIMUM (tdir_t) <= ino
+	    && ino <= TYPE_MAXIMUM (tdir_t)
+	    && TIFFSetDirectory (tiff, ino)))
 	{
 	  image_error ("Invalid image number `%s' in image `%s'",
 		       image, img->spec);
@@ -9548,9 +9880,9 @@ tiff_load (struct frame *f, struct image *img)
     }
 
   /* Create the X image and pixmap.  */
-  if (! (height <= min (PTRDIFF_MAX, SIZE_MAX) / sizeof *buf / width
-	 && image_create_x_image_and_pixmap (f, img, width, height, 0,
-					     &ximg, 0)))
+  if (!(height <= min (PTRDIFF_MAX, SIZE_MAX) / sizeof *buf / width
+	&& image_create_x_image_and_pixmap (f, img, width, height, 0,
+					    &ximg, 0)))
     {
       TIFFClose (tiff);
       return 0;
@@ -9565,9 +9897,8 @@ tiff_load (struct frame *f, struct image *img)
     continue;
 
   if (count > 1)
-    img->lisp_data = Fcons (Qcount,
-			    Fcons (make_fixnum (count),
-				   img->lisp_data));
+    img->lisp_data
+      = Fcons (Qcount, Fcons (make_fixnum (count), img->lisp_data));
 
   TIFFClose (tiff);
   if (!rc)
@@ -9580,7 +9911,7 @@ tiff_load (struct frame *f, struct image *img)
   /* Initialize the color table.  */
   init_color_table ();
 
-  /* Process the pixel raster.  Origin is in the lower-left corner.  */
+  /* Process the pixel raster.  Origin is in the lower-left corner. */
   for (y = 0; y < height; ++y)
     {
       UINT32 *row = buf + y * width;
@@ -9591,12 +9922,14 @@ tiff_load (struct frame *f, struct image *img)
 	  int r = TIFFGetR (abgr) << 8;
 	  int g = TIFFGetG (abgr) << 8;
 	  int b = TIFFGetB (abgr) << 8;
-	  PUT_PIXEL (ximg, x, height - 1 - y, lookup_rgb_color (f, r, g, b));
+	  PUT_PIXEL (ximg, x, height - 1 - y,
+		     lookup_rgb_color (f, r, g, b));
 	}
     }
 
 # ifdef COLOR_TABLE_SUPPORT
-  /* Remember the colors allocated for the image.  Free the color table.  */
+  /* Remember the colors allocated for the image.  Free the color
+   * table.  */
   img->colors = colors_in_color_table (&img->ncolors);
   free_color_table ();
 # endif /* COLOR_TABLE_SUPPORT */
@@ -9607,7 +9940,7 @@ tiff_load (struct frame *f, struct image *img)
   /* Maybe fill in the background field while we have ximg handy. */
   if (NILP (image_spec_value (img->spec, QCbackground, NULL)))
     /* Casting avoids a GCC warning on W32.  */
-    IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context)ximg);
+    IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context) ximg);
 
   /* Put ximg into the image.  */
   image_put_x_image (f, img, ximg, 0);
@@ -9617,14 +9950,12 @@ tiff_load (struct frame *f, struct image *img)
 }
 
 #endif
-
-
 
 /***********************************************************************
-				 GIF
- ***********************************************************************/
+				 GIF
+  ***********************************************************************/
 
-#if defined (HAVE_GIF)
+#if defined(HAVE_GIF)
 
 /* Indices of image specification fields in gif_format, below.  */
 
@@ -9647,20 +9978,18 @@ enum gif_keyword_index
 /* Vector of image_keyword structures describing the format
    of valid user-defined image specifications.  */
 
-static const struct image_keyword gif_format[GIF_LAST] =
-{
-  {":type",		IMAGE_SYMBOL_VALUE,			1},
-  {":data",		IMAGE_STRING_VALUE,			0},
-  {":file",		IMAGE_STRING_VALUE,			0},
-  {":ascent",		IMAGE_ASCENT_VALUE,			0},
-  {":margin",		IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0},
-  {":relief",		IMAGE_INTEGER_VALUE,			0},
-  {":conversion",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":heuristic-mask",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":mask",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":index",		IMAGE_NON_NEGATIVE_INTEGER_VALUE,	0},
-  {":background",	IMAGE_STRING_OR_NIL_VALUE,		0}
-};
+static const struct image_keyword gif_format[GIF_LAST]
+  = { { ":type", IMAGE_SYMBOL_VALUE, 1 },
+      { ":data", IMAGE_STRING_VALUE, 0 },
+      { ":file", IMAGE_STRING_VALUE, 0 },
+      { ":ascent", IMAGE_ASCENT_VALUE, 0 },
+      { ":margin", IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0 },
+      { ":relief", IMAGE_INTEGER_VALUE, 0 },
+      { ":conversion", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":heuristic-mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":index", IMAGE_NON_NEGATIVE_INTEGER_VALUE, 0 },
+      { ":background", IMAGE_STRING_OR_NIL_VALUE, 0 } };
 
 /* Return true if OBJECT is a valid GIF image specification.  */
 
@@ -9715,11 +10044,11 @@ gif_image_p (Lisp_Object object)
 # endif
 /* Giflib before 5.0 didn't define these macros.  */
 # if GIFLIB_MAJOR < 5
-#  define DISPOSAL_UNSPECIFIED    0    /* No disposal specified.  */
-#  define DISPOSE_DO_NOT          1    /* Leave image in place.  */
-#  define DISPOSE_BACKGROUND      2    /* Set area too background color.  */
-#  define DISPOSE_PREVIOUS        3    /* Restore to previous content.  */
-#  define NO_TRANSPARENT_COLOR    -1
+#  define DISPOSAL_UNSPECIFIED 0 /* No disposal specified.  */
+#  define DISPOSE_DO_NOT 1	 /* Leave image in place.  */
+#  define DISPOSE_BACKGROUND 2	 /* Set area too background color.  */
+#  define DISPOSE_PREVIOUS 3	 /* Restore to previous content.  */
+#  define NO_TRANSPARENT_COLOR -1
 # endif
 
 /* GifErrorString is declared to return char const * when GIFLIB_MAJOR
@@ -9732,22 +10061,22 @@ gif_image_p (Lisp_Object object)
 
 /* GIF library details.  */
 #  if GIFLIB_MAJOR + (GIFLIB_MINOR >= 1) > 5
-DEF_DLL_FN (int, DGifCloseFile, (GifFileType *, int *));
-#   else
-DEF_DLL_FN (int, DGifCloseFile, (GifFileType *));
+DEF_DLL_FN (int, DGifCloseFile, (GifFileType *, int *) );
+#  else
+DEF_DLL_FN (int, DGifCloseFile, (GifFileType *) );
 #  endif
-DEF_DLL_FN (int, DGifSlurp, (GifFileType *));
+DEF_DLL_FN (int, DGifSlurp, (GifFileType *) );
 #  if GIFLIB_MAJOR < 5
 DEF_DLL_FN (GifFileType *, DGifOpen, (void *, InputFunc));
-DEF_DLL_FN (GifFileType *, DGifOpenFileName, (const char *));
+DEF_DLL_FN (GifFileType *, DGifOpenFileName, (const char *) );
 #  else
-DEF_DLL_FN (GifFileType *, DGifOpen, (void *, InputFunc, int *));
-DEF_DLL_FN (GifFileType *, DGifOpenFileName, (const char *, int *));
+DEF_DLL_FN (GifFileType *, DGifOpen, (void *, InputFunc, int *) );
+DEF_DLL_FN (GifFileType *, DGifOpenFileName, (const char *, int *) );
 DEF_DLL_FN (int, DGifSavedExtensionToGCB,
-	    (GifFileType *, int, GraphicsControlBlock *));
+	    (GifFileType *, int, GraphicsControlBlock *) );
 #  endif
 #  if HAVE_GIFERRORSTRING
-DEF_DLL_FN (char const *, GifErrorString, (int));
+DEF_DLL_FN (char const *, GifErrorString, (int) );
 #  endif
 
 static bool
@@ -9799,8 +10128,7 @@ typedef struct
   unsigned char *bytes;
   ptrdiff_t len;
   ptrdiff_t index;
-}
-gif_memory_source;
+} gif_memory_source;
 
 /* Make the current memory source available to gif_read_from_memory.
    It's done this way because not all versions of libungif support
@@ -9825,25 +10153,25 @@ gif_close (GifFileType *gif, int *err)
 {
   int retval;
 
-#if GIFLIB_MAJOR + (GIFLIB_MINOR >= 1) > 5
+# if GIFLIB_MAJOR + (GIFLIB_MINOR >= 1) > 5
   retval = DGifCloseFile (gif, err);
-#else
+# else
   retval = DGifCloseFile (gif);
-#if GIFLIB_MAJOR >= 5
+#  if GIFLIB_MAJOR >= 5
   if (err)
     *err = gif->Error;
-#endif
-#endif
+#  endif
+# endif
   return retval;
 }
 
 /* Load GIF image IMG for use on frame F.  Value is true if
    successful.  */
 
-static const int interlace_start[] = {0, 4, 2, 1};
-static const int interlace_increment[] = {8, 8, 4, 2};
+static const int interlace_start[] = { 0, 4, 2, 1 };
+static const int interlace_increment[] = { 8, 8, 4, 2 };
 
-#define GIF_LOCAL_DESCRIPTOR_EXTENSION 249
+# define GIF_LOCAL_DESCRIPTOR_EXTENSION 249
 
 /* Release gif_anim_handle resources.  */
 static void
@@ -9863,9 +10191,12 @@ gif_load (struct frame *f, struct image *img)
   ColorMapObject *gif_color_map;
   GifFileType *gif = NULL;
   gif_memory_source memsrc;
-  Lisp_Object specified_bg = image_spec_value (img->spec, QCbackground, NULL);
-  Lisp_Object specified_file = image_spec_value (img->spec, QCfile, NULL);
-  Lisp_Object specified_data = image_spec_value (img->spec, QCdata, NULL);
+  Lisp_Object specified_bg
+    = image_spec_value (img->spec, QCbackground, NULL);
+  Lisp_Object specified_file
+    = image_spec_value (img->spec, QCfile, NULL);
+  Lisp_Object specified_data
+    = image_spec_value (img->spec, QCdata, NULL);
   unsigned long *pixmap = NULL;
   EMACS_INT idx = -1;
   int gif_err;
@@ -9896,7 +10227,7 @@ gif_load (struct frame *f, struct image *img)
     }
 
   /* If we don't have a cached entry, read the image.  */
-  if (! gif)
+  if (!gif)
     {
       if (NILP (specified_data))
 	{
@@ -9908,25 +10239,25 @@ gif_load (struct frame *f, struct image *img)
 	    }
 
 	  Lisp_Object encoded_file = ENCODE_FILE (file);
-#ifdef WINDOWSNT
+# ifdef WINDOWSNT
 	  encoded_file = ansi_encode_filename (encoded_file);
-#endif
+# endif
 
 	  /* Open the GIF file.  */
-#if GIFLIB_MAJOR < 5
+# if GIFLIB_MAJOR < 5
 	  gif = DGifOpenFileName (SSDATA (encoded_file));
-#else
+# else
 	  gif = DGifOpenFileName (SSDATA (encoded_file), &gif_err);
-#endif
+# endif
 	  if (gif == NULL)
 	    {
-#if HAVE_GIFERRORSTRING
+# if HAVE_GIFERRORSTRING
 	      const char *errstr = GifErrorString (gif_err);
 	      if (errstr)
 		image_error ("Cannot open `%s': %s", file,
 			     build_string (errstr));
 	      else
-#endif
+# endif
 		image_error ("Cannot open `%s'", file);
 	      return false;
 	    }
@@ -9937,8 +10268,7 @@ gif_load (struct frame *f, struct image *img)
 	    struct stat st;
 	    int fd;
 
-	    fd = emacs_open (SSDATA (encoded_file), O_RDONLY,
-			     0);
+	    fd = emacs_open (SSDATA (encoded_file), O_RDONLY, 0);
 	    if (!sys_fstat (fd, &st))
 	      byte_size = st.st_size;
 	    emacs_close (fd);
@@ -9959,26 +10289,28 @@ gif_load (struct frame *f, struct image *img)
 	  memsrc.index = 0;
 	  byte_size = memsrc.len;
 
-#if GIFLIB_MAJOR < 5
+# if GIFLIB_MAJOR < 5
 	  gif = DGifOpen (&memsrc, gif_read_from_memory);
-#else
+# else
 	  gif = DGifOpen (&memsrc, gif_read_from_memory, &gif_err);
-#endif
+# endif
 	  if (!gif)
 	    {
-#if HAVE_GIFERRORSTRING
+# if HAVE_GIFERRORSTRING
 	      const char *errstr = GifErrorString (gif_err);
 	      if (errstr)
 		image_error ("Cannot open memory source `%s': %s",
 			     img->spec, build_string (errstr));
 	      else
-#endif
-		image_error ("Cannot open memory source `%s'", img->spec);
+# endif
+		image_error ("Cannot open memory source `%s'",
+			     img->spec);
 	      return false;
 	    }
 	}
 
-      /* Before reading entire contents, check the declared image size. */
+      /* Before reading entire contents, check the declared image
+       * size. */
       if (!check_image_size (f, gif->SWidth, gif->SHeight))
 	{
 	  image_size_error ();
@@ -9989,7 +10321,7 @@ gif_load (struct frame *f, struct image *img)
       rc = DGifSlurp (gif);
       if (rc == GIF_ERROR || gif->ImageCount <= 0)
 	{
-#if HAVE_GIFERRORSTRING
+# if HAVE_GIFERRORSTRING
 	  const char *errstr = GifErrorString (gif->Error);
 	  if (errstr)
 	    if (NILP (specified_data))
@@ -9999,19 +10331,20 @@ gif_load (struct frame *f, struct image *img)
 	      image_error ("Error reading GIF data: %s",
 			   build_string (errstr));
 	  else
-#endif
+# endif
 	    if (NILP (specified_data))
-	      image_error ("Error reading `%s'", img->spec);
-	    else
-	      image_error ("Error reading GIF data");
+	    image_error ("Error reading `%s'", img->spec);
+	  else
+	    image_error ("Error reading GIF data");
 	  goto gif_error;
 	}
 
       width = img->width = gif->SWidth;
       height = img->height = gif->SHeight;
 
-      /* Check that the selected subimages fit.  It's not clear whether
-	 the GIF spec requires this, but Emacs can crash if they don't fit.  */
+      /* Check that the selected subimages fit.  It's not clear
+	 whether the GIF spec requires this, but Emacs can crash if
+	 they don't fit.  */
       for (j = 0; j < gif->ImageCount; ++j)
 	{
 	  struct SavedImage *subimage = gif->SavedImages + j;
@@ -10019,9 +10352,7 @@ gif_load (struct frame *f, struct image *img)
 	  int subimg_height = subimage->ImageDesc.Height;
 	  int subimg_top = subimage->ImageDesc.Top;
 	  int subimg_left = subimage->ImageDesc.Left;
-	  if (subimg_width < 0
-	      || subimg_height < 0
-	      || subimg_top < 0
+	  if (subimg_width < 0 || subimg_height < 0 || subimg_top < 0
 	      || subimg_left < 0
 	      || subimg_top + subimg_height > height
 	      || subimg_left + subimg_width > width)
@@ -10070,7 +10401,8 @@ gif_load (struct frame *f, struct image *img)
 
   /* Create the X image and pixmap.  */
   Emacs_Pix_Container ximg;
-  if (!image_create_x_image_and_pixmap (f, img, width, height, 0, &ximg, 0))
+  if (!image_create_x_image_and_pixmap (f, img, width, height, 0,
+					&ximg, 0))
     goto gif_error;
 
   /* We construct the (possibly composited animated) image in this
@@ -10087,15 +10419,16 @@ gif_load (struct frame *f, struct image *img)
      disposal methods).  Let's simply assume that the part not covered
      by a sub-image is in the frame's background color.  */
   unsigned long frame_bg;
-#ifndef USE_CAIRO
+# ifndef USE_CAIRO
   frame_bg = FRAME_BACKGROUND_PIXEL (f);
-#else  /* USE_CAIRO */
+# else	/* USE_CAIRO */
   {
     Emacs_Color color;
     FRAME_TERMINAL (f)->query_frame_background_color (f, &color);
-    frame_bg = lookup_rgb_color (f, color.red, color.green, color.blue);
+    frame_bg
+      = lookup_rgb_color (f, color.red, color.green, color.blue);
   }
-#endif	/* USE_CAIRO */
+# endif /* USE_CAIRO */
 
   for (y = 0; y < img->corners[TOP_CORNER]; ++y)
     for (x = 0; x < width; ++x)
@@ -10105,7 +10438,8 @@ gif_load (struct frame *f, struct image *img)
     for (x = 0; x < width; ++x)
       *(pixmap + x + y * width) = frame_bg;
 
-  for (y = img->corners[TOP_CORNER]; y < img->corners[BOT_CORNER]; ++y)
+  for (y = img->corners[TOP_CORNER]; y < img->corners[BOT_CORNER];
+       ++y)
     {
       for (x = 0; x < img->corners[LEFT_CORNER]; ++x)
 	*(pixmap + x + y * width) = frame_bg;
@@ -10122,11 +10456,12 @@ gif_load (struct frame *f, struct image *img)
     {
       bgcolor = image_alloc_image_color (f, img, specified_bg,
 					 FRAME_BACKGROUND_PIXEL (f));
-#ifdef USE_CAIRO
-      Emacs_Color color = {.pixel = bgcolor};
+# ifdef USE_CAIRO
+      Emacs_Color color = { .pixel = bgcolor };
       FRAME_TERMINAL (f)->query_colors (f, &color, 1);
-      bgcolor = lookup_rgb_color (f, color.red, color.green, color.blue);
-#endif
+      bgcolor
+	= lookup_rgb_color (f, color.red, color.green, color.blue);
+# endif
     }
 
   int start_frame = 0;
@@ -10156,7 +10491,7 @@ gif_load (struct frame *f, struct image *img)
       int disposal = DISPOSAL_UNSPECIFIED;
       int transparency_color_index = NO_TRANSPARENT_COLOR;
 
-#if GIFLIB_MAJOR < 5
+# if GIFLIB_MAJOR < 5
       /* Find the Graphic Control Extension block for this sub-image.
 	 Extract the disposal method and transparency color.  */
       for (i = 0; i < subimage->ExtensionBlockCount; i++)
@@ -10164,20 +10499,20 @@ gif_load (struct frame *f, struct image *img)
 	  ExtensionBlock *extblock = subimage->ExtensionBlocks + i;
 
 	  if ((extblock->Function == GIF_LOCAL_DESCRIPTOR_EXTENSION)
-	      && extblock->ByteCount == 4
-	      && extblock->Bytes[0] & 1)
+	      && extblock->ByteCount == 4 && extblock->Bytes[0] & 1)
 	    {
 	      disposal = (extblock->Bytes[0] >> 2) & 7;
-	      transparency_color_index = (unsigned char) extblock->Bytes[3];
+	      transparency_color_index
+		= (unsigned char) extblock->Bytes[3];
 	      break;
 	    }
 	}
-#else
+# else
       GraphicsControlBlock gcb;
       DGifSavedExtensionToGCB (gif, j, &gcb);
       disposal = gcb.DisposalMode;
       transparency_color_index = gcb.TransparentColor;
-#endif
+# endif
 
       /* We can't "keep in place" the first subimage.  */
       if (j == 0)
@@ -10187,7 +10522,8 @@ gif_load (struct frame *f, struct image *img)
 	 "No disposal specified.  The decoder is not required to take
 	 any action."  In practice, it seems we need to treat this
 	 like "keep in place" (DISPOSE_DO_NOT), see e.g.
-	 https://upload.wikimedia.org/wikipedia/commons/3/37/Clock.gif */
+	 https://upload.wikimedia.org/wikipedia/commons/3/37/Clock.gif
+       */
       if (disposal == DISPOSAL_UNSPECIFIED)
 	disposal = DISPOSE_DO_NOT;
 
@@ -10204,14 +10540,16 @@ gif_load (struct frame *f, struct image *img)
 	gif_color_map = gif->SColorMap;
 
       /* Allocate subimage colors.  */
-      unsigned long pixel_colors[256] = { 0, };
+      unsigned long pixel_colors[256] = {
+	0,
+      };
 
       if (gif_color_map)
 	for (i = 0; i < gif_color_map->ColorCount; ++i)
 	  {
 	    if (transparency_color_index == i)
-	      pixel_colors[i] = STRINGP (specified_bg)
-		? bgcolor : frame_bg;
+	      pixel_colors[i]
+		= STRINGP (specified_bg) ? bgcolor : frame_bg;
 	    else
 	      {
 		int r = gif_color_map->Colors[i].Red << 8;
@@ -10236,25 +10574,29 @@ gif_load (struct frame *f, struct image *img)
 	      for (x = 0; x < subimg_width; x++)
 		{
 		  int c = raster[y * subimg_width + x];
-		  if (transparency_color_index != c || disposal != DISPOSE_DO_NOT)
-                    {
-		      *(pixmap + x + subimg_left + (y + subimg_top) * width) =
-			pixel_colors[c];
+		  if (transparency_color_index != c
+		      || disposal != DISPOSE_DO_NOT)
+		    {
+		      *(pixmap + x + subimg_left
+			+ (y + subimg_top) * width)
+			= pixel_colors[c];
 		    }
 		}
 	    }
 	}
       else
 	{
-          for (y = 0; y < subimg_height; ++y)
+	  for (y = 0; y < subimg_height; ++y)
 	    for (x = 0; x < subimg_width; ++x)
 	      {
 		int c = raster[y * subimg_width + x];
-		if (transparency_color_index != c || disposal != DISPOSE_DO_NOT)
-                  {
-		    *(pixmap + x + subimg_left + (y + subimg_top) * width) =
-		      pixel_colors[c];
-                  }
+		if (transparency_color_index != c
+		    || disposal != DISPOSE_DO_NOT)
+		  {
+		    *(pixmap + x + subimg_left
+		      + (y + subimg_top) * width)
+		      = pixel_colors[c];
+		  }
 	      }
 	}
     }
@@ -10265,19 +10607,21 @@ gif_load (struct frame *f, struct image *img)
     for (x = 0; x < width; ++x)
       PUT_PIXEL (ximg, x, y, *(pixmap + x + y * width));
 
-#ifdef COLOR_TABLE_SUPPORT
+# ifdef COLOR_TABLE_SUPPORT
   img->colors = colors_in_color_table (&img->ncolors);
   free_color_table ();
-#endif /* COLOR_TABLE_SUPPORT */
+# endif /* COLOR_TABLE_SUPPORT */
 
   /* Save GIF image extension data for `image-metadata'.
-     Format is (count IMAGES extension-data (FUNCTION "BYTES" ...)).  */
+     Format is (count IMAGES extension-data (FUNCTION "BYTES" ...)).
+   */
   img->lisp_data = Qnil;
   if (gif->SavedImages[idx].ExtensionBlockCount > 0)
     {
       int delay = 0;
       ExtensionBlock *ext = gif->SavedImages[idx].ExtensionBlocks;
-      for (i = 0; i < gif->SavedImages[idx].ExtensionBlockCount; i++, ext++)
+      for (i = 0; i < gif->SavedImages[idx].ExtensionBlockCount;
+	   i++, ext++)
 	/* Append (... FUNCTION "BYTES") */
 	{
 	  img->lisp_data
@@ -10306,23 +10650,23 @@ gif_load (struct frame *f, struct image *img)
     }
 
   if (gif->ImageCount > 1)
-    img->lisp_data = Fcons (Qcount,
-			    Fcons (make_fixnum (gif->ImageCount),
-				   img->lisp_data));
+    img->lisp_data
+      = Fcons (Qcount,
+	       Fcons (make_fixnum (gif->ImageCount), img->lisp_data));
 
   if (!cache)
     {
       xfree (pixmap);
       if (gif_close (gif, &gif_err) == GIF_ERROR)
 	{
-#if HAVE_GIFERRORSTRING
+# if HAVE_GIFERRORSTRING
 	  char const *error_text = GifErrorString (gif_err);
 
 	  if (error_text)
-	    image_error ("Error closing `%s': %s",
-			 img->spec, build_string (error_text));
+	    image_error ("Error closing `%s': %s", img->spec,
+			 build_string (error_text));
 	  else
-#endif
+# endif
 	    image_error ("Error closing `%s'", img->spec);
 	}
     }
@@ -10330,7 +10674,7 @@ gif_load (struct frame *f, struct image *img)
   /* Maybe fill in the background field while we have ximg handy. */
   if (NILP (image_spec_value (img->spec, QCbackground, NULL)))
     /* Casting avoids a GCC warning.  */
-    IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context)ximg);
+    IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context) ximg);
 
   /* Put ximg into the image.  */
   image_put_x_image (f, img, ximg, 0);
@@ -10350,16 +10694,14 @@ gif_load (struct frame *f, struct image *img)
 
 #endif /* HAVE_GIF */
 
-
 #ifdef HAVE_WEBP
-
 
 /***********************************************************************
-				 WebP
- ***********************************************************************/
+				 WebP
+  ***********************************************************************/
 
-#include "webp/decode.h"
-#include "webp/demux.h"
+# include "webp/decode.h"
+# include "webp/demux.h"
 
 /* Indices of image specification fields in webp_format, below.  */
 
@@ -10382,20 +10724,18 @@ enum webp_keyword_index
 /* Vector of image_keyword structures describing the format
    of valid user-defined image specifications.  */
 
-static const struct image_keyword webp_format[WEBP_LAST] =
-{
-  {":type",		IMAGE_SYMBOL_VALUE,			1},
-  {":data",		IMAGE_STRING_VALUE,			0},
-  {":file",		IMAGE_STRING_VALUE,			0},
-  {":ascent",		IMAGE_ASCENT_VALUE,			0},
-  {":margin",		IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0},
-  {":relief",		IMAGE_INTEGER_VALUE,			0},
-  {":conversion",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":heuristic-mask",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":mask",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":index",		IMAGE_NON_NEGATIVE_INTEGER_VALUE,	0},
-  {":background",	IMAGE_STRING_OR_NIL_VALUE,		0}
-};
+static const struct image_keyword webp_format[WEBP_LAST]
+  = { { ":type", IMAGE_SYMBOL_VALUE, 1 },
+      { ":data", IMAGE_STRING_VALUE, 0 },
+      { ":file", IMAGE_STRING_VALUE, 0 },
+      { ":ascent", IMAGE_ASCENT_VALUE, 0 },
+      { ":margin", IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0 },
+      { ":relief", IMAGE_INTEGER_VALUE, 0 },
+      { ":conversion", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":heuristic-mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":index", IMAGE_NON_NEGATIVE_INTEGER_VALUE, 0 },
+      { ":background", IMAGE_STRING_OR_NIL_VALUE, 0 } };
 
 /* Return true if OBJECT is a valid WebP image specification.  */
 
@@ -10412,7 +10752,7 @@ webp_image_p (Lisp_Object object)
   return fmt[WEBP_FILE].count + fmt[WEBP_DATA].count == 1;
 }
 
-#ifdef WINDOWSNT
+# ifdef WINDOWSNT
 
 /* WebP library details.  */
 
@@ -10429,7 +10769,7 @@ DEF_DLL_FN (uint32_t, WebPDemuxGetI, (const WebPDemuxer *, WebPFormatFeature));
 DEF_DLL_FN (int, WebPAnimDecoderGetInfo,
 	    (const WebPAnimDecoder* dec, WebPAnimInfo* info));
 DEF_DLL_FN (int, WebPAnimDecoderGetNext,
-	    (WebPAnimDecoder *, uint8_t **, int *));
+	    (WebPAnimDecoder *, uint8_t **, int *) );
 DEF_DLL_FN (WebPAnimDecoder *, WebPAnimDecoderNewInternal,
 	    (const WebPData *, const WebPAnimDecoderOptions *, int));
 DEF_DLL_FN (int, WebPAnimDecoderHasMoreFrames, (const WebPAnimDecoder *));
@@ -10490,7 +10830,7 @@ init_webp_functions (void)
 #define WebPAnimDecoderGetDemuxer fn_WebPAnimDecoderGetDemuxer
 #define WebPAnimDecoderDelete fn_WebPAnimDecoderDelete
 
-#endif /* WINDOWSNT */
+# endif /* WINDOWSNT */
 
 /* Release webp_anim_handle resources.  */
 static void
@@ -10747,14 +11087,14 @@ webp_load (struct frame *f, struct image *img)
       if (STRINGP (specified_bg))
 	FRAME_TERMINAL (f)->defined_color_hook (f,
 						SSDATA (specified_bg),
-						&bg_color,
-						false,
+						&bg_color, false,
 						false);
       else
-	FRAME_TERMINAL (f)->query_frame_background_color (f, &bg_color);
-      bg_color.red   >>= 8;
+	FRAME_TERMINAL (f)->query_frame_background_color (f,
+							  &bg_color);
+      bg_color.red >>= 8;
       bg_color.green >>= 8;
-      bg_color.blue  >>= 8;
+      bg_color.blue >>= 8;
     }
 
   /* Fill the X image from WebP data.  */
@@ -10763,10 +11103,8 @@ webp_load (struct frame *f, struct image *img)
 
   img->corners[TOP_CORNER] = 0;
   img->corners[LEFT_CORNER] = 0;
-  img->corners[BOT_CORNER]
-    = img->corners[TOP_CORNER] + height;
-  img->corners[RIGHT_CORNER]
-    = img->corners[LEFT_CORNER] + width;
+  img->corners[BOT_CORNER] = img->corners[TOP_CORNER] + height;
+  img->corners[RIGHT_CORNER] = img->corners[LEFT_CORNER] + width;
 
   uint8_t const *p = decoded;
   for (int y = 0; y < height; ++y)
@@ -10779,9 +11117,9 @@ webp_load (struct frame *f, struct image *img)
 	  if (features.has_alpha || features.has_animation)
 	    {
 	      float a = (float) p[3] / UINT8_MAX;
-	      r = (int)(a * p[0] + (1 - a) * bg_color.red)   << 8;
-	      g = (int)(a * p[1] + (1 - a) * bg_color.green) << 8;
-	      b = (int)(a * p[2] + (1 - a) * bg_color.blue)  << 8;
+	      r = (int) (a * p[0] + (1 - a) * bg_color.red) << 8;
+	      g = (int) (a * p[1] + (1 - a) * bg_color.green) << 8;
+	      b = (int) (a * p[2] + (1 - a) * bg_color.blue) << 8;
 	      p += 4;
 	    }
 	  else
@@ -10794,11 +11132,11 @@ webp_load (struct frame *f, struct image *img)
 	}
     }
 
-#ifdef COLOR_TABLE_SUPPORT
+# ifdef COLOR_TABLE_SUPPORT
   /* Remember colors allocated for this image.  */
   img->colors = colors_in_color_table (&img->ncolors);
   free_color_table ();
-#endif /* COLOR_TABLE_SUPPORT */
+# endif /* COLOR_TABLE_SUPPORT */
 
   /* Put ximg into the image.  */
   image_put_x_image (f, img, ximg, 0);
@@ -10835,61 +11173,57 @@ webp_load (struct frame *f, struct image *img)
 
 #endif /* HAVE_WEBP */
 
-
 #ifdef HAVE_IMAGEMAGICK
-
 
 /***********************************************************************
-				 ImageMagick
-***********************************************************************/
+				 ImageMagick
+ ***********************************************************************/
 
 /* Indices of image specification fields in imagemagick_format.  */
 
 enum imagemagick_keyword_index
-  {
-    IMAGEMAGICK_TYPE,
-    IMAGEMAGICK_DATA,
-    IMAGEMAGICK_FILE,
-    IMAGEMAGICK_ASCENT,
-    IMAGEMAGICK_MARGIN,
-    IMAGEMAGICK_RELIEF,
-    IMAGEMAGICK_ALGORITHM,
-    IMAGEMAGICK_HEURISTIC_MASK,
-    IMAGEMAGICK_MASK,
-    IMAGEMAGICK_BACKGROUND,
-    IMAGEMAGICK_HEIGHT,
-    IMAGEMAGICK_WIDTH,
-    IMAGEMAGICK_MAX_HEIGHT,
-    IMAGEMAGICK_MAX_WIDTH,
-    IMAGEMAGICK_FORMAT,
-    IMAGEMAGICK_ROTATION,
-    IMAGEMAGICK_CROP,
-    IMAGEMAGICK_LAST
-  };
+{
+  IMAGEMAGICK_TYPE,
+  IMAGEMAGICK_DATA,
+  IMAGEMAGICK_FILE,
+  IMAGEMAGICK_ASCENT,
+  IMAGEMAGICK_MARGIN,
+  IMAGEMAGICK_RELIEF,
+  IMAGEMAGICK_ALGORITHM,
+  IMAGEMAGICK_HEURISTIC_MASK,
+  IMAGEMAGICK_MASK,
+  IMAGEMAGICK_BACKGROUND,
+  IMAGEMAGICK_HEIGHT,
+  IMAGEMAGICK_WIDTH,
+  IMAGEMAGICK_MAX_HEIGHT,
+  IMAGEMAGICK_MAX_WIDTH,
+  IMAGEMAGICK_FORMAT,
+  IMAGEMAGICK_ROTATION,
+  IMAGEMAGICK_CROP,
+  IMAGEMAGICK_LAST
+};
 
 /* Vector of image_keyword structures describing the format
    of valid user-defined image specifications.  */
 
-static struct image_keyword imagemagick_format[IMAGEMAGICK_LAST] =
-  {
-    {":type",		IMAGE_SYMBOL_VALUE,			1},
-    {":data",		IMAGE_STRING_VALUE,			0},
-    {":file",		IMAGE_STRING_VALUE,			0},
-    {":ascent",		IMAGE_ASCENT_VALUE,			0},
-    {":margin",		IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0},
-    {":relief",		IMAGE_INTEGER_VALUE,			0},
-    {":conversion",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-    {":heuristic-mask",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-    {":mask",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-    {":background",	IMAGE_STRING_OR_NIL_VALUE,		0},
-    {":height",		IMAGE_INTEGER_VALUE,			0},
-    {":width",		IMAGE_INTEGER_VALUE,			0},
-    {":max-height",	IMAGE_INTEGER_VALUE,			0},
-    {":max-width",	IMAGE_INTEGER_VALUE,			0},
-    {":format",		IMAGE_SYMBOL_VALUE,			0},
-    {":rotation",	IMAGE_NUMBER_VALUE,     		0},
-    {":crop",		IMAGE_DONT_CHECK_VALUE_TYPE,		0}
-  };
+static struct image_keyword imagemagick_format[IMAGEMAGICK_LAST]
+  = { { ":type", IMAGE_SYMBOL_VALUE, 1 },
+      { ":data", IMAGE_STRING_VALUE, 0 },
+      { ":file", IMAGE_STRING_VALUE, 0 },
+      { ":ascent", IMAGE_ASCENT_VALUE, 0 },
+      { ":margin", IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0 },
+      { ":relief", IMAGE_INTEGER_VALUE, 0 },
+      { ":conversion", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":heuristic-mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":background", IMAGE_STRING_OR_NIL_VALUE, 0 },
+      { ":height", IMAGE_INTEGER_VALUE, 0 },
+      { ":width", IMAGE_INTEGER_VALUE, 0 },
+      { ":max-height", IMAGE_INTEGER_VALUE, 0 },
+      { ":max-width", IMAGE_INTEGER_VALUE, 0 },
+      { ":format", IMAGE_SYMBOL_VALUE, 0 },
+      { ":rotation", IMAGE_NUMBER_VALUE, 0 },
+      { ":crop", IMAGE_DONT_CHECK_VALUE_TYPE, 0 } };
 
 /* Return true if OBJECT is a valid IMAGEMAGICK image specification.  Do
    this by calling parse_image_spec and supplying the keywords that
@@ -10905,30 +11239,33 @@ imagemagick_image_p (Lisp_Object object)
     return 0;
 
   /* Must specify either the :data or :file keyword.  */
-  return fmt[IMAGEMAGICK_FILE].count + fmt[IMAGEMAGICK_DATA].count == 1;
+  return fmt[IMAGEMAGICK_FILE].count + fmt[IMAGEMAGICK_DATA].count
+	 == 1;
 }
 
-/* The GIF library also defines DrawRectangle, but its never used in Emacs.
-   Therefore rename the function so it doesn't collide with ImageMagick.  */
-#define DrawRectangle DrawRectangleGif
+/* The GIF library also defines DrawRectangle, but its never used in
+   Emacs. Therefore rename the function so it doesn't collide with
+   ImageMagick.  */
+# define DrawRectangle DrawRectangleGif
 
-#ifdef HAVE_IMAGEMAGICK7
-# include <MagickWand/MagickWand.h>
-# include <MagickCore/version.h>
+# ifdef HAVE_IMAGEMAGICK7
+#  include <MagickCore/version.h>
+#  include <MagickWand/MagickWand.h>
 /* ImageMagick 7 compatibility definitions.  */
-# define PixelSetMagickColor PixelSetPixelColor
+#  define PixelSetMagickColor PixelSetPixelColor
 typedef PixelInfo MagickPixelPacket;
-#else
-# include <wand/MagickWand.h>
-# include <magick/version.h>
-#endif
+# else
+#  include <magick/version.h>
+#  include <wand/MagickWand.h>
+# endif
 
-/* ImageMagick 6.5.3 through 6.6.5 hid PixelGetMagickColor for some reason.
-   Emacs seems to work fine with the hidden version, so unhide it.  */
-#if 0x653 <= MagickLibVersion && MagickLibVersion <= 0x665
+/* ImageMagick 6.5.3 through 6.6.5 hid PixelGetMagickColor for some
+   reason. Emacs seems to work fine with the hidden version, so unhide
+   it.  */
+# if 0x653 <= MagickLibVersion && MagickLibVersion <= 0x665
 extern WandExport void PixelGetMagickColor (const PixelWand *,
 					    MagickPixelPacket *);
-#endif
+# endif
 
 static void
 imagemagick_initialize (void)
@@ -10942,7 +11279,8 @@ imagemagick_initialize (void)
 }
 
 /* Log ImageMagick error message.
-   Useful when an ImageMagick function returns the status `MagickFalse'.  */
+   Useful when an ImageMagick function returns the status
+   `MagickFalse'.  */
 
 static void
 imagemagick_error (MagickWand *wand)
@@ -10959,22 +11297,23 @@ imagemagick_error (MagickWand *wand)
    type by supplying a "dummy" filename based on the Content-Type.  */
 
 static char *
-imagemagick_filename_hint (Lisp_Object spec, char hint_buffer[MaxTextExtent])
+imagemagick_filename_hint (Lisp_Object spec,
+			   char hint_buffer[MaxTextExtent])
 {
   Lisp_Object symbol = Qimage_format_suffixes;
   Lisp_Object val = find_symbol_value (symbol);
   Lisp_Object format;
 
-  if (! CONSP (val))
+  if (!CONSP (val))
     return NULL;
 
   format = image_spec_value (spec, QCformat, NULL);
   val = Fcar_safe (Fcdr_safe (Fassq (format, val)));
-  if (! STRINGP (val))
+  if (!STRINGP (val))
     return NULL;
 
-  /* It's OK to truncate the hint if it has MaxTextExtent or more bytes,
-     as ImageMagick would ignore the extra bytes anyway.  */
+  /* It's OK to truncate the hint if it has MaxTextExtent or more
+     bytes, as ImageMagick would ignore the extra bytes anyway.  */
   snprintf (hint_buffer, MaxTextExtent, "/tmp/foo.%s", SSDATA (val));
   return hint_buffer;
 }
@@ -11024,8 +11363,8 @@ static void
 imagemagick_prune_animation_cache (bool clear)
 {
   struct animation_cache **pcache = &animation_cache;
-  struct timespec old = timespec_sub (current_timespec (),
-				      make_timespec (60, 0));
+  struct timespec old
+    = timespec_sub (current_timespec (), make_timespec (60, 0));
 
   while (*pcache)
     {
@@ -11054,11 +11393,11 @@ imagemagick_get_animation_cache (MagickWand *wand)
   while (1)
     {
       cache = *pcache;
-      if (! cache)
+      if (!cache)
 	{
-          *pcache = cache = imagemagick_create_cache (signature);
-          break;
-        }
+	  *pcache = cache = imagemagick_create_cache (signature);
+	  break;
+	}
       if (strcmp (signature, cache->signature) == 0)
 	break;
       pcache = &cache->next;
@@ -11075,7 +11414,8 @@ imagemagick_compute_animated_image (MagickWand *super_wand, int ino)
   int i;
   MagickWand *composite_wand;
   size_t dest_width, dest_height;
-  struct animation_cache *cache = imagemagick_get_animation_cache (super_wand);
+  struct animation_cache *cache
+    = imagemagick_get_animation_cache (super_wand);
 
   MagickSetIteratorIndex (super_wand, 0);
 
@@ -11111,7 +11451,7 @@ imagemagick_compute_animated_image (MagickWand *super_wand, int ino)
       dispose = MagickGetImageDispose (sub_wand);
 
       source_iterator = NewPixelIterator (sub_wand);
-      if (! source_iterator)
+      if (!source_iterator)
 	{
 	  DestroyMagickWand (composite_wand);
 	  DestroyMagickWand (sub_wand);
@@ -11121,7 +11461,7 @@ imagemagick_compute_animated_image (MagickWand *super_wand, int ino)
 	}
 
       dest_iterator = NewPixelIterator (composite_wand);
-      if (! dest_iterator)
+      if (!dest_iterator)
 	{
 	  DestroyMagickWand (composite_wand);
 	  DestroyMagickWand (sub_wand);
@@ -11131,15 +11471,16 @@ imagemagick_compute_animated_image (MagickWand *super_wand, int ino)
 	  return NULL;
 	}
 
-      /* The sub-image may not start at origin, so move the destination
-	 iterator to where the sub-image should start. */
+      /* The sub-image may not start at origin, so move the
+	 destination iterator to where the sub-image should start. */
       if (source_top > 0)
 	{
 	  PixelSetIteratorRow (dest_iterator, source_top);
 	  lines = source_top;
 	}
 
-      while ((source = PixelGetNextIteratorRow (source_iterator, &source_width))
+      while ((source = PixelGetNextIteratorRow (source_iterator,
+						&source_width))
 	     != NULL)
 	{
 	  ptrdiff_t x;
@@ -11159,7 +11500,8 @@ imagemagick_compute_animated_image (MagickWand *super_wand, int ino)
 	      /* Normally we only copy over non-transparent pixels,
 		 but if the disposal method is "Background", then we
 		 copy over all pixels.  */
-	      if (dispose == BackgroundDispose || PixelGetAlpha (source[x]))
+	      if (dispose == BackgroundDispose
+		  || PixelGetAlpha (source[x]))
 		{
 		  PixelGetMagickColor (source[x], &pixel);
 		  PixelSetMagickColor (dest[x + source_left], &pixel);
@@ -11180,7 +11522,6 @@ imagemagick_compute_animated_image (MagickWand *super_wand, int ino)
 
   return composite_wand;
 }
-
 
 /* Helper function for imagemagick_load, which does the actual loading
    given contents and size, apart from frame and image structures,
@@ -11207,25 +11548,25 @@ imagemagick_load_image (struct frame *f, struct image *img,
   MagickWand *image_wand;
   PixelIterator *iterator;
   PixelWand **pixels, *bg_wand = NULL;
-  MagickPixelPacket  pixel;
+  MagickPixelPacket pixel;
   Lisp_Object image;
-#ifndef DONT_CREATE_TRANSFORMED_IMAGEMAGICK_IMAGE
+# ifndef DONT_CREATE_TRANSFORMED_IMAGEMAGICK_IMAGE
   Lisp_Object value;
-#endif
+# endif
   Lisp_Object crop;
   EMACS_INT ino;
   int desired_width, desired_height;
-#ifndef DONT_CREATE_TRANSFORMED_IMAGEMAGICK_IMAGE
+# ifndef DONT_CREATE_TRANSFORMED_IMAGEMAGICK_IMAGE
   double rotation;
-#endif
+# endif
   char hint_buffer[MaxTextExtent];
   char *filename_hint = NULL;
   imagemagick_initialize ();
 
-  /* Handle image index for image types who can contain more than one image.
-     Interface :index is same as for GIF.  First we "ping" the image to see how
-     many sub-images it contains.  Pinging is faster than loading the image to
-     find out things about it.  */
+  /* Handle image index for image types who can contain more than one
+     image. Interface :index is same as for GIF.  First we "ping" the
+     image to see how many sub-images it contains.  Pinging is faster
+     than loading the image to find out things about it.  */
 
   image = image_spec_value (img->spec, QCindex, NULL);
   ino = FIXNUMP (image) ? XFIXNAT (image) : 0;
@@ -11235,15 +11576,19 @@ imagemagick_load_image (struct frame *f, struct image *img,
     status = MagickReadImage (image_wand, filename);
   else
     {
-      Lisp_Object lwidth = image_spec_value (img->spec, QCwidth, NULL);
-      Lisp_Object lheight = image_spec_value (img->spec, QCheight, NULL);
+      Lisp_Object lwidth
+	= image_spec_value (img->spec, QCwidth, NULL);
+      Lisp_Object lheight
+	= image_spec_value (img->spec, QCheight, NULL);
 
       if (FIXNATP (lwidth) && FIXNATP (lheight))
 	{
-	  MagickSetSize (image_wand, XFIXNAT (lwidth), XFIXNAT (lheight));
+	  MagickSetSize (image_wand, XFIXNAT (lwidth),
+			 XFIXNAT (lheight));
 	  MagickSetDepth (image_wand, 8);
 	}
-      filename_hint = imagemagick_filename_hint (img->spec, hint_buffer);
+      filename_hint
+	= imagemagick_filename_hint (img->spec, hint_buffer);
       MagickSetFilename (image_wand, filename_hint);
       status = MagickReadImageBlob (image_wand, contents, size);
     }
@@ -11255,37 +11600,41 @@ imagemagick_load_image (struct frame *f, struct image *img,
       return 0;
     }
 
-#if defined HAVE_MAGICKAUTOORIENTIMAGE		\
-  || HAVE_DECL_MAGICKAUTOORIENTIMAGE
+# if defined HAVE_MAGICKAUTOORIENTIMAGE \
+   || HAVE_DECL_MAGICKAUTOORIENTIMAGE
   /* If no :rotation is explicitly specified, apply the automatic
      rotation from EXIF. */
   if (NILP (image_spec_value (img->spec, QCrotation, NULL)))
     if (MagickAutoOrientImage (image_wand) == MagickFalse)
       {
-        image_error ("Error applying automatic orientation in image `%s'", img->spec);
-        DestroyMagickWand (image_wand);
-        return 0;
+	image_error ("Error applying automatic orientation in image "
+		     "`%s'",
+		     img->spec);
+	DestroyMagickWand (image_wand);
+	return 0;
       }
-#endif
+# endif
 
   if (ino < 0 || ino >= MagickGetNumberImages (image_wand))
     {
-      image_error ("Invalid image number `%s' in image `%s'", image, img->spec);
+      image_error ("Invalid image number `%s' in image `%s'", image,
+		   img->spec);
       DestroyMagickWand (image_wand);
       return 0;
     }
 
   if (MagickGetImageDelay (image_wand) > 0)
-    img->lisp_data =
-      Fcons (Qdelay,
-             Fcons (make_float (MagickGetImageDelay (image_wand) / 100.0),
-                    img->lisp_data));
+    img->lisp_data
+      = Fcons (Qdelay,
+	       Fcons (make_float (MagickGetImageDelay (image_wand)
+				  / 100.0),
+		      img->lisp_data));
 
   if (MagickGetNumberImages (image_wand) > 1)
-    img->lisp_data =
-      Fcons (Qcount,
-             Fcons (make_fixnum (MagickGetNumberImages (image_wand)),
-                    img->lisp_data));
+    img->lisp_data
+      = Fcons (Qcount, Fcons (make_fixnum (
+				MagickGetNumberImages (image_wand)),
+			      img->lisp_data));
 
   /* If we have an animated image, get the new wand based on the
      "super-wand". */
@@ -11296,8 +11645,9 @@ imagemagick_load_image (struct frame *f, struct image *img,
       if (MagickGetImageDelay (image_wand) > 0)
 	{
 	  MagickWand *super_wand = image_wand;
-	  image_wand = imagemagick_compute_animated_image (super_wand, ino);
-	  if (! image_wand)
+	  image_wand
+	    = imagemagick_compute_animated_image (super_wand, ino);
+	  if (!image_wand)
 	    image_wand = super_wand;
 	  else
 	    DestroyMagickWand (super_wand);
@@ -11322,30 +11672,29 @@ imagemagick_load_image (struct frame *f, struct image *img,
 
     specified_bg = image_spec_value (img->spec, QCbackground, NULL);
     if (!STRINGP (specified_bg)
-	|| !FRAME_TERMINAL (f)->defined_color_hook (f,
-                                                    SSDATA (specified_bg),
-                                                    &bgcolor,
-                                                    false,
-                                                    false))
+	|| !FRAME_TERMINAL (f)
+	      ->defined_color_hook (f, SSDATA (specified_bg),
+				    &bgcolor, false, false))
       FRAME_TERMINAL (f)->query_frame_background_color (f, &bgcolor);
 
     bg_wand = NewPixelWand ();
-    PixelSetRed   (bg_wand, (double) bgcolor.red   / 65535);
+    PixelSetRed (bg_wand, (double) bgcolor.red / 65535);
     PixelSetGreen (bg_wand, (double) bgcolor.green / 65535);
-    PixelSetBlue  (bg_wand, (double) bgcolor.blue  / 65535);
+    PixelSetBlue (bg_wand, (double) bgcolor.blue / 65535);
   }
 
-#ifndef DONT_CREATE_TRANSFORMED_IMAGEMAGICK_IMAGE
+# ifndef DONT_CREATE_TRANSFORMED_IMAGEMAGICK_IMAGE
   compute_image_size (f, MagickGetImageWidth (image_wand),
-		      MagickGetImageHeight (image_wand),
-		      img, &desired_width, &desired_height);
-#else
+		      MagickGetImageHeight (image_wand), img,
+		      &desired_width, &desired_height);
+# else
   desired_width = desired_height = -1;
-#endif
+# endif
 
   if (desired_width != -1 && desired_height != -1)
     {
-      status = MagickScaleImage (image_wand, desired_width, desired_height);
+      status = MagickScaleImage (image_wand, desired_width,
+				 desired_height);
       if (status == MagickFalse)
 	{
 	  image_error ("Imagemagick scale failed");
@@ -11360,32 +11709,34 @@ imagemagick_load_image (struct frame *f, struct image *img,
 
   if (CONSP (crop) && TYPE_RANGED_FIXNUMP (size_t, XCAR (crop)))
     {
-      /* After some testing, it seems MagickCropImage is the fastest crop
-         function in ImageMagick.  This crop function seems to do less copying
-         than the alternatives, but it still reads the entire image into memory
-         before cropping, which is apparently difficult to avoid when using
-         imagemagick.  */
+      /* After some testing, it seems MagickCropImage is the fastest
+	 crop function in ImageMagick.  This crop function seems to do
+	 less copying than the alternatives, but it still reads the
+	 entire image into memory before cropping, which is apparently
+	 difficult to avoid when using imagemagick.  */
       size_t crop_width = XFIXNUM (XCAR (crop));
       crop = XCDR (crop);
       if (CONSP (crop) && TYPE_RANGED_FIXNUMP (size_t, XCAR (crop)))
 	{
 	  size_t crop_height = XFIXNUM (XCAR (crop));
 	  crop = XCDR (crop);
-	  if (CONSP (crop) && TYPE_RANGED_FIXNUMP (ssize_t, XCAR (crop)))
+	  if (CONSP (crop)
+	      && TYPE_RANGED_FIXNUMP (ssize_t, XCAR (crop)))
 	    {
 	      ssize_t crop_x = XFIXNUM (XCAR (crop));
 	      crop = XCDR (crop);
-	      if (CONSP (crop) && TYPE_RANGED_FIXNUMP (ssize_t, XCAR (crop)))
+	      if (CONSP (crop)
+		  && TYPE_RANGED_FIXNUMP (ssize_t, XCAR (crop)))
 		{
 		  ssize_t crop_y = XFIXNUM (XCAR (crop));
-		  MagickCropImage (image_wand, crop_width, crop_height,
-				   crop_x, crop_y);
+		  MagickCropImage (image_wand, crop_width,
+				   crop_height, crop_x, crop_y);
 		}
 	    }
 	}
     }
 
-#ifndef DONT_CREATE_TRANSFORMED_IMAGEMAGICK_IMAGE
+# ifndef DONT_CREATE_TRANSFORMED_IMAGEMAGICK_IMAGE
   /* Furthermore :rotation. we need background color and angle for
      rotation.  */
   /*
@@ -11398,13 +11749,13 @@ imagemagick_load_image (struct frame *f, struct image *img,
       rotation = XFLOAT_DATA (value);
       status = MagickRotateImage (image_wand, bg_wand, rotation);
       if (status == MagickFalse)
-        {
-          image_error ("Imagemagick image rotate failed");
+	{
+	  image_error ("Imagemagick image rotate failed");
 	  imagemagick_error (image_wand);
-          goto imagemagick_error;
-        }
+	  goto imagemagick_error;
+	}
     }
-#endif
+# endif
 
   /* Set the canvas background color to the frame or specified
      background, and flatten the image.  Note: as of ImageMagick
@@ -11413,12 +11764,12 @@ imagemagick_load_image (struct frame *f, struct image *img,
   {
     MagickWand *new_wand;
     MagickSetImageBackgroundColor (image_wand, bg_wand);
-#if defined HAVE_MAGICKMERGEIMAGELAYERS		\
-  || HAVE_DECL_MAGICKMERGEIMAGELAYERS
+# if defined HAVE_MAGICKMERGEIMAGELAYERS \
+   || HAVE_DECL_MAGICKMERGEIMAGELAYERS
     new_wand = MagickMergeImageLayers (image_wand, MergeLayer);
-#else
+# else
     new_wand = MagickFlattenImages (image_wand);
-#endif
+# endif
     DestroyMagickWand (image_wand);
     image_wand = new_wand;
   }
@@ -11428,8 +11779,8 @@ imagemagick_load_image (struct frame *f, struct image *img,
   image_height = MagickGetImageHeight (image_wand);
   image_width = MagickGetImageWidth (image_wand);
 
-  if (! (image_width <= INT_MAX && image_height <= INT_MAX
-	 && check_image_size (f, image_width, image_height)))
+  if (!(image_width <= INT_MAX && image_height <= INT_MAX
+	&& check_image_size (f, image_width, image_height)))
     {
       image_size_error ();
       goto imagemagick_error;
@@ -11438,29 +11789,30 @@ imagemagick_load_image (struct frame *f, struct image *img,
   width = image_width;
   height = image_height;
 
-  /* We can now get a valid pixel buffer from the imagemagick file, if all
-     went ok.  */
+  /* We can now get a valid pixel buffer from the imagemagick file, if
+     all went ok.  */
 
   init_color_table ();
 
-#if (defined (HAVE_MAGICKEXPORTIMAGEPIXELS)	     \
-     || HAVE_DECL_MAGICKEXPORTIMAGEPIXELS)	     \
-  && ! defined (HAVE_NS) && ! defined (HAVE_HAIKU)
+# if (defined(HAVE_MAGICKEXPORTIMAGEPIXELS) \
+      || HAVE_DECL_MAGICKEXPORTIMAGEPIXELS) \
+   && !defined(HAVE_NS) && !defined(HAVE_HAIKU)
   if (imagemagick_render_type != 0)
     {
       /* Magicexportimage is normally faster than pixelpushing.  This
-         method is also well tested.  Some aspects of this method are
-         ad-hoc and needs to be more researched. */
+	 method is also well tested.  Some aspects of this method are
+	 ad-hoc and needs to be more researched. */
       void *dataptr;
       int imagedepth = 24; /*MagickGetImageDepth(image_wand);*/
-      const char *exportdepth = imagedepth <= 8 ? "I" : "BGRP"; /*"RGBP";*/
+      const char *exportdepth
+	= imagedepth <= 8 ? "I" : "BGRP"; /*"RGBP";*/
       /* Try to create a x pixmap to hold the imagemagick pixmap.  */
-      if (!image_create_x_image_and_pixmap (f, img, width, height, imagedepth,
-					    &ximg, 0))
+      if (!image_create_x_image_and_pixmap (f, img, width, height,
+					    imagedepth, &ximg, 0))
 	{
-#ifdef COLOR_TABLE_SUPPORT
+#  ifdef COLOR_TABLE_SUPPORT
 	  free_color_table ();
-#endif
+#  endif
 	  image_error ("Imagemagick X bitmap allocation failure");
 	  goto imagemagick_error;
 	}
@@ -11479,18 +11831,19 @@ imagemagick_load_image (struct frame *f, struct image *img,
       /*   break; */
       /* } */
       /*
-        Here im just guessing the format of the bitmap.
-        happens to work fine for:
-        - bw djvu images
-        on rgb display.
-        seems about 3 times as fast as pixel pushing(not carefully measured)
+	Here im just guessing the format of the bitmap.
+	happens to work fine for:
+	- bw djvu images
+	on rgb display.
+	seems about 3 times as fast as pixel pushing(not carefully
+	measured)
       */
       int pixelwidth = CharPixel; /*??? TODO figure out*/
       MagickExportImagePixels (image_wand, 0, 0, width, height,
 			       exportdepth, pixelwidth, dataptr);
     }
   else
-#endif /* HAVE_MAGICKEXPORTIMAGEPIXELS */
+# endif /* HAVE_MAGICKEXPORTIMAGEPIXELS */
     {
       size_t image_height;
       double quantum_range = QuantumRange;
@@ -11498,44 +11851,44 @@ imagemagick_load_image (struct frame *f, struct image *img,
       /* Try to create a x pixmap to hold the imagemagick pixmap.  */
       if (!image_create_x_image_and_pixmap (f, img, width, height, 0,
 					    &ximg, 0))
-        {
-#ifdef COLOR_TABLE_SUPPORT
+	{
+# ifdef COLOR_TABLE_SUPPORT
 	  free_color_table ();
-#endif
-          image_error ("Imagemagick X bitmap allocation failure");
-          goto imagemagick_error;
-        }
+# endif
+	  image_error ("Imagemagick X bitmap allocation failure");
+	  goto imagemagick_error;
+	}
 
       /* Copy imagemagick image to x with primitive yet robust pixel
-         pusher loop.  This has been tested a lot with many different
-         images.  */
+	 pusher loop.  This has been tested a lot with many different
+	 images.  */
 
-      /* Copy pixels from the imagemagick image structure to the x image map. */
+      /* Copy pixels from the imagemagick image structure to the x
+       * image map. */
       iterator = NewPixelIterator (image_wand);
-      if (! iterator)
-        {
-#ifdef COLOR_TABLE_SUPPORT
+      if (!iterator)
+	{
+# ifdef COLOR_TABLE_SUPPORT
 	  free_color_table ();
-#endif
+# endif
 	  image_destroy_x_image (ximg);
-          image_error ("Imagemagick pixel iterator creation failed");
-          goto imagemagick_error;
-        }
+	  image_error ("Imagemagick pixel iterator creation failed");
+	  goto imagemagick_error;
+	}
 
       image_height = MagickGetImageHeight (image_wand);
       for (y = 0; y < image_height; y++)
-        {
+	{
 	  size_t row_width;
 	  pixels = PixelGetNextIteratorRow (iterator, &row_width);
-          if (! pixels)
-            break;
+	  if (!pixels)
+	    break;
 	  int xlim = min (row_width, width);
 	  for (x = 0; x < xlim; x++)
-            {
-              PixelGetMagickColor (pixels[x], &pixel);
-              PUT_PIXEL (ximg, x, y,
-                         lookup_rgb_color (f,
-					   color_scale * pixel.red,
+	    {
+	      PixelGetMagickColor (pixels[x], &pixel);
+	      PUT_PIXEL (ximg, x, y,
+			 lookup_rgb_color (f, color_scale * pixel.red,
 					   color_scale * pixel.green,
 					   color_scale * pixel.blue));
 	    }
@@ -11543,13 +11896,13 @@ imagemagick_load_image (struct frame *f, struct image *img,
       DestroyPixelIterator (iterator);
     }
 
-#ifdef COLOR_TABLE_SUPPORT
+# ifdef COLOR_TABLE_SUPPORT
   /* Remember colors allocated for this image.  */
   img->colors = colors_in_color_table (&img->ncolors);
   free_color_table ();
-#endif /* COLOR_TABLE_SUPPORT */
+# endif /* COLOR_TABLE_SUPPORT */
 
-  img->width  = width;
+  img->width = width;
   img->height = height;
 
   /* Put ximg into the image.  */
@@ -11557,28 +11910,31 @@ imagemagick_load_image (struct frame *f, struct image *img,
 
   /* Final cleanup. image_wand should be the only resource left. */
   DestroyMagickWand (image_wand);
-  if (bg_wand) DestroyPixelWand (bg_wand);
+  if (bg_wand)
+    DestroyPixelWand (bg_wand);
 
-  /* Do not call MagickWandTerminus, to work around ImageMagick bug 825.  See:
-     https://github.com/ImageMagick/ImageMagick/issues/825
+  /* Do not call MagickWandTerminus, to work around ImageMagick bug
+     825.  See: https://github.com/ImageMagick/ImageMagick/issues/825
      Although this bug was introduced in ImageMagick 6.9.9-14 and
-     fixed in 6.9.9-18, it's simpler to work around it in all versions.  */
+     fixed in 6.9.9-18, it's simpler to work around it in all
+     versions.  */
 
   return 1;
 
- imagemagick_error:
+imagemagick_error:
   DestroyMagickWand (image_wand);
-  if (bg_wand) DestroyPixelWand (bg_wand);
+  if (bg_wand)
+    DestroyPixelWand (bg_wand);
 
   /* TODO more cleanup.  */
   image_error ("Error parsing IMAGEMAGICK image `%s'", img->spec);
   return 0;
 }
 
-
 /* Load IMAGEMAGICK image IMG for use on frame F.  Value is true if
-   successful. this function will go into the imagemagick_type structure, and
-   the prototype thus needs to be compatible with that structure.  */
+   successful. this function will go into the imagemagick_type
+   structure, and the prototype thus needs to be compatible with that
+   structure.  */
 
 static bool
 imagemagick_load (struct frame *f, struct image *img)
@@ -11586,7 +11942,8 @@ imagemagick_load (struct frame *f, struct image *img)
   bool success_p = 0;
   Lisp_Object file_name;
 
-  /* If IMG->spec specifies a file name, create a non-file spec from it.  */
+  /* If IMG->spec specifies a file name, create a non-file spec from
+   * it.  */
   file_name = image_spec_value (img->spec, QCfile, NULL);
   if (STRINGP (file_name))
     {
@@ -11597,10 +11954,11 @@ imagemagick_load (struct frame *f, struct image *img)
 	  return false;
 	}
       file = ENCODE_FILE (file);
-#ifdef WINDOWSNT
+# ifdef WINDOWSNT
       file = ansi_encode_filename (file);
-#endif
-      success_p = imagemagick_load_image (f, img, 0, 0, SSDATA (file));
+# endif
+      success_p
+	= imagemagick_load_image (f, img, 0, 0, SSDATA (file));
     }
   /* Else it's not a file, it's a Lisp object.  Load the image from a
      Lisp object rather than a file.  */
@@ -11615,7 +11973,7 @@ imagemagick_load (struct frame *f, struct image *img)
 	  return false;
 	}
       success_p = imagemagick_load_image (f, img, SDATA (data),
-                                          SBYTES (data), NULL);
+					  SBYTES (data), NULL);
     }
 
   return success_p;
@@ -11631,7 +11989,7 @@ You can also try the shell command: `identify -list format'.
 Note that ImageMagick recognizes many file-types that Emacs does not
 recognize as images, such as C.  See `imagemagick-enabled-types'
 and `imagemagick-types-inhibit'.  */)
-  (void)
+(void)
 {
   Lisp_Object typelist = Qnil;
   size_t numf = 0;
@@ -11655,20 +12013,18 @@ and `imagemagick-types-inhibit'.  */)
   return Fnreverse (typelist);
 }
 
-#endif	/* defined (HAVE_IMAGEMAGICK) */
-
-
+#endif /* defined (HAVE_IMAGEMAGICK) */
 
 /***********************************************************************
-				 SVG
- ***********************************************************************/
+				 SVG
+  ***********************************************************************/
 
 #ifdef HAVE_RSVG
 
 /* Function prototypes.  */
 
-static bool svg_load_image (struct frame *, struct image *,
-			    char *, ptrdiff_t, char *);
+static bool svg_load_image (struct frame *, struct image *, char *,
+			    ptrdiff_t, char *);
 
 /* Indices of image specification fields in svg_format, below.  */
 
@@ -11693,22 +12049,20 @@ enum svg_keyword_index
 /* Vector of image_keyword structures describing the format
    of valid user-defined image specifications.  */
 
-static const struct image_keyword svg_format[SVG_LAST] =
-{
-  {":type",		IMAGE_SYMBOL_VALUE,			1},
-  {":data",		IMAGE_STRING_VALUE,			0},
-  {":file",		IMAGE_STRING_VALUE,			0},
-  {":base-uri",		IMAGE_STRING_VALUE,			0},
-  {":css",		IMAGE_STRING_VALUE,                     0},
-  {":ascent",		IMAGE_ASCENT_VALUE,			0},
-  {":margin",		IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0},
-  {":relief",		IMAGE_INTEGER_VALUE,			0},
-  {":conversion",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":heuristic-mask",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":mask",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":foreground",	IMAGE_STRING_OR_NIL_VALUE,		0},
-  {":background",	IMAGE_STRING_OR_NIL_VALUE,		0}
-};
+static const struct image_keyword svg_format[SVG_LAST]
+  = { { ":type", IMAGE_SYMBOL_VALUE, 1 },
+      { ":data", IMAGE_STRING_VALUE, 0 },
+      { ":file", IMAGE_STRING_VALUE, 0 },
+      { ":base-uri", IMAGE_STRING_VALUE, 0 },
+      { ":css", IMAGE_STRING_VALUE, 0 },
+      { ":ascent", IMAGE_ASCENT_VALUE, 0 },
+      { ":margin", IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0 },
+      { ":relief", IMAGE_INTEGER_VALUE, 0 },
+      { ":conversion", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":heuristic-mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":foreground", IMAGE_STRING_OR_NIL_VALUE, 0 },
+      { ":background", IMAGE_STRING_OR_NIL_VALUE, 0 } };
 
 /* Return true if OBJECT is a valid SVG image specification.  Do
    this by calling parse_image_spec and supplying the keywords that
@@ -11757,112 +12111,121 @@ svg_image_p (Lisp_Object object)
 #  endif
 
 /* SVG library functions.  */
-#  if LIBRSVG_CHECK_VERSION (2, 32, 0)
-DEF_DLL_FN (GFile *, g_file_new_for_path, (char const *));
+#  if LIBRSVG_CHECK_VERSION(2, 32, 0)
+DEF_DLL_FN (GFile *, g_file_new_for_path, (char const *) );
 DEF_DLL_FN (GInputStream *, g_memory_input_stream_new_from_data,
 	    (void const *, gssize, GDestroyNotify));
 DEF_DLL_FN (RsvgHandle *, rsvg_handle_new_from_stream_sync,
 	    (GInputStream *, GFile *, RsvgHandleFlags, GCancellable *,
 	     GError **error));
 #  else
-DEF_DLL_FN (RsvgHandle *, rsvg_handle_new, (void));
-DEF_DLL_FN (void, rsvg_handle_set_base_uri, (RsvgHandle *, const char *));
+DEF_DLL_FN (RsvgHandle *, rsvg_handle_new, (void) );
+DEF_DLL_FN (void, rsvg_handle_set_base_uri,
+	    (RsvgHandle *, const char *) );
 DEF_DLL_FN (gboolean, rsvg_handle_write,
-	    (RsvgHandle *, const guchar *, gsize, GError **));
-DEF_DLL_FN (gboolean, rsvg_handle_close, (RsvgHandle *, GError **));
+	    (RsvgHandle *, const guchar *, gsize, GError **) );
+DEF_DLL_FN (gboolean, rsvg_handle_close, (RsvgHandle *, GError **) );
 #  endif
 
 DEF_DLL_FN (void, rsvg_handle_set_dpi_x_y,
 	    (RsvgHandle * handle, double dpi_x, double dpi_y));
 
-#  if LIBRSVG_CHECK_VERSION (2, 52, 1)
+#  if LIBRSVG_CHECK_VERSION(2, 52, 1)
 DEF_DLL_FN (gboolean, rsvg_handle_get_intrinsic_size_in_pixels,
-            (RsvgHandle *, gdouble *, gdouble *));
+	    (RsvgHandle *, gdouble *, gdouble *) );
 #  endif
-#  if LIBRSVG_CHECK_VERSION (2, 46, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 46, 0)
 DEF_DLL_FN (void, rsvg_handle_get_intrinsic_dimensions,
-            (RsvgHandle *, gboolean *, RsvgLength *, gboolean *,
-            RsvgLength *, gboolean *, RsvgRectangle *));
+	    (RsvgHandle *, gboolean *, RsvgLength *, gboolean *,
+	     RsvgLength *, gboolean *, RsvgRectangle *) );
 DEF_DLL_FN (gboolean, rsvg_handle_get_geometry_for_layer,
 	    (RsvgHandle *, const char *, const RsvgRectangle *,
-	     RsvgRectangle *, RsvgRectangle *, GError **));
+	     RsvgRectangle *, RsvgRectangle *, GError **) );
 #  else
 DEF_DLL_FN (void, rsvg_handle_get_dimensions,
-	    (RsvgHandle *, RsvgDimensionData *));
+	    (RsvgHandle *, RsvgDimensionData *) );
 #  endif
 
-#  if LIBRSVG_CHECK_VERSION (2, 48, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 48, 0)
 DEF_DLL_FN (gboolean, rsvg_handle_set_stylesheet,
-	    (RsvgHandle *, const guint8 *, gsize, GError **));
+	    (RsvgHandle *, const guint8 *, gsize, GError **) );
 #  endif
-#  if LIBRSVG_CHECK_VERSION (2, 59, 0)
-DEF_DLL_FN (GdkPixbuf *, rsvg_handle_get_pixbuf_and_error, (RsvgHandle *, GError **));
+#  if LIBRSVG_CHECK_VERSION(2, 59, 0)
+DEF_DLL_FN (GdkPixbuf *, rsvg_handle_get_pixbuf_and_error,
+	    (RsvgHandle *, GError **) );
 #  else
-DEF_DLL_FN (GdkPixbuf *, rsvg_handle_get_pixbuf, (RsvgHandle *));
+DEF_DLL_FN (GdkPixbuf *, rsvg_handle_get_pixbuf, (RsvgHandle *) );
 #  endif
-DEF_DLL_FN (int, gdk_pixbuf_get_width, (const GdkPixbuf *));
-DEF_DLL_FN (int, gdk_pixbuf_get_height, (const GdkPixbuf *));
-DEF_DLL_FN (guchar *, gdk_pixbuf_get_pixels, (const GdkPixbuf *));
-DEF_DLL_FN (int, gdk_pixbuf_get_rowstride, (const GdkPixbuf *));
-DEF_DLL_FN (GdkColorspace, gdk_pixbuf_get_colorspace, (const GdkPixbuf *));
-DEF_DLL_FN (int, gdk_pixbuf_get_n_channels, (const GdkPixbuf *));
-DEF_DLL_FN (gboolean, gdk_pixbuf_get_has_alpha, (const GdkPixbuf *));
-DEF_DLL_FN (int, gdk_pixbuf_get_bits_per_sample, (const GdkPixbuf *));
+DEF_DLL_FN (int, gdk_pixbuf_get_width, (const GdkPixbuf *) );
+DEF_DLL_FN (int, gdk_pixbuf_get_height, (const GdkPixbuf *) );
+DEF_DLL_FN (guchar *, gdk_pixbuf_get_pixels, (const GdkPixbuf *) );
+DEF_DLL_FN (int, gdk_pixbuf_get_rowstride, (const GdkPixbuf *) );
+DEF_DLL_FN (GdkColorspace, gdk_pixbuf_get_colorspace,
+	    (const GdkPixbuf *) );
+DEF_DLL_FN (int, gdk_pixbuf_get_n_channels, (const GdkPixbuf *) );
+DEF_DLL_FN (gboolean, gdk_pixbuf_get_has_alpha, (const GdkPixbuf *) );
+DEF_DLL_FN (int, gdk_pixbuf_get_bits_per_sample,
+	    (const GdkPixbuf *) );
 
-#  if ! GLIB_CHECK_VERSION (2, 36, 0)
-DEF_DLL_FN (void, g_type_init, (void));
+#  if !GLIB_CHECK_VERSION(2, 36, 0)
+DEF_DLL_FN (void, g_type_init, (void) );
 #  endif
 DEF_DLL_FN (void, g_object_unref, (gpointer));
-DEF_DLL_FN (void, g_error_free, (GError *));
+DEF_DLL_FN (void, g_error_free, (GError *) );
 
 static bool
 init_svg_functions (void)
 {
-  HMODULE library, gdklib = NULL, glib = NULL, gobject = NULL, giolib = NULL;
+  HMODULE library, gdklib = NULL, glib = NULL, gobject = NULL,
+		   giolib = NULL;
 
   if (!(glib = w32_delayed_load (Qglib))
       || !(gobject = w32_delayed_load (Qgobject))
-#  if LIBRSVG_CHECK_VERSION (2, 32, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 32, 0)
       || !(giolib = w32_delayed_load (Qgio))
 #  endif
       || !(gdklib = w32_delayed_load (Qgdk_pixbuf))
       || !(library = w32_delayed_load (Qsvg)))
     {
-      if (gdklib)  FreeLibrary (gdklib);
-      if (giolib)  FreeLibrary (giolib);
-      if (gobject) FreeLibrary (gobject);
-      if (glib)    FreeLibrary (glib);
+      if (gdklib)
+	FreeLibrary (gdklib);
+      if (giolib)
+	FreeLibrary (giolib);
+      if (gobject)
+	FreeLibrary (gobject);
+      if (glib)
+	FreeLibrary (glib);
       return 0;
     }
 
-#if LIBRSVG_CHECK_VERSION (2, 32, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 32, 0)
   LOAD_DLL_FN (giolib, g_file_new_for_path);
   LOAD_DLL_FN (giolib, g_memory_input_stream_new_from_data);
   LOAD_DLL_FN (library, rsvg_handle_new_from_stream_sync);
-#else
+#  else
   LOAD_DLL_FN (library, rsvg_handle_new);
   LOAD_DLL_FN (library, rsvg_handle_set_base_uri);
   LOAD_DLL_FN (library, rsvg_handle_write);
   LOAD_DLL_FN (library, rsvg_handle_close);
-#endif
+#  endif
   LOAD_DLL_FN (library, rsvg_handle_set_dpi_x_y);
-#if LIBRSVG_CHECK_VERSION (2, 52, 1)
+#  if LIBRSVG_CHECK_VERSION(2, 52, 1)
   LOAD_DLL_FN (library, rsvg_handle_get_intrinsic_size_in_pixels);
-#endif
-#if LIBRSVG_CHECK_VERSION (2, 46, 0)
+#  endif
+#  if LIBRSVG_CHECK_VERSION(2, 46, 0)
   LOAD_DLL_FN (library, rsvg_handle_get_intrinsic_dimensions);
   LOAD_DLL_FN (library, rsvg_handle_get_geometry_for_layer);
-#else
+#  else
   LOAD_DLL_FN (library, rsvg_handle_get_dimensions);
-#endif
-#if LIBRSVG_CHECK_VERSION (2, 48, 0)
+#  endif
+#  if LIBRSVG_CHECK_VERSION(2, 48, 0)
   LOAD_DLL_FN (library, rsvg_handle_set_stylesheet);
-#endif
-#if LIBRSVG_CHECK_VERSION (2, 59, 0)
+#  endif
+#  if LIBRSVG_CHECK_VERSION(2, 59, 0)
   LOAD_DLL_FN (library, rsvg_handle_get_pixbuf_and_error);
-#else
+#  else
   LOAD_DLL_FN (library, rsvg_handle_get_pixbuf);
-#endif
+#  endif
   LOAD_DLL_FN (gdklib, gdk_pixbuf_get_width);
   LOAD_DLL_FN (gdklib, gdk_pixbuf_get_height);
   LOAD_DLL_FN (gdklib, gdk_pixbuf_get_pixels);
@@ -11872,7 +12235,7 @@ init_svg_functions (void)
   LOAD_DLL_FN (gdklib, gdk_pixbuf_get_has_alpha);
   LOAD_DLL_FN (gdklib, gdk_pixbuf_get_bits_per_sample);
 
-#  if ! GLIB_CHECK_VERSION (2, 36, 0)
+#  if !GLIB_CHECK_VERSION(2, 36, 0)
   LOAD_DLL_FN (gobject, g_type_init);
 #  endif
   LOAD_DLL_FN (gobject, g_object_unref);
@@ -11895,24 +12258,24 @@ init_svg_functions (void)
 #  undef g_error_free
 #  undef g_object_unref
 #  undef g_type_init
-#  if LIBRSVG_CHECK_VERSION (2, 52, 1)
+#  if LIBRSVG_CHECK_VERSION(2, 52, 1)
 #   undef rsvg_handle_get_intrinsic_size_in_pixels
 #  endif
-#  if LIBRSVG_CHECK_VERSION (2, 46, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 46, 0)
 #   undef rsvg_handle_get_intrinsic_dimensions
 #   undef rsvg_handle_get_geometry_for_layer
 #  else
 #   undef rsvg_handle_get_dimensions
 #  endif
-#  if LIBRSVG_CHECK_VERSION (2, 48, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 48, 0)
 #   undef rsvg_handle_set_stylesheet
 #  endif
-#  if LIBRSVG_CHECK_VERSION (2, 59, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 59, 0)
 #   undef rsvg_handle_get_pixbuf_and_error
 #  else
 #   undef rsvg_handle_get_pixbuf
 #  endif
-#  if LIBRSVG_CHECK_VERSION (2, 32, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 32, 0)
 #   undef g_file_new_for_path
 #   undef g_memory_input_stream_new_from_data
 #   undef rsvg_handle_new_from_stream_sync
@@ -11924,7 +12287,8 @@ init_svg_functions (void)
 #  endif
 #  undef rsvg_handle_set_dpi_x_y
 
-#  define gdk_pixbuf_get_bits_per_sample fn_gdk_pixbuf_get_bits_per_sample
+#  define gdk_pixbuf_get_bits_per_sample \
+    fn_gdk_pixbuf_get_bits_per_sample
 #  define gdk_pixbuf_get_colorspace fn_gdk_pixbuf_get_colorspace
 #  define gdk_pixbuf_get_has_alpha fn_gdk_pixbuf_get_has_alpha
 #  define gdk_pixbuf_get_height fn_gdk_pixbuf_get_height
@@ -11934,34 +12298,36 @@ init_svg_functions (void)
 #  define gdk_pixbuf_get_width fn_gdk_pixbuf_get_width
 #  define g_error_free fn_g_error_free
 #  define g_object_unref fn_g_object_unref
-#  if ! GLIB_CHECK_VERSION (2, 36, 0)
+#  if !GLIB_CHECK_VERSION(2, 36, 0)
 #   define g_type_init fn_g_type_init
 #  endif
-#  if LIBRSVG_CHECK_VERSION (2, 52, 1)
+#  if LIBRSVG_CHECK_VERSION(2, 52, 1)
 #   define rsvg_handle_get_intrinsic_size_in_pixels \
-	fn_rsvg_handle_get_intrinsic_size_in_pixels
+     fn_rsvg_handle_get_intrinsic_size_in_pixels
 #  endif
-#  if LIBRSVG_CHECK_VERSION (2, 46, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 46, 0)
 #   define rsvg_handle_get_intrinsic_dimensions \
-	fn_rsvg_handle_get_intrinsic_dimensions
-#   define rsvg_handle_get_geometry_for_layer	\
-	fn_rsvg_handle_get_geometry_for_layer
+     fn_rsvg_handle_get_intrinsic_dimensions
+#   define rsvg_handle_get_geometry_for_layer \
+     fn_rsvg_handle_get_geometry_for_layer
 #  else
 #   define rsvg_handle_get_dimensions fn_rsvg_handle_get_dimensions
 #  endif
-#  if LIBRSVG_CHECK_VERSION (2, 48, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 48, 0)
 #   define rsvg_handle_set_stylesheet fn_rsvg_handle_set_stylesheet
 #  endif
-#  if LIBRSVG_CHECK_VERSION (2, 59, 0)
-#   define rsvg_handle_get_pixbuf_and_error fn_rsvg_handle_get_pixbuf_and_error
+#  if LIBRSVG_CHECK_VERSION(2, 59, 0)
+#   define rsvg_handle_get_pixbuf_and_error \
+     fn_rsvg_handle_get_pixbuf_and_error
 #  else
 #   define rsvg_handle_get_pixbuf fn_rsvg_handle_get_pixbuf
 #  endif
-#  if LIBRSVG_CHECK_VERSION (2, 32, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 32, 0)
 #   define g_file_new_for_path fn_g_file_new_for_path
 #   define g_memory_input_stream_new_from_data \
-	fn_g_memory_input_stream_new_from_data
-#   define rsvg_handle_new_from_stream_sync fn_rsvg_handle_new_from_stream_sync
+     fn_g_memory_input_stream_new_from_data
+#   define rsvg_handle_new_from_stream_sync \
+     fn_rsvg_handle_new_from_stream_sync
 #  else
 #   define rsvg_handle_close fn_rsvg_handle_close
 #   define rsvg_handle_new fn_rsvg_handle_new
@@ -11981,7 +12347,8 @@ svg_load (struct frame *f, struct image *img)
   bool success_p = 0;
   Lisp_Object file_name, base_uri;
 
-  /* If IMG->spec specifies a file name, create a non-file spec from it.  */
+  /* If IMG->spec specifies a file name, create a non-file spec from
+   * it.  */
   file_name = image_spec_value (img->spec, QCfile, NULL);
   base_uri = image_spec_value (img->spec, QCbase_uri, NULL);
   if (STRINGP (file_name))
@@ -12004,9 +12371,9 @@ svg_load (struct frame *f, struct image *img)
 	}
       /* If the file was slurped into memory properly, parse it.  */
       if (!STRINGP (base_uri))
-        base_uri = file;
+	base_uri = file;
       success_p = svg_load_image (f, img, contents, size,
-                                  SSDATA (ENCODE_FILE (base_uri)));
+				  SSDATA (ENCODE_FILE (base_uri)));
       xfree (contents);
     }
   /* Else it's not a file, it's a Lisp object.  Load the image from a
@@ -12022,26 +12389,29 @@ svg_load (struct frame *f, struct image *img)
 	  return false;
 	}
       if (!STRINGP (base_uri))
-        base_uri = BVAR (current_buffer, filename);
-      success_p = svg_load_image (f, img, SSDATA (data), SBYTES (data),
-                                  (STRINGP (base_uri) ?
-                                   SSDATA (ENCODE_FILE (base_uri)) : NULL));
+	base_uri = BVAR (current_buffer, filename);
+      success_p
+	= svg_load_image (f, img, SSDATA (data), SBYTES (data),
+			  (STRINGP (base_uri)
+			     ? SSDATA (ENCODE_FILE (base_uri))
+			     : NULL));
     }
 
   return success_p;
 }
 
-#if LIBRSVG_CHECK_VERSION (2, 46, 0)
+# if LIBRSVG_CHECK_VERSION(2, 46, 0)
 static double
-svg_css_length_to_pixels (RsvgLength length, double dpi, int font_size)
+svg_css_length_to_pixels (RsvgLength length, double dpi,
+			  int font_size)
 {
   double value = length.length;
 
-#if ! LIBRSVG_CHECK_VERSION (2, 48, 0)
+#  if !LIBRSVG_CHECK_VERSION(2, 48, 0)
   /* librsvg 2.48 lets us define the font size, but earlier versions
      default to 12 pixels.  */
   font_size = 12;
-#endif
+#  endif
 
   switch (length.unit)
     {
@@ -12103,7 +12473,7 @@ svg_css_length_to_pixels (RsvgLength length, double dpi, int font_size)
      obtaining the image size must be used.  */
   return 0;
 }
-#endif
+# endif
 
 /* Load frame F and image IMG.  CONTENTS contains the SVG XML data to
    be parsed, SIZE is its size, and FILENAME is the name of the SVG
@@ -12143,27 +12513,30 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
   /* g_type_init is a glib function that must be called prior to
      using gnome type library functions (obsolete since 2.36.0).  */
   g_type_init ();
-#endif
+# endif
 
   /* Parse the unmodified SVG data so we can get its initial size.  */
 
-#if LIBRSVG_CHECK_VERSION (2, 32, 0)
+# if LIBRSVG_CHECK_VERSION(2, 32, 0)
   GInputStream *input_stream
     = g_memory_input_stream_new_from_data (contents, size, NULL);
   GFile *base_file = filename ? g_file_new_for_path (filename) : NULL;
-  rsvg_handle = rsvg_handle_new_from_stream_sync (input_stream, base_file,
-						  RSVG_HANDLE_FLAGS_NONE,
-						  NULL, &err);
+  rsvg_handle
+    = rsvg_handle_new_from_stream_sync (input_stream, base_file,
+					RSVG_HANDLE_FLAGS_NONE, NULL,
+					&err);
 
   if (base_file)
     g_object_unref (base_file);
   g_object_unref (input_stream);
 
-  /* Check rsvg_handle too, to avoid librsvg 2.40.13 bug (Bug#36773#26).  */
-  if (!rsvg_handle || err) goto rsvg_error;
+  /* Check rsvg_handle too, to avoid librsvg 2.40.13 bug
+   * (Bug#36773#26).  */
+  if (!rsvg_handle || err)
+    goto rsvg_error;
 
   rsvg_handle_set_dpi_x_y (rsvg_handle, FRAME_DISPLAY_INFO (f)->resx,
-                           FRAME_DISPLAY_INFO (f)->resy);
+			   FRAME_DISPLAY_INFO (f)->resy);
 
 #if LIBRSVG_CHECK_VERSION (2, 48, 0)
   Lisp_Object user_css = image_spec_value (img->spec, QCcss, NULL);
@@ -12189,56 +12562,61 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
 			      SBYTES (css), NULL);
 #endif
 
-#else
+# else
   /* Make a handle to a new rsvg object.  */
   rsvg_handle = rsvg_handle_new ();
   eassume (rsvg_handle);
 
   rsvg_handle_set_dpi_x_y (rsvg_handle, FRAME_DISPLAY_INFO (f)->resx,
-                           FRAME_DISPLAY_INFO (f)->resy);
+			   FRAME_DISPLAY_INFO (f)->resy);
 
-  /* Set base_uri for properly handling referenced images (via 'href').
-     Can be explicitly specified using `:base_uri' image property.
-     See rsvg bug 596114 - "image refs are relative to curdir, not .svg file"
+  /* Set base_uri for properly handling referenced images (via
+     'href'). Can be explicitly specified using `:base_uri' image
+     property. See rsvg bug 596114 - "image refs are relative to
+     curdir, not .svg file"
      <https://gitlab.gnome.org/GNOME/librsvg/issues/33>. */
   if (filename)
     rsvg_handle_set_base_uri (rsvg_handle, filename);
 
   /* Parse the contents argument and fill in the rsvg_handle.  */
-  rsvg_handle_write (rsvg_handle, (unsigned char *) contents, size, &err);
-  if (err) goto rsvg_error;
+  rsvg_handle_write (rsvg_handle, (unsigned char *) contents, size,
+		     &err);
+  if (err)
+    goto rsvg_error;
 
   /* The parsing is complete, rsvg_handle is ready to be used, close it
      for further writes.  */
   rsvg_handle_close (rsvg_handle, &err);
-  if (err) goto rsvg_error;
-#endif
+  if (err)
+    goto rsvg_error;
+# endif
 
-  /* Get the image dimensions.
+    /* Get the image dimensions.
 
-     There are a couple of approaches used here, depending on the
-     contents of the SVG, and which version of librsvg we're using.
-     With librsvg versions prior to 2.46 we ask librsvg for the size
-     of the image, however this may include pats of the image that are
-     outside of the viewbox.
+       There are a couple of approaches used here, depending on the
+       contents of the SVG, and which version of librsvg we're using.
+       With librsvg versions prior to 2.46 we ask librsvg for the size
+       of the image, however this may include pats of the image that
+       are outside of the viewbox.
 
-     librsvg 2.46 allows us to request the image's "intrinsic
-     dimensions", which are the sizes given in the SVG in CSS units.
-     So, for example, if the image defines it's width as "10mm", we
-     are given a struct that we need to translate into pixel values
-     ourself (see svg_css_length_to_pixels).
+       librsvg 2.46 allows us to request the image's "intrinsic
+       dimensions", which are the sizes given in the SVG in CSS units.
+       So, for example, if the image defines it's width as "10mm", we
+       are given a struct that we need to translate into pixel values
+       ourself (see svg_css_length_to_pixels).
 
-     2.52 introduces a function that will give us the pixel sizes
-     directly, assuming we provide the correct screen DPI values.
-  */
-#if LIBRSVG_CHECK_VERSION (2, 46, 0)
+       2.52 introduces a function that will give us the pixel sizes
+       directly, assuming we provide the correct screen DPI values.
+    */
+# if LIBRSVG_CHECK_VERSION(2, 46, 0)
   gdouble gviewbox_width = 0, gviewbox_height = 0;
   gboolean has_viewbox = FALSE;
-# if LIBRSVG_CHECK_VERSION (2, 52, 1)
-  has_viewbox = rsvg_handle_get_intrinsic_size_in_pixels (rsvg_handle,
-							  &gviewbox_width,
-							  &gviewbox_height);
-# endif
+#  if LIBRSVG_CHECK_VERSION(2, 52, 1)
+  has_viewbox
+    = rsvg_handle_get_intrinsic_size_in_pixels (rsvg_handle,
+						&gviewbox_width,
+						&gviewbox_height);
+#  endif
 
   if (has_viewbox)
     {
@@ -12247,7 +12625,7 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
     }
   else
     {
-      RsvgRectangle  viewbox;
+      RsvgRectangle viewbox;
       double explicit_width = 0, explicit_height = 0;
 
       /* Try the intrinsic dimensions first.  */
@@ -12255,17 +12633,19 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
       RsvgLength iwidth, iheight;
       double dpi = FRAME_DISPLAY_INFO (f)->resx;
 
-      rsvg_handle_get_intrinsic_dimensions (rsvg_handle,
-					    &has_width, &iwidth,
-					    &has_height, &iheight,
-					    &has_viewbox, &viewbox);
+      rsvg_handle_get_intrinsic_dimensions (rsvg_handle, &has_width,
+					    &iwidth, &has_height,
+					    &iheight, &has_viewbox,
+					    &viewbox);
 
       if (has_width)
-	explicit_width = svg_css_length_to_pixels (iwidth, dpi,
-						   img->face_font_size);
+	explicit_width
+	  = svg_css_length_to_pixels (iwidth, dpi,
+				      img->face_font_size);
       if (has_height)
-	explicit_height = svg_css_length_to_pixels (iheight, dpi,
-						    img->face_font_size);
+	explicit_height
+	  = svg_css_length_to_pixels (iheight, dpi,
+				      img->face_font_size);
 
       if (explicit_width > 0 && explicit_height > 0)
 	{
@@ -12275,12 +12655,14 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
       else if (explicit_width > 0 && has_viewbox)
 	{
 	  viewbox_width = explicit_width;
-	  viewbox_height = explicit_width * viewbox.height / viewbox.width;
+	  viewbox_height
+	    = explicit_width * viewbox.height / viewbox.width;
 	}
       else if (explicit_height > 0 && has_viewbox)
 	{
 	  viewbox_height = explicit_height;
-	  viewbox_width = explicit_height * viewbox.width / viewbox.height;
+	  viewbox_width
+	    = explicit_height * viewbox.width / viewbox.height;
 	}
       else if (has_viewbox)
 	{
@@ -12290,44 +12672,48 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
       else
 	viewbox_width = viewbox_height = 0;
 
-      if (! (0 < viewbox_width && 0 < viewbox_height))
+      if (!(0 < viewbox_width && 0 < viewbox_height))
 	{
-	  /* We haven't found a usable set of sizes, so try working out
-	     the visible area.  */
+	  /* We haven't found a usable set of sizes, so try working
+	     out the visible area.  */
 
 	  /* FIXME: I'm not sure exactly how librsvg uses this
 	     viewport input here, so I'm not sure what values I should
 	     set. */
-	  RsvgRectangle max_viewport_rect = {0, 0, UINT_MAX, UINT_MAX};
+	  RsvgRectangle max_viewport_rect
+	    = { 0, 0, UINT_MAX, UINT_MAX };
 	  RsvgRectangle out_logical_rect;
 
 	  rsvg_handle_get_geometry_for_layer (rsvg_handle, NULL,
-					      &max_viewport_rect, &viewbox,
-					      &out_logical_rect, NULL);
+					      &max_viewport_rect,
+					      &viewbox,
+					      &out_logical_rect,
+					      NULL);
 	  viewbox_width = viewbox.x + viewbox.width;
 	  viewbox_height = viewbox.y + viewbox.height;
 	}
     }
-#else
-  /* In librsvg before 2.46.0, guess the viewbox from the image dimensions.  */
+# else
+  /* In librsvg before 2.46.0, guess the viewbox from the image
+   * dimensions.  */
   RsvgDimensionData dimension_data;
   rsvg_handle_get_dimensions (rsvg_handle, &dimension_data);
   viewbox_width = dimension_data.width;
   viewbox_height = dimension_data.height;
-#endif
+# endif
 
-#ifdef HAVE_NATIVE_TRANSFORMS
-  compute_image_size (f, viewbox_width, viewbox_height, img,
-                      &width, &height);
+# ifdef HAVE_NATIVE_TRANSFORMS
+  compute_image_size (f, viewbox_width, viewbox_height, img, &width,
+		      &height);
 
   width = scale_image_size (width, 1, FRAME_SCALE_FACTOR (f));
   height = scale_image_size (height, 1, FRAME_SCALE_FACTOR (f));
-#else
+# else
   width = viewbox_width;
   height = viewbox_height;
-#endif
+# endif
 
-  if (! check_image_size (f, width, height))
+  if (!check_image_size (f, width, height))
     {
       image_size_error ();
       goto done_error;
@@ -12345,7 +12731,8 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
     unsigned long background = img->face_background;
 
     Lisp_Object encoded_contents
-      = Fbase64_encode_string (make_unibyte_string (contents, size), Qt);
+      = Fbase64_encode_string (make_unibyte_string (contents, size),
+			       Qt);
 
     /* The wrapper sets the foreground color, width and height, and
        viewBox must contain the dimensions of the original image.  It
@@ -12365,26 +12752,28 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
 
     value = image_spec_value (img->spec, QCforeground, NULL);
     if (!NILP (value))
-      foreground = image_alloc_image_color (f, img, value, img->face_foreground);
+      foreground = image_alloc_image_color (f, img, value,
+					    img->face_foreground);
     value = image_spec_value (img->spec, QCbackground, NULL);
     if (!NILP (value))
       {
-        background = image_alloc_image_color (f, img, value, img->face_background);
-        img->background = background;
-        img->background_valid = 1;
+	background = image_alloc_image_color (f, img, value,
+					      img->face_background);
+	img->background = background;
+	img->background_valid = 1;
       }
 
-#if HAVE_NTGUI
+# if HAVE_NTGUI
     /* Windows stores the image colors in BGR format, and SVG expects
        them in RGB.  */
     foreground = (foreground & 0x0000FF) << 16
-      | (foreground & 0xFF0000) >> 16
-      | (foreground & 0x00FF00);
+		 | (foreground & 0xFF0000) >> 16
+		 | (foreground & 0x00FF00);
 
     background = (background & 0x0000FF) << 16
-      | (background & 0xFF0000) >> 16
-      | (background & 0x00FF00);
-#endif
+		 | (background & 0xFF0000) >> 16
+		 | (background & 0x00FF00);
+# endif
 
     unsigned int color = foreground & 0xFFFFFF, fill = background & 0xFFFFFF;
     wrapped_contents
@@ -12399,21 +12788,24 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
   input_stream = g_memory_input_stream_new_from_data
     (SDATA (wrapped_contents), SBYTES (wrapped_contents), NULL);
   base_file = filename ? g_file_new_for_path (filename) : NULL;
-  rsvg_handle = rsvg_handle_new_from_stream_sync (input_stream, base_file,
-						  RSVG_HANDLE_FLAGS_NONE,
-						  NULL, &err);
+  rsvg_handle
+    = rsvg_handle_new_from_stream_sync (input_stream, base_file,
+					RSVG_HANDLE_FLAGS_NONE, NULL,
+					&err);
 
   if (base_file)
     g_object_unref (base_file);
   g_object_unref (input_stream);
 
-  /* Check rsvg_handle too, to avoid librsvg 2.40.13 bug (Bug#36773#26).  */
-  if (!rsvg_handle || err) goto rsvg_error;
+  /* Check rsvg_handle too, to avoid librsvg 2.40.13 bug
+   * (Bug#36773#26).  */
+  if (!rsvg_handle || err)
+    goto rsvg_error;
 
   rsvg_handle_set_dpi_x_y (rsvg_handle, FRAME_DISPLAY_INFO (f)->resx,
-                           FRAME_DISPLAY_INFO (f)->resy);
+			   FRAME_DISPLAY_INFO (f)->resy);
 
-#if LIBRSVG_CHECK_VERSION (2, 48, 0)
+#  if LIBRSVG_CHECK_VERSION(2, 48, 0)
   /* Set the CSS for the wrapped SVG.  See the comment above the
      previous use of 'css'.  */
   rsvg_handle_set_stylesheet (rsvg_handle, (guint8 *) SDATA (css),
@@ -12425,11 +12817,12 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
   eassume (rsvg_handle);
 
   rsvg_handle_set_dpi_x_y (rsvg_handle, FRAME_DISPLAY_INFO (f)->resx,
-                           FRAME_DISPLAY_INFO (f)->resy);
+			   FRAME_DISPLAY_INFO (f)->resy);
 
-  /* Set base_uri for properly handling referenced images (via 'href').
-     Can be explicitly specified using `:base_uri' image property.
-     See rsvg bug 596114 - "image refs are relative to curdir, not .svg file"
+  /* Set base_uri for properly handling referenced images (via
+     'href'). Can be explicitly specified using `:base_uri' image
+     property. See rsvg bug 596114 - "image refs are relative to
+     curdir, not .svg file"
      <https://gitlab.gnome.org/GNOME/librsvg/issues/33>. */
   if (filename)
     rsvg_handle_set_base_uri (rsvg_handle, filename);
@@ -12442,25 +12835,27 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
   /* The parsing is complete, rsvg_handle is ready to be used, close it
      for further writes.  */
   rsvg_handle_close (rsvg_handle, &err);
-  if (err) goto rsvg_error;
-#endif
-
+  if (err)
+    goto rsvg_error;
+# endif
 
   /* We can now get a valid pixel buffer from the svg file, if all
      went ok.  */
-#if LIBRSVG_CHECK_VERSION (2, 59, 0)
+# if LIBRSVG_CHECK_VERSION(2, 59, 0)
   pixbuf = rsvg_handle_get_pixbuf_and_error (rsvg_handle, &err);
-  if (err) goto rsvg_error;
-#else
+  if (err)
+    goto rsvg_error;
+# else
   pixbuf = rsvg_handle_get_pixbuf (rsvg_handle);
-  if (!pixbuf) goto rsvg_error;
-#endif
+  if (!pixbuf)
+    goto rsvg_error;
+# endif
   g_object_unref (rsvg_handle);
 
   /* Extract some meta data from the svg handle.  */
-  width     = gdk_pixbuf_get_width (pixbuf);
-  height    = gdk_pixbuf_get_height (pixbuf);
-  pixels    = gdk_pixbuf_get_pixels (pixbuf);
+  width = gdk_pixbuf_get_width (pixbuf);
+  height = gdk_pixbuf_get_height (pixbuf);
+  pixels = gdk_pixbuf_get_pixels (pixbuf);
   rowstride = gdk_pixbuf_get_rowstride (pixbuf);
 
   /* Validate the svg meta data.  */
@@ -12472,7 +12867,8 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
   {
     /* Try to create a x pixmap to hold the svg pixmap.  */
     Emacs_Pix_Container ximg;
-    if (!image_create_x_image_and_pixmap (f, img, width, height, 0, &ximg, 0))
+    if (!image_create_x_image_and_pixmap (f, img, width, height, 0,
+					  &ximg, 0))
       {
 	g_object_unref (pixbuf);
 	return false;
@@ -12488,33 +12884,35 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
       {
 	for (int x = 0; x < width; ++x)
 	  {
-	    int red     = *pixels++;
-	    int green   = *pixels++;
-	    int blue    = *pixels++;
+	    int red = *pixels++;
+	    int green = *pixels++;
+	    int blue = *pixels++;
 
-            /* Skip opacity.  */
+	    /* Skip opacity.  */
 	    pixels++;
 
-	    PUT_PIXEL (ximg, x, y, lookup_rgb_color (f, red << 8, green << 8, blue << 8));
+	    PUT_PIXEL (ximg, x, y,
+		       lookup_rgb_color (f, red << 8, green << 8,
+					 blue << 8));
 	  }
 
 	pixels += rowstride - 4 * width;
       }
 
-#ifdef COLOR_TABLE_SUPPORT
+# ifdef COLOR_TABLE_SUPPORT
     /* Remember colors allocated for this image.  */
     img->colors = colors_in_color_table (&img->ncolors);
     free_color_table ();
-#endif /* COLOR_TABLE_SUPPORT */
+# endif /* COLOR_TABLE_SUPPORT */
 
     g_object_unref (pixbuf);
 
-    img->width  = width;
+    img->width = width;
     img->height = height;
 
     /* Maybe fill in the background field while we have ximg handy.
        Casting avoids a GCC warning.  */
-    IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context)ximg);
+    IMAGE_BACKGROUND (img, f, (Emacs_Pix_Context) ximg);
 
     /* Put ximg into the image.  */
     image_put_x_image (f, img, ximg, 0);
@@ -12523,7 +12921,7 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
   eassume (err == NULL);
   return true;
 
- rsvg_error:
+rsvg_error:
   if (err && err->message[0])
     {
       errmsg = err->message;
@@ -12538,28 +12936,26 @@ svg_load_image (struct frame *f, struct image *img, char *contents,
   if (empty_errmsg)
     image_error ("Error parsing SVG image");
   else
-    image_error ("Error parsing SVG image: %s", make_string (errmsg, errlen));
+    image_error ("Error parsing SVG image: %s",
+		 make_string (errmsg, errlen));
 
   if (err)
     g_error_free (err);
 
- done_error:
+done_error:
   if (rsvg_handle)
     g_object_unref (rsvg_handle);
   return false;
 }
 
-#endif	/* defined (HAVE_RSVG) */
-
-
-
+#endif /* defined (HAVE_RSVG) */
 
 /***********************************************************************
-				Ghostscript
- ***********************************************************************/
+				Ghostscript
+  ***********************************************************************/
 
 #if defined HAVE_X_WINDOWS && !defined USE_CAIRO
-#define HAVE_GHOSTSCRIPT 1
+# define HAVE_GHOSTSCRIPT 1
 #endif /* HAVE_X_WINDOWS && !USE_CAIRO */
 
 #ifdef HAVE_GHOSTSCRIPT
@@ -12587,22 +12983,20 @@ enum gs_keyword_index
 /* Vector of image_keyword structures describing the format
    of valid user-defined image specifications.  */
 
-static const struct image_keyword gs_format[GS_LAST] =
-{
-  {":type",		IMAGE_SYMBOL_VALUE,			1},
-  {":pt-width",		IMAGE_POSITIVE_INTEGER_VALUE,		1},
-  {":pt-height",	IMAGE_POSITIVE_INTEGER_VALUE,		1},
-  {":file",		IMAGE_STRING_VALUE,			1},
-  {":loader",		IMAGE_FUNCTION_VALUE,			0},
-  {":bounding-box",	IMAGE_DONT_CHECK_VALUE_TYPE,		1},
-  {":ascent",		IMAGE_ASCENT_VALUE,			0},
-  {":margin",		IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0},
-  {":relief",		IMAGE_INTEGER_VALUE,			0},
-  {":conversion",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":heuristic-mask",	IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":mask",		IMAGE_DONT_CHECK_VALUE_TYPE,		0},
-  {":background",	IMAGE_STRING_OR_NIL_VALUE,		0}
-};
+static const struct image_keyword gs_format[GS_LAST]
+  = { { ":type", IMAGE_SYMBOL_VALUE, 1 },
+      { ":pt-width", IMAGE_POSITIVE_INTEGER_VALUE, 1 },
+      { ":pt-height", IMAGE_POSITIVE_INTEGER_VALUE, 1 },
+      { ":file", IMAGE_STRING_VALUE, 1 },
+      { ":loader", IMAGE_FUNCTION_VALUE, 0 },
+      { ":bounding-box", IMAGE_DONT_CHECK_VALUE_TYPE, 1 },
+      { ":ascent", IMAGE_ASCENT_VALUE, 0 },
+      { ":margin", IMAGE_NON_NEGATIVE_INTEGER_VALUE_OR_PAIR, 0 },
+      { ":relief", IMAGE_INTEGER_VALUE, 0 },
+      { ":conversion", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":heuristic-mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":mask", IMAGE_DONT_CHECK_VALUE_TYPE, 0 },
+      { ":background", IMAGE_STRING_OR_NIL_VALUE, 0 } };
 
 /* Return true if OBJECT is a valid Ghostscript image
    specification.  */
@@ -12643,7 +13037,6 @@ gs_image_p (Lisp_Object object)
   return 1;
 }
 
-
 /* Load Ghostscript image IMG for use on frame F.  Value is true
    if successful.  */
 
@@ -12667,8 +13060,8 @@ gs_load (struct frame *f, struct image *img)
   in_height = FIXNUMP (pt_height) ? XFIXNAT (pt_height) / 72.0 : 0;
   in_height *= FRAME_RES_Y (f);
 
-  if (! (in_width <= INT_MAX && in_height <= INT_MAX
-	 && check_image_size (f, in_width, in_height)))
+  if (!(in_width <= INT_MAX && in_height <= INT_MAX
+	&& check_image_size (f, in_width, in_height)))
     {
       image_size_error ();
       return 0;
@@ -12683,22 +13076,24 @@ gs_load (struct frame *f, struct image *img)
     {
       /* Only W32 version did BLOCK_INPUT here.  ++kfs */
       block_input ();
-      img->pixmap = XCreatePixmap (FRAME_X_DISPLAY (f), FRAME_X_DRAWABLE (f),
-				   img->width, img->height,
-				   FRAME_DISPLAY_INFO (f)->n_planes);
+      img->pixmap
+	= XCreatePixmap (FRAME_X_DISPLAY (f), FRAME_X_DRAWABLE (f),
+			 img->width, img->height,
+			 FRAME_DISPLAY_INFO (f)->n_planes);
       unblock_input ();
     }
 
   if (!img->pixmap)
     {
-      image_error ("Unable to create pixmap for `%s'" , img->spec);
+      image_error ("Unable to create pixmap for `%s'", img->spec);
       return 0;
     }
 
   /* Call the loader to fill the pixmap.  It returns a process object
      if successful.  We do not record_unwind_protect here because
      other places in redisplay like calling window scroll functions
-     don't either.  Let the Lisp loader use `unwind-protect' instead.  */
+     don't either.  Let the Lisp loader use `unwind-protect' instead.
+   */
   printnum1 = FRAME_X_DRAWABLE (f);
   printnum2 = img->pixmap;
   window_and_pixmap_id
@@ -12723,7 +13118,6 @@ gs_load (struct frame *f, struct image *img)
 			  pixel_colors);
   return PROCESSP (img->lisp_data);
 }
-
 
 /* Kill the Ghostscript process that was started to fill PIXMAP on
    frame F.  Called from XTread_socket when receiving an event
@@ -12753,7 +13147,7 @@ x_kill_gs_process (Pixmap pixmap, struct frame *f)
   Fkill_process (img->lisp_data, Qnil);
   img->lisp_data = Qnil;
 
-#if defined (HAVE_X_WINDOWS)
+# if defined(HAVE_X_WINDOWS)
 
   /* On displays with a mutable colormap, figure out the colors
      allocated for the image by looking at the pixels of an XImage for
@@ -12765,8 +13159,8 @@ x_kill_gs_process (Pixmap pixmap, struct frame *f)
       block_input ();
 
       /* Try to get an XImage for img->pixmep.  */
-      ximg = XGetImage (FRAME_X_DISPLAY (f), img->pixmap,
-			0, 0, img->width, img->height, ~0, ZPixmap);
+      ximg = XGetImage (FRAME_X_DISPLAY (f), img->pixmap, 0, 0,
+			img->width, img->height, ~0, ZPixmap);
       if (ximg)
 	{
 	  /* Initialize the color table.  */
@@ -12775,7 +13169,7 @@ x_kill_gs_process (Pixmap pixmap, struct frame *f)
 	  /* For each pixel of the image, look its color up in the
 	     color table.  After having done so, the color table will
 	     contain an entry for each color used by the image.  */
-#ifdef COLOR_TABLE_SUPPORT
+#  ifdef COLOR_TABLE_SUPPORT
 	  for (int y = 0; y < img->height; ++y)
 	    for (int x = 0; x < img->width; ++x)
 	      {
@@ -12784,19 +13178,21 @@ x_kill_gs_process (Pixmap pixmap, struct frame *f)
 		lookup_pixel_color (f, pixel);
 	      }
 
-	  /* Record colors in the image.  Free color table and XImage.  */
+	  /* Record colors in the image.  Free color table and XImage.
+	   */
 	  img->colors = colors_in_color_table (&img->ncolors);
 	  free_color_table ();
-#endif
+#  endif
 	  XDestroyImage (ximg);
 	}
       else
-	image_error ("Cannot get X image of `%s'; colors will not be freed",
+	image_error ("Cannot get X image of `%s'; colors will not be "
+		     "freed",
 		     img->spec);
 
       unblock_input ();
     }
-#endif /* HAVE_X_WINDOWS */
+# endif /* HAVE_X_WINDOWS */
 
   /* Now that we have the pixmap, compute mask and transform the
      image if requested.  */
@@ -12806,23 +13202,20 @@ x_kill_gs_process (Pixmap pixmap, struct frame *f)
 }
 
 #endif /* HAVE_GHOSTSCRIPT */
-
 
 /***********************************************************************
-				Tests
- ***********************************************************************/
+				Tests
+  ***********************************************************************/
 DEFUN ("imagep", Fimagep, Simagep, 1, 1, 0,
-       doc: /* Value is non-nil if SPEC is a valid image specification.  */)
-  (Lisp_Object spec)
-{
-  return valid_image_p (spec) ? Qt : Qnil;
-}
+       doc
+:/* Value is non-nil if SPEC is a valid image specification.  */)
+(Lisp_Object spec) { return valid_image_p (spec) ? Qt : Qnil; }
 
 #ifdef GLYPH_DEBUG
 
 DEFUN ("lookup-image", Flookup_image, Slookup_image, 1, 1, 0,
-       doc: /* */)
-  (Lisp_Object spec)
+       doc:/* */)
+(Lisp_Object spec)
 {
   ptrdiff_t id = -1;
 
@@ -12834,7 +13227,6 @@ DEFUN ("lookup-image", Flookup_image, Slookup_image, 1, 1, 0,
 }
 
 #endif /* GLYPH_DEBUG */
-
 
 /***********************************************************************
 			    Initialization
@@ -12849,22 +13241,21 @@ The list of capabilities can include one or more of the following:
  - the symbol `scale' if FRAME supports image scaling
  - the symbol `rotate90' if FRAME supports image rotation only by angles
     that are integral multiples of 90 degrees.  */)
-     (Lisp_Object frame)
+(Lisp_Object frame)
 {
   struct frame *f = decode_live_frame (frame);
   if (FRAME_WINDOW_P (f))
     {
 #ifdef HAVE_NATIVE_TRANSFORMS
-# if defined HAVE_IMAGEMAGICK || defined (USE_CAIRO) || defined (HAVE_NS) \
-  || defined (HAVE_HAIKU) || defined HAVE_ANDROID
+# if defined HAVE_IMAGEMAGICK || defined (USE_CAIRO) || defined (USE_SKIA) \
+  || defined (HAVE_NS) || defined (HAVE_HAIKU) || defined HAVE_ANDROID
       return list2 (Qscale, Qrotate90);
-# elif defined (HAVE_X_WINDOWS) && defined (HAVE_XRENDER)
+# elif defined(HAVE_X_WINDOWS) && defined(HAVE_XRENDER)
       if (FRAME_DISPLAY_INFO (f)->xrender_supported_p)
 	return list2 (Qscale, Qrotate90);
-# elif defined (HAVE_NTGUI)
-      return (w32_image_rotations_p ()
-	      ? list2 (Qscale, Qrotate90)
-	      : list1 (Qscale));
+# elif defined(HAVE_NTGUI)
+      return (w32_image_rotations_p () ? list2 (Qscale, Qrotate90)
+				       : list1 (Qscale));
 # endif
 #endif
     }
@@ -12872,18 +13263,18 @@ The list of capabilities can include one or more of the following:
   return Qnil;
 }
 
-DEFUN ("image-cache-size", Fimage_cache_size, Simage_cache_size, 0, 0, 0,
-       doc: /* Return the size of the image cache.  */)
-  (void)
+DEFUN ("image-cache-size", Fimage_cache_size, Simage_cache_size, 0, 0,
+       0, doc:/* Return the size of the image cache.  */)
+(void)
 {
   Lisp_Object tail, frame;
   intmax_t total = 0;
 
   FOR_EACH_FRAME (tail, frame)
-    if (FRAME_WINDOW_P (XFRAME (frame)))
-      total += image_frame_cache_size (XFRAME (frame));
+  if (FRAME_WINDOW_P (XFRAME (frame)))
+    total += image_frame_cache_size (XFRAME (frame));
 
-#if defined (HAVE_WEBP) || defined (HAVE_GIF)
+#if defined(HAVE_WEBP) || defined(HAVE_GIF)
   struct anim_cache *pcache = anim_cache;
   while (pcache)
     {
@@ -12895,7 +13286,6 @@ DEFUN ("image-cache-size", Fimage_cache_size, Simage_cache_size, 0, 0, 0,
   return make_int (total);
 }
 
-
 DEFUN ("init-image-library", Finit_image_library, Sinit_image_library, 1, 1, 0,
        doc: /* Initialize image library implementing image type TYPE.
 Return t if TYPE is a supported image type.
@@ -12903,10 +13293,7 @@ Return t if TYPE is a supported image type.
 If image libraries are loaded dynamically (currently the case only on
 MS-Windows), load the library for TYPE if it is not yet loaded, using
 the library file(s) specified by `dynamic-library-alist'.  */)
-  (Lisp_Object type)
-{
-  return lookup_image_type (type) ? Qt : Qnil;
-}
+(Lisp_Object type) { return lookup_image_type (type) ? Qt : Qnil; }
 
 static bool
 initialize_image_type (struct image_type const *type)
@@ -12938,52 +13325,52 @@ initialize_image_type (struct image_type const *type)
 
 /* Array of supported image types.  */
 
-static struct image_type const image_types[] =
-{
+static struct image_type const image_types[] = {
 #ifdef HAVE_GHOSTSCRIPT
- { SYMBOL_INDEX (Qpostscript), gs_image_p, gs_load, image_clear_image },
+  { SYMBOL_INDEX (Qpostscript), gs_image_p, gs_load,
+    image_clear_image },
 #endif
 #ifdef HAVE_IMAGEMAGICK
  { SYMBOL_INDEX (Qimagemagick), imagemagick_image_p, imagemagick_load,
    image_clear_image },
 #endif
 #ifdef HAVE_RSVG
- { SYMBOL_INDEX (Qsvg), svg_image_p, svg_load, image_clear_image,
-   IMAGE_TYPE_INIT (init_svg_functions) },
+  { SYMBOL_INDEX (Qsvg), svg_image_p, svg_load, image_clear_image,
+    IMAGE_TYPE_INIT (init_svg_functions) },
 #endif
 #if defined HAVE_PNG
- { SYMBOL_INDEX (Qpng), png_image_p, png_load, image_clear_image,
-   IMAGE_TYPE_INIT (init_png_functions) },
+  { SYMBOL_INDEX (Qpng), png_image_p, png_load, image_clear_image,
+    IMAGE_TYPE_INIT (init_png_functions) },
 #endif
 #if defined HAVE_GIF
  { SYMBOL_INDEX (Qgif), gif_image_p, gif_load, image_clear_image,
    IMAGE_TYPE_INIT (init_gif_functions) },
 #endif
 #if defined HAVE_TIFF
- { SYMBOL_INDEX (Qtiff), tiff_image_p, tiff_load, image_clear_image,
-   IMAGE_TYPE_INIT (init_tiff_functions) },
+  { SYMBOL_INDEX (Qtiff), tiff_image_p, tiff_load, image_clear_image,
+    IMAGE_TYPE_INIT (init_tiff_functions) },
 #endif
 #if defined HAVE_JPEG
- { SYMBOL_INDEX (Qjpeg), jpeg_image_p, jpeg_load, image_clear_image,
-   IMAGE_TYPE_INIT (init_jpeg_functions) },
+  { SYMBOL_INDEX (Qjpeg), jpeg_image_p, jpeg_load, image_clear_image,
+    IMAGE_TYPE_INIT (init_jpeg_functions) },
 #endif
-#if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU	\
+#if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU \
   || defined HAVE_PGTK || defined HAVE_ANDROID
- { SYMBOL_INDEX (Qxpm), xpm_image_p, xpm_load, image_clear_image,
-   IMAGE_TYPE_INIT (init_xpm_functions) },
+  { SYMBOL_INDEX (Qxpm), xpm_image_p, xpm_load, image_clear_image,
+    IMAGE_TYPE_INIT (init_xpm_functions) },
 #endif
 #if defined HAVE_WEBP
- { SYMBOL_INDEX (Qwebp), webp_image_p, webp_load, image_clear_image,
-   IMAGE_TYPE_INIT (init_webp_functions) },
+  { SYMBOL_INDEX (Qwebp), webp_image_p, webp_load, image_clear_image,
+    IMAGE_TYPE_INIT (init_webp_functions) },
 #endif
- { SYMBOL_INDEX (Qxbm), xbm_image_p, xbm_load, image_clear_image },
- { SYMBOL_INDEX (Qpbm), pbm_image_p, pbm_load, image_clear_image },
+  { SYMBOL_INDEX (Qxbm), xbm_image_p, xbm_load, image_clear_image },
+  { SYMBOL_INDEX (Qpbm), pbm_image_p, pbm_load, image_clear_image },
 };
 
 #if HAVE_NATIVE_IMAGE_API
-static struct image_type native_image_type =
-  { SYMBOL_INDEX (Qnative_image), native_image_p, native_image_load,
-    image_clear_image };
+static struct image_type native_image_type
+  = { SYMBOL_INDEX (Qnative_image), native_image_p, native_image_load,
+      image_clear_image };
 #endif
 
 /* Look up image TYPE, and return a pointer to its image_type structure.
@@ -13102,30 +13489,29 @@ non-numeric, there is no explicit limit on the size of images.  */);
      respective image libraries.  */
   DEFSYM (Qlibpng_version, "libpng-version");
   Fset (Qlibpng_version,
-#if HAVE_PNG
+# if HAVE_PNG
 	make_fixnum (PNG_LIBPNG_VER)
-#else
+# else
 	make_fixnum (-1)
-#endif
-	);
+# endif
+  );
   DEFSYM (Qlibgif_version, "libgif-version");
   Fset (Qlibgif_version,
-#ifdef HAVE_GIF
-	make_fixnum (GIFLIB_MAJOR * 10000
-		     + GIFLIB_MINOR * 100
+# ifdef HAVE_GIF
+	make_fixnum (GIFLIB_MAJOR * 10000 + GIFLIB_MINOR * 100
 		     + GIFLIB_RELEASE)
-#else
+# else
 	make_fixnum (-1)
-#endif
-        );
+# endif
+  );
   DEFSYM (Qlibjpeg_version, "libjpeg-version");
   Fset (Qlibjpeg_version,
-#if HAVE_JPEG
+# if HAVE_JPEG
 	make_fixnum (JPEG_LIB_VERSION)
-#else
+# else
 	make_fixnum (-1)
-#endif
-	);
+# endif
+  );
 #endif
 
   DEFSYM (Qpbm, "pbm");
@@ -13134,29 +13520,28 @@ non-numeric, there is no explicit limit on the size of images.  */);
   DEFSYM (Qxbm, "xbm");
   add_image_type (Qxbm);
 
-#if defined (HAVE_XPM) || defined (HAVE_NS) \
-  || defined (HAVE_HAIKU) || defined (HAVE_PGTK) \
-  || defined (HAVE_ANDROID)
+#if defined(HAVE_XPM) || defined(HAVE_NS) || defined(HAVE_HAIKU) \
+  || defined(HAVE_PGTK) || defined(HAVE_ANDROID)
   DEFSYM (Qxpm, "xpm");
   add_image_type (Qxpm);
 #endif
 
-#if defined (HAVE_JPEG) || defined (HAVE_NATIVE_IMAGE_API)
+#if defined(HAVE_JPEG) || defined(HAVE_NATIVE_IMAGE_API)
   DEFSYM (Qjpeg, "jpeg");
   add_image_type (Qjpeg);
 #endif
 
-#if defined (HAVE_TIFF) || defined (HAVE_NATIVE_IMAGE_API)
+#if defined(HAVE_TIFF) || defined(HAVE_NATIVE_IMAGE_API)
   DEFSYM (Qtiff, "tiff");
   add_image_type (Qtiff);
 #endif
 
-#if defined (HAVE_GIF) || defined (HAVE_NATIVE_IMAGE_API)
+#if defined(HAVE_GIF) || defined(HAVE_NATIVE_IMAGE_API)
   DEFSYM (Qgif, "gif");
   add_image_type (Qgif);
 #endif
 
-#if defined (HAVE_PNG) || defined (HAVE_NATIVE_IMAGE_API)
+#if defined(HAVE_PNG) || defined(HAVE_NATIVE_IMAGE_API)
   DEFSYM (Qpng, "png");
   add_image_type (Qpng);
 #endif
@@ -13177,23 +13562,23 @@ non-numeric, there is no explicit limit on the size of images.  */);
 #endif /* NS_IMPL_GNUSTEP && !HAVE_WEBP */
 #endif
 
-#if defined (HAVE_IMAGEMAGICK)
+#if defined(HAVE_IMAGEMAGICK)
   DEFSYM (Qimagemagick, "imagemagick");
   add_image_type (Qimagemagick);
 #endif
 
-#if defined (HAVE_RSVG)
+#if defined(HAVE_RSVG)
   DEFSYM (Qsvg, "svg");
   DEFSYM (QCbase_uri, ":base-uri");
   DEFSYM (QCcss, ":css");
   add_image_type (Qsvg);
-#ifdef HAVE_NTGUI
+# ifdef HAVE_NTGUI
   /* Other libraries used directly by svg code.  */
   DEFSYM (Qgdk_pixbuf, "gdk-pixbuf");
   DEFSYM (Qglib, "glib");
-# if LIBRSVG_CHECK_VERSION (2, 32, 0)
-  DEFSYM (Qgio,  "gio");
-# endif
+#  if LIBRSVG_CHECK_VERSION(2, 32, 0)
+  DEFSYM (Qgio, "gio");
+#  endif
   DEFSYM (Qgobject, "gobject");
 #endif /* HAVE_NTGUI  */
 #elif defined HAVE_NATIVE_IMAGE_API			\
@@ -13263,17 +13648,21 @@ A cross is always drawn on black & white displays.  */);
   cross_disabled_images = 0;
 
   DEFVAR_LISP ("x-bitmap-file-path", Vx_bitmap_file_path,
-    doc: /* List of directories to search for window system bitmap files.  */);
+	       doc
+:/* List of directories to search for window system bitmap files. */);
   Vx_bitmap_file_path = decode_env_path (0, PATH_BITMAPS, 0);
 
-  DEFVAR_LISP ("image-cache-eviction-delay", Vimage_cache_eviction_delay,
-    doc: /* Maximum time after which images are removed from the cache.
-When an image has not been displayed this many seconds, Emacs
-automatically removes it from the image cache.  If the cache contains
-a large number of images, the actual eviction time may be shorter.
-The value can also be nil, meaning the cache is never cleared.
+  DEFVAR_LISP ("image-cache-eviction-delay",
+	       Vimage_cache_eviction_delay, doc:
+		 /* Maximum time after which images are removed from
+	the cache. When an image has not been displayed this many
+	seconds, Emacs automatically removes it from the image
+	cache.  If the cache contains a large number of images, the
+	actual eviction time may be shorter. The value can also be
+	nil, meaning the cache is never cleared.
 
-The function `clear-image-cache' disregards this variable.  */);
+	The function `clear-image-cache' disregards this variable.
+      */);
   Vimage_cache_eviction_delay = make_fixnum (300);
 
   DEFVAR_LISP ("image-scaling-factor", Vimage_scaling_factor,
@@ -13288,13 +13677,14 @@ based on the font pixel size.  */);
 
 #ifdef HAVE_IMAGEMAGICK
   DEFVAR_INT ("imagemagick-render-type", imagemagick_render_type,
-    doc: /* Integer indicating which ImageMagick rendering method to use.
+	      doc
+:/* Integer indicating which ImageMagick rendering method to use.
 The options are:
-  0 -- the default method (pixel pushing)
-  1 -- a newer method ("MagickExportImagePixels") that may perform
-       better (speed etc) in some cases, but has not been as thoroughly
-       tested with Emacs as the default method.  This method requires
-       ImageMagick version 6.4.6 (approximately) or later.
+0 -- the default method (pixel pushing)
+1 -- a newer method ("MagickExportImagePixels") that may perform
+better (speed etc) in some cases, but has not been as thoroughly
+tested with Emacs as the default method.  This method requires
+ImageMagick version 6.4.6 (approximately) or later.
 */);
   /* MagickExportImagePixels is in 6.4.6-9, but not 6.4.4-10.  */
   imagemagick_render_type = 0;

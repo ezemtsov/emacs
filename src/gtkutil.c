@@ -42,6 +42,9 @@ typedef struct pgtk_output xp_output;
 #include "blockinput.h"
 #include "window.h"
 #include "gtkutil.h"
+#ifdef USE_SKIA
+#include "skia/emacs_skia.h"
+#endif
 #include "termhooks.h"
 #include "keyboard.h"
 #include "coding.h"
@@ -75,6 +78,15 @@ typedef struct pgtk_output xp_output;
 #define XG_TEXT_CANCEL GTK_STOCK_CANCEL
 #define XG_TEXT_OK     GTK_STOCK_OK
 #define XG_TEXT_OPEN   GTK_STOCK_OPEN
+#endif
+
+#ifdef USE_SKIA
+static void
+xg_free_skia_pixbuf_pixels (guchar *pixels, gpointer data)
+{
+  (void) data;
+  xfree (pixels);
+}
 #endif
 
 #ifdef HAVE_GTK3
@@ -511,7 +523,8 @@ xg_get_image_for_pixmap (struct frame *f,
 {
 #ifdef USE_CAIRO
   cairo_surface_t *surface;
-#else
+#endif
+#ifdef HAVE_X_WINDOWS
   GdkPixbuf *icon_buf;
 #endif
 
@@ -568,7 +581,7 @@ xg_get_image_for_pixmap (struct frame *f,
 	}
 #endif	/* !HAVE_GTK3 */
     }
-#else
+#elif defined HAVE_X_WINDOWS
   /* This is a workaround to make icons look good on pseudo color
      displays.  Apparently GTK expects the images to have an alpha
      channel.  If they don't, insensitive and activated icons will
@@ -588,6 +601,38 @@ xg_get_image_for_pixmap (struct frame *f,
         gtk_image_set_from_pixbuf (old_widget, icon_buf);
 
       g_object_unref (G_OBJECT (icon_buf));
+    }
+#endif
+
+#ifdef USE_SKIA
+  /* For Skia-only builds (without Cairo), create a GtkImage from
+     the Skia image data via an owned RGBA pixbuf.  */
+  if (!old_widget && img->skia_data)
+    {
+      int w = img->width;
+      int h = img->height;
+      if (w > 0 && h > 0)
+	{
+	  size_t row_bytes;
+	  guchar *pixels
+	    = emacs_skia_image_to_rgba_pixels (img->skia_data, w, h,
+					       &row_bytes);
+	  if (pixels)
+	    {
+	      GdkPixbuf *pixbuf = NULL;
+	      if (row_bytes <= INT_MAX)
+		pixbuf = gdk_pixbuf_new_from_data (
+		  pixels, GDK_COLORSPACE_RGB, TRUE, 8, w, h,
+		  (int) row_bytes, xg_free_skia_pixbuf_pixels, NULL);
+	      if (pixbuf)
+		{
+		  old_widget = GTK_IMAGE (gtk_image_new_from_pixbuf (pixbuf));
+		  g_object_unref (G_OBJECT (pixbuf));
+		}
+	      else
+		xfree (pixels);
+	    }
+	}
     }
 #endif
 
@@ -5741,7 +5786,11 @@ xg_tool_item_stale_p (GtkWidget *wbutton, const char *stock_name,
       void *old_img = (void *) gold_img;
       if (old_img != img->cr_data)
 	return 1;
-#else
+#elif defined USE_SKIA
+      void *old_img = (void *) gold_img;
+      if (old_img != img->skia_data)
+	return 1;
+#elif defined HAVE_X_WINDOWS
       Pixmap old_img = (Pixmap) gold_img;
       if (old_img != img->pixmap)
 	return 1;
@@ -6049,6 +6098,8 @@ update_frame_tool_bar (struct frame *f)
           if (img->load_failed_p
 #ifdef USE_CAIRO
 	      || img->cr_data == NULL
+#elif defined USE_SKIA
+	      || img->skia_data == NULL
 #else
 	      || img->pixmap == None
 #endif
@@ -6107,8 +6158,12 @@ update_frame_tool_bar (struct frame *f)
               g_object_set_data (G_OBJECT (w), XG_TOOL_BAR_IMAGE_DATA,
 #ifdef USE_CAIRO
                                  (gpointer)img->cr_data
-#else
+#elif defined USE_SKIA
+                                 (gpointer)img->skia_data
+#elif defined HAVE_X_WINDOWS
                                  (gpointer)img->pixmap
+#else
+                                 (gpointer)NULL
 #endif
 				 );
             }
