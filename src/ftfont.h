@@ -76,6 +76,11 @@ struct font_info
   /* Font metrics cache.  */
   struct font_metrics **metrics;
   short metrics_nrows;
+#elif defined (USE_SKIA)
+  FT_Face ft_face;
+  double bitmap_position_unit;
+  struct font_metrics **metrics;
+  short metrics_nrows;
 #else
   /* These are used by the XFT backend.  */
   Display *display;
