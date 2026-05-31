@@ -138,6 +138,38 @@
 (ert-deftest image-type-from-file-header-test/xpm ()
   (image-tests--type-from-file-header 'xpm))
 
+(defun image-tests--solid-xpm-data (color)
+  "Return a 16x16 solid XPM image using COLOR."
+  (mapconcat
+   #'identity
+   `("/* XPM */"
+     "static char *image_tests_solid_xpm[] = {"
+     "\"16 16 1 1\","
+     ,(format "\". c %s\"," color)
+     ,@(make-list 15 "\"................\",")
+     "\"................\""
+     "};")
+   "\n"))
+
+(ert-deftest image-cache-size-loaded-image ()
+  "Count the memory of a loaded image, also once it is displayed."
+  (skip-unless (display-graphic-p))
+  (skip-unless (image-type-available-p 'xpm))
+  (let ((before (image-cache-size))
+        (image (create-image (image-tests--solid-xpm-data "#ff0000")
+                             'xpm t)))
+    (unwind-protect
+        (progn
+          (image-size image)
+          (should (> (image-cache-size) before))
+          (with-temp-buffer
+            (insert-image image)
+            (save-window-excursion
+              (set-window-buffer nil (current-buffer))
+              (redisplay t)
+              (should (> (image-cache-size) before)))))
+      (image-flush image))))
+
 (ert-deftest image-rotate ()
   "Test `image-rotate'."
   (cl-letf* ((image (list 'image))

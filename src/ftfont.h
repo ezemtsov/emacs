@@ -69,6 +69,10 @@ struct font_info
 
 #if defined (USE_CAIRO) || defined (USE_BE_CAIRO)
   cairo_scaled_font_t *cr_scaled_font;
+#elif defined (USE_SKIA)
+  FT_Face ft_face;
+#endif
+#if defined (USE_CAIRO) || defined (USE_BE_CAIRO) || defined (USE_SKIA)
   /* Scale factor from the bitmap strike metrics in 1/64 pixels, used
      as the hb_position_t value in HarfBuzz, to those in (scaled)
      pixels.  The value is 0 for scalable fonts.  */
