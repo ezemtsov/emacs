@@ -64,6 +64,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include TERM_HEADER
 #endif /* HAVE_WINDOW_SYSTEM */
 
+#ifdef USE_SKIA
+#include "skia_support.h"
+#endif
+
 #ifdef HAVE_X_WINDOWS
 typedef struct x_bitmap_record Bitmap_Record;
 #ifndef USE_CAIRO
@@ -76,7 +80,7 @@ typedef struct x_bitmap_record Bitmap_Record;
 #endif	/* !USE_CAIRO */
 #endif /* HAVE_X_WINDOWS */
 
-#if defined(USE_CAIRO) || defined(HAVE_NS)
+#if defined USE_CAIRO || defined USE_SKIA || defined HAVE_NS
 #define RGB_TO_ULONG(r, g, b) (((r) << 16) | ((g) << 8) | (b))
 #ifndef HAVE_NS
 #define ARGB_TO_ULONG(a, r, g, b) (((a) << 24) | ((r) << 16) | ((g) << 8) | (b))
@@ -89,7 +93,7 @@ typedef struct x_bitmap_record Bitmap_Record;
 #define BLUE16_FROM_ULONG(color)	(BLUE_FROM_ULONG (color) * 0x101)
 #endif
 
-#ifdef USE_CAIRO
+#if defined USE_CAIRO || defined USE_SKIA
 #define GET_PIXEL image_pix_context_get_pixel
 #define PUT_PIXEL image_pix_container_put_pixel
 #define NO_PIXMAP 0
@@ -99,7 +103,7 @@ typedef struct x_bitmap_record Bitmap_Record;
 
 static unsigned long image_alloc_image_color (struct frame *, struct image *,
 					      Lisp_Object, unsigned long);
-#endif	/* USE_CAIRO */
+#endif	/* USE_CAIRO || USE_SKIA */
 
 #if defined HAVE_PGTK && defined HAVE_IMAGEMAGICK
 /* In pgtk, we don't want to create scaled image.  If we create scaled
@@ -149,6 +153,10 @@ typedef struct ns_bitmap_record Bitmap_Record;
 #ifdef HAVE_PGTK
 typedef struct pgtk_bitmap_record Bitmap_Record;
 #endif /* HAVE_PGTK */
+
+#ifdef HAVE_PWAYL
+typedef struct pwayl_bitmap_record Bitmap_Record;
+#endif /* HAVE_PWAYL */
 
 #if (defined HAVE_X_WINDOWS \
      && ! (defined HAVE_NTGUI || defined USE_CAIRO || defined HAVE_NS))
@@ -228,7 +236,7 @@ static HBITMAP w32_create_pixmap_from_bitmap_data (int, int, char *);
 static void anim_prune_animation_cache (Lisp_Object);
 #endif
 
-#ifdef USE_CAIRO
+#if defined USE_CAIRO || defined USE_SKIA
 
 static Emacs_Pix_Container
 image_create_pix_container (unsigned int width, unsigned int height,
@@ -240,10 +248,14 @@ image_create_pix_container (unsigned int width, unsigned int height,
   pimg->width = width;
   pimg->height = height;
   pimg->bits_per_pixel = depth == 1 ? 8 : 32;
+#ifdef USE_CAIRO
   pimg->bytes_per_line = cairo_format_stride_for_width ((depth == 1
 							 ? CAIRO_FORMAT_A8
 							 : CAIRO_FORMAT_RGB24),
 							width);
+#else
+  pimg->bytes_per_line = (depth == 1 ? (width + 3) & ~3 : width * 4);
+#endif
   pimg->data = xmalloc (pimg->bytes_per_line * height);
 
   return pimg;
@@ -287,6 +299,10 @@ image_pix_container_create_from_bitmap_data (char *data, unsigned int width,
 
   return pimg;
 }
+
+#endif	/* USE_CAIRO || USE_SKIA */
+
+#ifdef USE_CAIRO
 
 static cairo_surface_t *
 cr_create_surface_from_pix_containers (Emacs_Pix_Container pimg,
@@ -351,6 +367,109 @@ cr_put_image_to_cr_data (struct image *img)
 }
 
 #endif	/* USE_CAIRO */
+
+#ifdef USE_SKIA
+
+static bool
+image_argb_pixels_prepare (unsigned char *data, int width, int height,
+			   int stride, Emacs_Pix_Context mask,
+			   bool opaque_p)
+{
+  if (!data || width <= 0 || height <= 0 || stride <= 0
+      || (size_t) stride < (size_t) width * sizeof (uint32_t))
+    return false;
+
+  if (mask
+      && (!mask->data || mask->bits_per_pixel != 8
+	  || mask->width < width || mask->height < height
+	  || mask->bytes_per_line < width))
+    return false;
+
+  for (int y = 0; y < height; y++)
+    {
+      uint32_t *row = (uint32_t *) (data + y * stride);
+
+      if (mask)
+	{
+	  for (int x = 0; x < width; x++)
+	    {
+	      unsigned long color = row[x];
+	      unsigned long alpha = GET_PIXEL (mask, x, y);
+	      int r = (RED_FROM_ULONG (color) * alpha + 0x7f) / 0xff;
+	      int g = (GREEN_FROM_ULONG (color) * alpha + 0x7f) / 0xff;
+	      int b = (BLUE_FROM_ULONG (color) * alpha + 0x7f) / 0xff;
+	      row[x] = ARGB_TO_ULONG (alpha, r, g, b);
+	    }
+	}
+      else if (opaque_p)
+	for (int x = 0; x < width; x++)
+	  row[x] |= 0xFF000000;
+    }
+
+  return true;
+}
+
+static uintmax_t image_next_skia_resource_key;
+
+static uintmax_t
+image_make_skia_resource_key (void)
+{
+  if (++image_next_skia_resource_key == 0)
+    ++image_next_skia_resource_key;
+  return image_next_skia_resource_key;
+}
+
+/* Create a Skia image from pixel containers.
+   This converts the pixel data into a Skia image for rendering.
+   Like cr_create_surface_from_pix_containers, ownership of the pixel
+   buffers is transferred: img->pixmap->data is premultiplied in place
+   and handed to the Skia image, and the mask data is freed.  */
+static void
+skia_put_image_to_skia_data (struct image *img)
+{
+  if (img->pixmap && img->pixmap->data)
+    {
+      int width = img->pixmap->width;
+      int height = img->pixmap->height;
+      int stride = img->pixmap->bytes_per_line;
+      unsigned char *data = (unsigned char *) img->pixmap->data;
+
+      if (width <= 0 || height <= 0 || stride <= 0)
+	{
+	  img->load_failed_p = 1;
+	  return;
+	}
+      if (img->pixmap->bits_per_pixel != 32)
+	{
+	  img->load_failed_p = 1;
+	  return;
+	}
+
+      Emacs_Pix_Context mask = img->mask && img->mask->data ? img->mask : NULL;
+      if (!image_argb_pixels_prepare (data, width, height, stride,
+				      mask, true))
+	{
+	  img->load_failed_p = 1;
+	  return;
+	}
+
+      /* The Skia image owns DATA from here on (it is freed even on
+	 failure), and the premultiplied pixels embed the mask.  */
+      img->skia_data
+	= skia_image_create_from_bgra_pixels (width, height,
+					      data, stride,
+					      mask != NULL);
+      img->pixmap->data = NULL;
+      if (mask)
+	{
+	  xfree (mask->data);
+	  mask->data = NULL;
+	}
+      if (!img->skia_data)
+	img->load_failed_p = 1;
+    }
+}
+#endif /* USE_SKIA */
 
 #ifdef HAVE_NS
 /* Use with images created by ns_image_for_XPM.  */
@@ -645,6 +764,14 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
   pattern = image_bitmap_to_cr_pattern (bits, width, height);
 #endif /* HAVE_PGTK */
 
+#ifdef USE_SKIA
+  skia_image_t *skia_image
+    = skia_image_create_from_bitmap ((unsigned char *) bits, width, height,
+				     (width + 7) / 8);
+  if (!skia_image)
+    return -1;
+#endif
+
 #ifdef HAVE_HAIKU
   void *bitmap, *stipple;
   int bytes_per_line, x, y;
@@ -678,6 +805,11 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
 #ifdef HAVE_PGTK
   dpyinfo->bitmaps[id - 1].depth = 1;
   dpyinfo->bitmaps[id - 1].pattern = pattern;
+#endif
+
+#ifdef USE_SKIA
+  dpyinfo->bitmaps[id - 1].depth = 1;
+  dpyinfo->bitmaps[id - 1].skia_image = skia_image;
 #endif
 
 #ifdef HAVE_HAIKU
@@ -727,7 +859,7 @@ typedef int image_fd;
 #endif /* defined HAVE_ANDROID && !defined ANDROID_STUBIFY */
 
 #if defined HAVE_HAIKU || defined HAVE_NS || defined HAVE_PGTK	\
-  || defined HAVE_ANDROID || defined HAVE_NTGUI
+  || defined HAVE_ANDROID || defined HAVE_NTGUI || defined HAVE_PWAYL
 static char *slurp_file (image_fd, ptrdiff_t *);
 static Lisp_Object image_find_image_fd (Lisp_Object, image_fd *);
 static bool xbm_read_bitmap_data (struct frame *, char *, char *,
@@ -833,7 +965,7 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   return id;
 #endif
 
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK || defined HAVE_PWAYL
   ptrdiff_t id, size;
   int fd, width, height, rc;
   char *contents, *data;
@@ -855,14 +987,30 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
       return -1;
     }
 
+#ifdef USE_SKIA
+  skia_image_t *skia_image
+    = skia_image_create_from_bitmap ((unsigned char *) data, width, height,
+				     (width + 7) / 8);
+  if (!skia_image)
+    {
+      xfree (contents);
+      xfree (data);
+      return -1;
+    }
+#endif
+
   id = image_allocate_bitmap_record (f);
 
   dpyinfo->bitmaps[id - 1].refcount = 1;
   dpyinfo->bitmaps[id - 1].file = xlispstrdup (file);
-  dpyinfo->bitmaps[id - 1].height = width;
-  dpyinfo->bitmaps[id - 1].width = height;
+  dpyinfo->bitmaps[id - 1].height = height;
+  dpyinfo->bitmaps[id - 1].width = width;
+#ifdef USE_SKIA
+  dpyinfo->bitmaps[id - 1].skia_image = skia_image;
+#else
   dpyinfo->bitmaps[id - 1].pattern
     = image_bitmap_to_cr_pattern (data, width, height);
+#endif
   xfree (contents);
   xfree (data);
   return id;
@@ -1120,6 +1268,11 @@ free_bitmap_record (Display_Info *dpyinfo, Bitmap_Record *bm)
     cairo_pattern_destroy (bm->pattern);
 #endif
 
+#ifdef USE_SKIA
+  if (bm->skia_image != NULL)
+    skia_image_destroy (bm->skia_image);
+#endif
+
 #ifdef HAVE_HAIKU
   BBitmap_free (bm->img);
 
@@ -1342,7 +1495,7 @@ struct image_type
 #if defined HAVE_RSVG || defined HAVE_PNG || defined HAVE_GIF || \
   defined HAVE_TIFF || defined HAVE_JPEG || defined HAVE_XPM || \
   defined HAVE_NS || defined HAVE_HAIKU || defined HAVE_PGTK || \
-  defined HAVE_WEBP || defined HAVE_ANDROID
+  defined HAVE_WEBP || defined HAVE_ANDROID || defined HAVE_PWAYL
 # ifdef WINDOWSNT
 #  define IMAGE_TYPE_INIT(f) f
 # else
@@ -1756,6 +1909,9 @@ make_image (Lisp_Object spec, EMACS_UINT hash)
   img->ascent = DEFAULT_IMAGE_ASCENT;
   img->hash = hash;
   img->corners[BOT_CORNER] = -1;  /* Full image */
+#ifdef USE_SKIA
+  img->skia_resource_key = image_make_skia_resource_key ();
+#endif
   return img;
 }
 
@@ -1866,6 +2022,21 @@ prepare_image_for_display (struct frame *f, struct image *img)
 	      img->load_failed_p = 1;
 	      img->type->free_img (f, img);
 	    }
+	}
+      unblock_input ();
+    }
+#elif defined USE_SKIA
+  if (!img->load_failed_p)
+    {
+      block_input ();
+      IMAGE_BACKGROUND (img, f, img->pixmap);
+      IMAGE_BACKGROUND_TRANSPARENT (img, f, img->mask);
+      if (img->skia_data == NULL)
+	skia_put_image_to_skia_data (img);
+      if (img->skia_data == NULL)
+	{
+	  img->load_failed_p = 1;
+	  img->type->free_img (f, img);
 	}
       unblock_input ();
     }
@@ -2132,6 +2303,17 @@ image_clear_image_1 (struct frame *f, struct image *img, int flags)
       img->cr_data = NULL;
     }
 #endif	/* USE_CAIRO */
+
+#ifdef USE_SKIA
+  if (img->skia_data)
+    {
+      if (FRAME_TERMINAL (f)->clear_image_resources_hook)
+	FRAME_TERMINAL (f)->clear_image_resources_hook (f, img);
+      skia_image_destroy (img->skia_data);
+      img->skia_data = NULL;
+    }
+  img->skia_transform_p = false;
+#endif	/* USE_SKIA */
 }
 
 /* Free X resources of image IMG which is used on frame F.  */
@@ -2483,6 +2665,15 @@ image_size_in_bytes (struct image *img)
   Emacs_Pixmap msk = img->mask;
   if (msk)
     size += msk->height * (ptrdiff_t) {msk->bytes_per_line};
+
+#elif defined USE_SKIA
+  if (img->skia_data)
+    size += skia_image_size_in_bytes (img->skia_data);
+  else if (img->pixmap && img->pixmap->data)
+    size += img->pixmap->height * img->pixmap->bytes_per_line;
+
+  if (img->mask && img->mask->data)
+    size += img->mask->height * img->mask->bytes_per_line;
 
 #elif defined HAVE_X_WINDOWS || defined HAVE_ANDROID
   /* Use a nominal depth of 24 and a bpp of 32 for pixmap and 1 bpp
@@ -3087,7 +3278,7 @@ image_set_transform (struct frame *f, struct image *img)
   flip = !NILP (image_spec_value (img->spec, QCflip, NULL));
 
 # if defined USE_CAIRO || defined HAVE_XRENDER || defined HAVE_NS || defined HAVE_HAIKU \
-  || defined HAVE_ANDROID || defined HAVE_NTGUI
+  || defined HAVE_ANDROID || defined HAVE_NTGUI || defined USE_SKIA
   /* We want scale up operations to use a nearest neighbor filter to
      show real pixels instead of munging them, but scale down
      operations to use a blended filter, to avoid aliasing and the like.  */
@@ -3111,7 +3302,8 @@ image_set_transform (struct frame *f, struct image *img)
 
   matrix3x3 matrix
     = {
-# if defined USE_CAIRO || defined HAVE_XRENDER || defined HAVE_ANDROID
+# if (defined USE_CAIRO || defined HAVE_XRENDER || defined HAVE_ANDROID \
+      || defined USE_SKIA)
 	[0][0] = (!IEEE_FLOATING_POINT && width == 0 ? DBL_MAX
 		  : img->width / (double) width),
 	[1][1] = (!IEEE_FLOATING_POINT && height == 0 ? DBL_MAX
@@ -3148,7 +3340,7 @@ image_set_transform (struct frame *f, struct image *img)
 #ifndef HAVE_ANDROID
 # if (defined USE_CAIRO || defined HAVE_XRENDER		\
       || defined HAVE_NTGUI || defined HAVE_NS		\
-      || defined HAVE_HAIKU)
+      || defined HAVE_HAIKU || defined USE_SKIA)
       int cos_r, sin_r;
       if (rotation == 0)
 	{
@@ -3210,7 +3402,8 @@ image_set_transform (struct frame *f, struct image *img)
 
       if (0 < rotate_flag)
 	{
-#  if defined USE_CAIRO || defined HAVE_XRENDER || defined HAVE_ANDROID
+#  if (defined USE_CAIRO || defined HAVE_XRENDER || defined HAVE_ANDROID \
+       || defined USE_SKIA)
 	  /* 1. Translate so (0, 0) is in the center of the image.  */
 	  matrix3x3 t
 	    = { [0][0] = 1,
@@ -3359,6 +3552,10 @@ image_set_transform (struct frame *f, struct image *img)
      drawing time, so store it for later.  */
   ns_image_set_transform (img->pixmap, matrix);
   ns_image_set_smoothing (img->pixmap, smoothing);
+# elif defined USE_SKIA
+  memcpy (img->skia_transform, matrix, sizeof img->skia_transform);
+  img->skia_transform_smoothing = smoothing;
+  img->skia_transform_p = true;
 # elif defined USE_CAIRO
   cairo_matrix_t cr_matrix = {matrix[0][0], matrix[0][1], matrix[1][0],
 			      matrix[1][1], matrix[2][0], matrix[2][1]};
@@ -4049,7 +4246,7 @@ image_create_x_image_and_pixmap_1 (struct frame *f, int width, int height, int d
                                    Emacs_Pix_Container *pimg,
                                    Emacs_Pixmap *pixmap, Picture *picture)
 {
-#ifdef USE_CAIRO
+#if defined USE_CAIRO || defined USE_SKIA
   eassert (input_blocked_p ());
 
   /* Allocate a pixmap of the same size.  */
@@ -4213,7 +4410,8 @@ image_destroy_x_image (Emacs_Pix_Container pimg)
   eassert (input_blocked_p ());
   if (pimg)
     {
-#if defined USE_CAIRO || defined HAVE_HAIKU || defined HAVE_NS
+#if defined USE_CAIRO || defined HAVE_HAIKU || defined HAVE_NS \
+  || defined USE_SKIA
       /* On these systems, Emacs_Pix_Containers always point to the same
 	 data as pixmaps in `struct image', and therefore must never be
 	 freed separately.  */
@@ -4236,7 +4434,8 @@ static void
 gui_put_x_image (struct frame *f, Emacs_Pix_Container pimg,
                  Emacs_Pixmap pixmap, int width, int height)
 {
-#if defined USE_CAIRO || defined HAVE_HAIKU || defined HAVE_NS
+#if defined USE_CAIRO || defined HAVE_HAIKU || defined HAVE_NS \
+  || defined USE_SKIA
   eassert (pimg == pixmap);
 #elif defined HAVE_X_WINDOWS
   GC gc;
@@ -4352,7 +4551,7 @@ image_unget_x_image_or_dc (struct image *img, bool mask_p,
 static Emacs_Pix_Container
 image_get_x_image (struct frame *f, struct image *img, bool mask_p)
 {
-#if defined USE_CAIRO || defined (HAVE_HAIKU)
+#if defined USE_CAIRO || defined (HAVE_HAIKU) || defined USE_SKIA
   return !mask_p ? img->pixmap : img->mask;
 #elif defined HAVE_X_WINDOWS || defined HAVE_ANDROID
   XImage *ximg_in_img = !mask_p ? img->ximg : img->mask_img;
@@ -4969,7 +5168,7 @@ Create_Pixmap_From_Bitmap_Data (struct frame *f, struct image *img, char *data,
 				RGB_PIXEL_COLOR fg, RGB_PIXEL_COLOR bg,
 				bool non_default_colors)
 {
-#ifdef USE_CAIRO
+#if defined USE_CAIRO || defined USE_SKIA
   Emacs_Color fgbg[] = {{.pixel = fg}, {.pixel = bg}};
   FRAME_TERMINAL (f)->query_colors (f, fgbg, ARRAYELTS (fgbg));
   fg = lookup_rgb_color (f, fgbg[0].red, fgbg[0].green, fgbg[0].blue);
@@ -5418,7 +5617,7 @@ xbm_load (struct frame *f, struct image *img)
  ***********************************************************************/
 
 #if defined (HAVE_XPM) || defined (HAVE_NS) || defined (HAVE_PGTK) \
-  || defined (HAVE_ANDROID)
+  || defined (HAVE_ANDROID) || defined (HAVE_PWAYL)
 
 static bool xpm_image_p (Lisp_Object object);
 static bool xpm_load (struct frame *f, struct image *img);
@@ -5449,7 +5648,7 @@ static bool xpm_load (struct frame *f, struct image *img);
 #endif /* HAVE_XPM */
 
 #if defined HAVE_XPM || defined USE_CAIRO || defined HAVE_NS	\
-  || defined HAVE_HAIKU || defined HAVE_ANDROID
+  || defined HAVE_HAIKU || defined HAVE_ANDROID || defined USE_SKIA
 
 /* Indices of image specification fields in xpm_format, below.  */
 
@@ -5470,7 +5669,7 @@ enum xpm_keyword_index
 };
 
 #if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU	\
-  || defined HAVE_PGTK || defined HAVE_ANDROID
+  || defined HAVE_PGTK || defined HAVE_ANDROID || defined HAVE_PWAYL
 /* Vector of image_keyword structures describing the format
    of valid XPM image specifications.  */
 
@@ -5711,7 +5910,7 @@ init_xpm_functions (void)
 #endif /* WINDOWSNT */
 
 #if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU	\
-  || defined HAVE_PGTK || defined HAVE_ANDROID
+  || defined HAVE_PGTK || defined HAVE_ANDROID || defined HAVE_PWAYL
 /* Value is true if COLOR_SYMBOLS is a valid color symbols list
    for XPM images.  Such a list must consist of conses whose car and
    cdr are strings.  */
@@ -5808,7 +6007,7 @@ x_create_bitmap_from_xpm_data (struct frame *f, const char **bits)
 /* Load image IMG which will be displayed on frame F.  Value is
    true if successful.  */
 
-#if defined HAVE_XPM && !defined USE_CAIRO
+#if defined HAVE_XPM && !defined USE_CAIRO && !defined USE_SKIA
 
 static bool
 xpm_load (struct frame *f, struct image *img)
@@ -6117,13 +6316,15 @@ xpm_load (struct frame *f, struct image *img)
   return rc == XpmSuccess;
 }
 
-#endif /* HAVE_XPM && !USE_CAIRO */
+#endif /* HAVE_XPM && !USE_CAIRO && !USE_SKIA */
 
 #if (defined USE_CAIRO && defined HAVE_XPM)	\
   || (defined HAVE_NS && !defined HAVE_XPM)	\
   || (defined HAVE_HAIKU && !defined HAVE_XPM)  \
   || (defined HAVE_PGTK && !defined HAVE_XPM)	\
-  || (defined HAVE_ANDROID && !defined HAVE_XPM)
+  || (defined HAVE_ANDROID && !defined HAVE_XPM)	\
+  || (defined USE_SKIA && defined HAVE_XPM)	\
+  || (defined HAVE_PWAYL && !defined HAVE_XPM)
 
 /* XPM support functions for NS, Haiku and Android where libxpm is not
    available, and for Cairo.  Only XPM version 3 (without any
@@ -6516,7 +6717,7 @@ xpm_load_image (struct frame *f,
     }
 
   unsigned long frame_fg = FRAME_FOREGROUND_PIXEL (f);
-#ifdef USE_CAIRO
+#if defined USE_CAIRO || defined USE_SKIA
   {
     Emacs_Color color = {.pixel = frame_fg};
     FRAME_TERMINAL (f)->query_colors (f, &color, 1);
@@ -6888,7 +7089,7 @@ lookup_rgb_color (struct frame *f, int r, int g, int b)
 #ifdef HAVE_NTGUI
   return PALETTERGB (r >> 8, g >> 8, b >> 8);
 #elif defined USE_CAIRO || defined HAVE_NS || defined HAVE_HAIKU	\
-  || defined HAVE_ANDROID
+  || defined HAVE_ANDROID || defined USE_SKIA
   return RGB_TO_ULONG (r >> 8, g >> 8, b >> 8);
 #else
   xsignal1 (Qfile_error,
@@ -6962,7 +7163,7 @@ image_to_emacs_colors (struct frame *f, struct image *img, bool rgb_p)
   for (y = 0; y < img->height; ++y)
     {
 #if !defined USE_CAIRO && !defined HAVE_NS && !defined HAVE_HAIKU	\
-  && !defined HAVE_ANDROID
+  && !defined HAVE_ANDROID && !defined USE_SKIA
       Emacs_Color *row = p;
       for (x = 0; x < img->width; ++x, ++p)
 	p->pixel = GET_PIXEL (ximg, x, y);
@@ -7213,7 +7414,7 @@ image_edge_detection (struct frame *f, struct image *img,
 
 
 #if defined HAVE_X_WINDOWS || defined USE_CAIRO || defined HAVE_HAIKU	\
-  || defined HAVE_ANDROID
+  || defined HAVE_ANDROID || defined USE_SKIA
 
 static void
 image_pixmap_draw_cross (struct frame *f, Emacs_Pixmap pixmap,
@@ -7240,6 +7441,16 @@ image_pixmap_draw_cross (struct frame *f, Emacs_Pixmap pixmap,
   cairo_set_line_width (cr, 1);
   cairo_stroke (cr);
   cairo_destroy (cr);
+#elif defined USE_SKIA
+  /* PIXMAP is a 32-bit color pixmap or an 8-bit mask.  */
+  unsigned long pixel = (pixmap->bits_per_pixel == 32
+			 ? 0xff000000 | color : color);
+
+  for (int i = 0; i < width && i < height; i++)
+    {
+      PUT_PIXEL (pixmap, x + i, y + i, pixel);
+      PUT_PIXEL (pixmap, x + i, y + height - 1 - i, pixel);
+    }
 #elif HAVE_X_WINDOWS
   Display *dpy = FRAME_X_DISPLAY (f);
   GC gc = XCreateGC (dpy, pixmap, 0, NULL);
@@ -7308,7 +7519,8 @@ image_disable_image (struct frame *f, struct image *img)
 #ifndef HAVE_NTGUI
 #ifndef HAVE_NS  /* TODO: NS support, however this not needed for toolbars */
 
-#if !defined USE_CAIRO && !defined HAVE_HAIKU && !defined HAVE_ANDROID
+#if !defined USE_CAIRO && !defined HAVE_HAIKU && !defined HAVE_ANDROID \
+  && !defined USE_SKIA
 #define CrossForeground(f) BLACK_PIX_DEFAULT (f)
 #define MaskForeground(f)  WHITE_PIX_DEFAULT (f)
 #else  /* USE_CAIRO || HAVE_HAIKU */
@@ -7316,7 +7528,7 @@ image_disable_image (struct frame *f, struct image *img)
 #define MaskForeground(f)  PIX_MASK_DRAW
 #endif	/* USE_CAIRO || HAVE_HAIKU */
 
-#if !defined USE_CAIRO && !defined HAVE_HAIKU
+#if !defined USE_CAIRO && !defined HAVE_HAIKU && !defined USE_SKIA
       image_sync_to_pixmaps (f, img);
 #endif	/* !USE_CAIRO && !HAVE_HAIKU */
       image_pixmap_draw_cross (f, img->pixmap, 0, 0, img->width, img->height,
@@ -12859,7 +13071,7 @@ The list of capabilities can include one or more of the following:
     {
 #ifdef HAVE_NATIVE_TRANSFORMS
 # if defined HAVE_IMAGEMAGICK || defined (USE_CAIRO) || defined (HAVE_NS) \
-  || defined (HAVE_HAIKU) || defined HAVE_ANDROID
+  || defined (HAVE_HAIKU) || defined HAVE_ANDROID || defined USE_SKIA
       return list2 (Qscale, Qrotate90);
 # elif defined (HAVE_X_WINDOWS) && defined (HAVE_XRENDER)
       if (FRAME_DISPLAY_INFO (f)->xrender_supported_p)
@@ -12971,7 +13183,7 @@ static struct image_type const image_types[] =
    IMAGE_TYPE_INIT (init_jpeg_functions) },
 #endif
 #if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU	\
-  || defined HAVE_PGTK || defined HAVE_ANDROID
+  || defined HAVE_PGTK || defined HAVE_ANDROID || defined HAVE_PWAYL
  { SYMBOL_INDEX (Qxpm), xpm_image_p, xpm_load, image_clear_image,
    IMAGE_TYPE_INIT (init_xpm_functions) },
 #endif
@@ -13139,7 +13351,7 @@ non-numeric, there is no explicit limit on the size of images.  */);
 
 #if defined (HAVE_XPM) || defined (HAVE_NS) \
   || defined (HAVE_HAIKU) || defined (HAVE_PGTK) \
-  || defined (HAVE_ANDROID)
+  || defined (HAVE_ANDROID) || defined (HAVE_PWAYL)
   DEFSYM (Qxpm, "xpm");
   add_image_type (Qxpm);
 #endif
