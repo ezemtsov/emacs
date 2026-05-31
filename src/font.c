@@ -6084,7 +6084,9 @@ match.  */);
 #endif  /* HAVE_XFT */
 #endif  /* not USE_CAIRO */
 #else	/* not HAVE_X_WINDOWS */
-#ifdef USE_CAIRO
+#ifdef USE_SKIA
+  syms_of_skiafont ();
+#elif defined USE_CAIRO
   syms_of_ftcrfont ();
 #endif
 #endif	/* not HAVE_X_WINDOWS */

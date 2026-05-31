@@ -138,6 +138,61 @@
 (ert-deftest image-type-from-file-header-test/xpm ()
   (image-tests--type-from-file-header 'xpm))
 
+(defun image-tests--solid-xpm-data (color)
+  "Return a 16x16 solid XPM image using COLOR."
+  (mapconcat
+   #'identity
+   `("/* XPM */"
+     "static char *image_tests_solid_xpm[] = {"
+     "\"16 16 1 1\","
+     ,(format "\". c %s\"," color)
+     ,@(make-list 15 "\"................\",")
+     "\"................\""
+     "};")
+   "\n"))
+
+(defun image-tests--temp-xpm-file (prefix color)
+  "Write a temporary XPM file with PREFIX and solid COLOR."
+  (let ((file (make-temp-file prefix nil ".xpm")))
+    (with-temp-file file
+      (insert (image-tests--solid-xpm-data color)))
+    file))
+
+(ert-deftest image-cache-size-displayed-image ()
+  "Count memory used by displayed images."
+  (skip-unless (display-graphic-p))
+  (skip-unless (image-type-available-p 'xpm))
+  (let* ((window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (buffer (generate-new-buffer " *image-cache-size-test*"))
+         (file (image-tests--temp-xpm-file
+                "emacs-image-cache-size-" "#ff0000"))
+         (before (image-cache-size)))
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (insert-image (create-image file 'xpm nil :ascent 'center))
+            (insert "\n"))
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (force-window-update)
+          (redisplay t)
+          (should (> (image-cache-size) before)))
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (force-window-update)
+        (redisplay t))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer))
+      (ignore-errors (clear-image-cache file))
+      (ignore-errors (delete-file file)))))
+
 (ert-deftest image-rotate ()
   "Test `image-rotate'."
   (cl-letf* ((image (list 'image))
