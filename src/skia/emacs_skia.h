@@ -145,7 +145,7 @@ extern "C"
   /* Create a GPU-backed surface using GL framebuffer */
   emacs_skia_surface_t *emacs_skia_surface_create_gl (
     emacs_skia_gl_context_t *ctx, int width, int height,
-    unsigned int framebuffer_id, float scale);
+    unsigned int framebuffer_id, float scale, bool has_alpha);
 
   void emacs_skia_surface_destroy (emacs_skia_surface_t *surface);
 

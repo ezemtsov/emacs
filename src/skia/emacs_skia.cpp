@@ -472,14 +472,16 @@ emacs_skia_surface_create_raster (int width, int height)
 emacs_skia_surface_t *
 emacs_skia_surface_create_gl (emacs_skia_gl_context_t *ctx, int width,
 			      int height, unsigned int framebuffer_id,
-			      float scale)
+			      float scale, bool has_alpha)
 {
   if (!ctx || !ctx->context)
     return nullptr;
 
   GrGLFramebufferInfo fbInfo;
   fbInfo.fFBOID = framebuffer_id;
-  fbInfo.fFormat = GL_RGBA8;
+  fbInfo.fFormat = has_alpha ? GL_RGBA8 : GL_RGB8;
+  SkColorType color_type
+    = has_alpha ? kRGBA_8888_SkColorType : kRGB_888x_SkColorType;
 
   /* Create backend render target with stencil buffer for clip mask
      operations.  */
@@ -491,7 +493,7 @@ emacs_skia_surface_create_gl (emacs_skia_gl_context_t *ctx, int width,
   auto surface = SkSurfaces::
     WrapBackendRenderTarget (ctx->context.get (), backendRT,
 			     kBottomLeft_GrSurfaceOrigin,
-			     kRGBA_8888_SkColorType, SkColorSpace::MakeSRGB (),
+			     color_type, SkColorSpace::MakeSRGB (),
 			     nullptr);
   if (surface && scale > 1.0f)
     surface->getCanvas ()->scale (scale, scale);
@@ -503,13 +505,14 @@ emacs_skia_surface_create_gl (emacs_skia_gl_context_t *ctx, int width,
 emacs_skia_surface_t *
 emacs_skia_surface_create_gl (emacs_skia_gl_context_t *ctx, int width,
 			      int height, unsigned int framebuffer_id,
-			      float scale)
+			      float scale, bool has_alpha)
 {
   (void) ctx;
   (void) width;
   (void) height;
   (void) framebuffer_id;
   (void) scale;
+  (void) has_alpha;
   return nullptr;
 }
 #endif

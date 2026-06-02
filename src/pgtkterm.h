@@ -456,6 +456,21 @@ struct pgtk_output
      cost of frame-local GrDirectContexts.  */
   int gl_texture_width, gl_texture_height;
   int gl_render_width, gl_render_height;
+  bool gl_texture_has_alpha;
+  bool gl_texture_force_alpha;
+  bool gl_damage_valid;
+  bool gl_damage_full;
+  int gl_damage_x, gl_damage_y, gl_damage_width, gl_damage_height;
+  uintmax_t gl_queue_area_count, gl_queue_full_count;
+  uintmax_t gl_queue_area_pixels, gl_queue_full_pixels;
+  int gl_queue_last_x, gl_queue_last_y;
+  int gl_queue_last_width, gl_queue_last_height;
+  uintmax_t gl_draw_count, gl_draw_clip_pixels, gl_draw_full_clip_count;
+  int gl_draw_last_clip_x, gl_draw_last_clip_y;
+  int gl_draw_last_clip_width, gl_draw_last_clip_height;
+  uintmax_t gl_present_count, gl_present_pixels;
+  int gl_present_last_x, gl_present_last_y;
+  int gl_present_last_width, gl_present_last_height;
   unsigned int gl_resize_framebuffer;
   unsigned int gl_resize_texture;
   int gl_resize_texture_width, gl_resize_texture_height;
@@ -605,6 +620,61 @@ enum
 # define FRAME_GL_TEXTURE_HEIGHT(f) ((f)->output_data.pgtk->gl_texture_height)
 # define FRAME_GL_RENDER_WIDTH(f) ((f)->output_data.pgtk->gl_render_width)
 # define FRAME_GL_RENDER_HEIGHT(f) ((f)->output_data.pgtk->gl_render_height)
+# define FRAME_GL_TEXTURE_HAS_ALPHA(f) \
+    ((f)->output_data.pgtk->gl_texture_has_alpha)
+# define FRAME_GL_TEXTURE_FORCE_ALPHA(f) \
+    ((f)->output_data.pgtk->gl_texture_force_alpha)
+# define FRAME_GL_DAMAGE_VALID(f) \
+    ((f)->output_data.pgtk->gl_damage_valid)
+# define FRAME_GL_DAMAGE_FULL(f) \
+    ((f)->output_data.pgtk->gl_damage_full)
+# define FRAME_GL_DAMAGE_X(f) ((f)->output_data.pgtk->gl_damage_x)
+# define FRAME_GL_DAMAGE_Y(f) ((f)->output_data.pgtk->gl_damage_y)
+# define FRAME_GL_DAMAGE_WIDTH(f) \
+    ((f)->output_data.pgtk->gl_damage_width)
+# define FRAME_GL_DAMAGE_HEIGHT(f) \
+    ((f)->output_data.pgtk->gl_damage_height)
+# define FRAME_GL_QUEUE_AREA_COUNT(f) \
+    ((f)->output_data.pgtk->gl_queue_area_count)
+# define FRAME_GL_QUEUE_FULL_COUNT(f) \
+    ((f)->output_data.pgtk->gl_queue_full_count)
+# define FRAME_GL_QUEUE_AREA_PIXELS(f) \
+    ((f)->output_data.pgtk->gl_queue_area_pixels)
+# define FRAME_GL_QUEUE_FULL_PIXELS(f) \
+    ((f)->output_data.pgtk->gl_queue_full_pixels)
+# define FRAME_GL_QUEUE_LAST_X(f) \
+    ((f)->output_data.pgtk->gl_queue_last_x)
+# define FRAME_GL_QUEUE_LAST_Y(f) \
+    ((f)->output_data.pgtk->gl_queue_last_y)
+# define FRAME_GL_QUEUE_LAST_WIDTH(f) \
+    ((f)->output_data.pgtk->gl_queue_last_width)
+# define FRAME_GL_QUEUE_LAST_HEIGHT(f) \
+    ((f)->output_data.pgtk->gl_queue_last_height)
+# define FRAME_GL_DRAW_COUNT(f) ((f)->output_data.pgtk->gl_draw_count)
+# define FRAME_GL_DRAW_CLIP_PIXELS(f) \
+    ((f)->output_data.pgtk->gl_draw_clip_pixels)
+# define FRAME_GL_DRAW_FULL_CLIP_COUNT(f) \
+    ((f)->output_data.pgtk->gl_draw_full_clip_count)
+# define FRAME_GL_DRAW_LAST_CLIP_X(f) \
+    ((f)->output_data.pgtk->gl_draw_last_clip_x)
+# define FRAME_GL_DRAW_LAST_CLIP_Y(f) \
+    ((f)->output_data.pgtk->gl_draw_last_clip_y)
+# define FRAME_GL_DRAW_LAST_CLIP_WIDTH(f) \
+    ((f)->output_data.pgtk->gl_draw_last_clip_width)
+# define FRAME_GL_DRAW_LAST_CLIP_HEIGHT(f) \
+    ((f)->output_data.pgtk->gl_draw_last_clip_height)
+# define FRAME_GL_PRESENT_COUNT(f) \
+    ((f)->output_data.pgtk->gl_present_count)
+# define FRAME_GL_PRESENT_PIXELS(f) \
+    ((f)->output_data.pgtk->gl_present_pixels)
+# define FRAME_GL_PRESENT_LAST_X(f) \
+    ((f)->output_data.pgtk->gl_present_last_x)
+# define FRAME_GL_PRESENT_LAST_Y(f) \
+    ((f)->output_data.pgtk->gl_present_last_y)
+# define FRAME_GL_PRESENT_LAST_WIDTH(f) \
+    ((f)->output_data.pgtk->gl_present_last_width)
+# define FRAME_GL_PRESENT_LAST_HEIGHT(f) \
+    ((f)->output_data.pgtk->gl_present_last_height)
 # define FRAME_GL_RESIZE_FRAMEBUFFER(f) \
     ((f)->output_data.pgtk->gl_resize_framebuffer)
 # define FRAME_GL_RESIZE_TEXTURE(f) ((f)->output_data.pgtk->gl_resize_texture)

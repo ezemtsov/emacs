@@ -92,6 +92,9 @@ static bool pgtk_check_gl_error (const char *);
 static bool pgtk_ensure_resize_scratch_framebuffer (struct frame *,
 						    int, int);
 static void pgtk_cleanup_gl_context (struct frame *, bool);
+static void pgtk_gl_note_full_damage (struct frame *);
+static void pgtk_gl_note_damage (struct frame *, int, int, int, int);
+static void pgtk_gl_queue_draw (struct frame *);
 
 static void
 pgtk_destroy_skia_pre_bell_image (struct frame *f)
@@ -129,6 +132,7 @@ pgtk_draw_skia_pre_bell_image (struct frame *f)
   };
   emacs_skia_canvas_draw_image_rect (
     canvas, image, NULL, &dst, true, NULL);
+  pgtk_gl_note_full_damage (f);
   return true;
 }
 
@@ -175,6 +179,187 @@ pgtk_clear_primary_gl_size (struct frame *f)
   FRAME_GL_TEXTURE_HEIGHT (f) = 0;
   FRAME_GL_RENDER_WIDTH (f) = 0;
   FRAME_GL_RENDER_HEIGHT (f) = 0;
+  FRAME_GL_TEXTURE_HAS_ALPHA (f) = true;
+  FRAME_GL_DAMAGE_VALID (f) = false;
+  FRAME_GL_DAMAGE_FULL (f) = false;
+}
+
+static void
+pgtk_gl_note_full_damage (struct frame *f)
+{
+  FRAME_GL_DAMAGE_VALID (f) = true;
+  FRAME_GL_DAMAGE_FULL (f) = true;
+  FRAME_GL_DAMAGE_X (f) = 0;
+  FRAME_GL_DAMAGE_Y (f) = 0;
+  FRAME_GL_DAMAGE_WIDTH (f) = max (FRAME_PIXEL_WIDTH (f), 1);
+  FRAME_GL_DAMAGE_HEIGHT (f) = max (FRAME_PIXEL_HEIGHT (f), 1);
+}
+
+static void
+pgtk_gl_note_damage (struct frame *f, int x, int y, int width, int height)
+{
+  int frame_width = FRAME_PIXEL_WIDTH (f);
+  int frame_height = FRAME_PIXEL_HEIGHT (f);
+  int x2, y2;
+
+  if (FRAME_GL_DAMAGE_FULL (f) || width <= 0 || height <= 0
+      || frame_width <= 0 || frame_height <= 0)
+    return;
+
+  x2 = min (x + width, frame_width);
+  y2 = min (y + height, frame_height);
+  x = max (x, 0);
+  y = max (y, 0);
+
+  if (x2 <= x || y2 <= y)
+    return;
+
+  if (!FRAME_GL_DAMAGE_VALID (f))
+    {
+      FRAME_GL_DAMAGE_VALID (f) = true;
+      FRAME_GL_DAMAGE_X (f) = x;
+      FRAME_GL_DAMAGE_Y (f) = y;
+      FRAME_GL_DAMAGE_WIDTH (f) = x2 - x;
+      FRAME_GL_DAMAGE_HEIGHT (f) = y2 - y;
+      return;
+    }
+
+  int old_x2 = FRAME_GL_DAMAGE_X (f) + FRAME_GL_DAMAGE_WIDTH (f);
+  int old_y2 = FRAME_GL_DAMAGE_Y (f) + FRAME_GL_DAMAGE_HEIGHT (f);
+  int new_x = min (FRAME_GL_DAMAGE_X (f), x);
+  int new_y = min (FRAME_GL_DAMAGE_Y (f), y);
+  int new_x2 = max (old_x2, x2);
+  int new_y2 = max (old_y2, y2);
+
+  FRAME_GL_DAMAGE_X (f) = new_x;
+  FRAME_GL_DAMAGE_Y (f) = new_y;
+  FRAME_GL_DAMAGE_WIDTH (f) = new_x2 - new_x;
+  FRAME_GL_DAMAGE_HEIGHT (f) = new_y2 - new_y;
+}
+
+static void
+pgtk_gl_note_damage_bounds (struct frame *f, int left, int top,
+			    int right, int bottom)
+{
+  if (right >= left && bottom >= top)
+    pgtk_gl_note_damage (f, left, top, right - left + 1, bottom - top + 1);
+}
+
+static uintmax_t
+pgtk_gl_rect_pixels (int width, int height)
+{
+  return width > 0 && height > 0 ? (uintmax_t) width * height : 0;
+}
+
+static bool
+pgtk_gl_cairo_clip_rect (GtkWidget *widget, cairo_t *cr,
+			 int *x, int *y, int *width, int *height)
+{
+  double x1, y1, x2, y2;
+  GtkAllocation alloc;
+  int clip_x1, clip_y1, clip_x2, clip_y2;
+
+  cairo_clip_extents (cr, &x1, &y1, &x2, &y2);
+  gtk_widget_get_allocation (widget, &alloc);
+
+  clip_x1 = min (max ((int) floor (x1), 0), alloc.width);
+  clip_y1 = min (max ((int) floor (y1), 0), alloc.height);
+  clip_x2 = min (max ((int) ceil (x2), 0), alloc.width);
+  clip_y2 = min (max ((int) ceil (y2), 0), alloc.height);
+
+  *x = clip_x1;
+  *y = clip_y1;
+  *width = max (clip_x2 - clip_x1, 0);
+  *height = max (clip_y2 - clip_y1, 0);
+
+  return (*x == 0 && *y == 0
+	  && *width >= alloc.width && *height >= alloc.height);
+}
+
+static void
+pgtk_gl_clear_presentation_stats (struct frame *f)
+{
+  FRAME_GL_QUEUE_AREA_COUNT (f) = 0;
+  FRAME_GL_QUEUE_FULL_COUNT (f) = 0;
+  FRAME_GL_QUEUE_AREA_PIXELS (f) = 0;
+  FRAME_GL_QUEUE_FULL_PIXELS (f) = 0;
+  FRAME_GL_QUEUE_LAST_X (f) = 0;
+  FRAME_GL_QUEUE_LAST_Y (f) = 0;
+  FRAME_GL_QUEUE_LAST_WIDTH (f) = 0;
+  FRAME_GL_QUEUE_LAST_HEIGHT (f) = 0;
+  FRAME_GL_DRAW_COUNT (f) = 0;
+  FRAME_GL_DRAW_CLIP_PIXELS (f) = 0;
+  FRAME_GL_DRAW_FULL_CLIP_COUNT (f) = 0;
+  FRAME_GL_DRAW_LAST_CLIP_X (f) = 0;
+  FRAME_GL_DRAW_LAST_CLIP_Y (f) = 0;
+  FRAME_GL_DRAW_LAST_CLIP_WIDTH (f) = 0;
+  FRAME_GL_DRAW_LAST_CLIP_HEIGHT (f) = 0;
+  FRAME_GL_PRESENT_COUNT (f) = 0;
+  FRAME_GL_PRESENT_PIXELS (f) = 0;
+  FRAME_GL_PRESENT_LAST_X (f) = 0;
+  FRAME_GL_PRESENT_LAST_Y (f) = 0;
+  FRAME_GL_PRESENT_LAST_WIDTH (f) = 0;
+  FRAME_GL_PRESENT_LAST_HEIGHT (f) = 0;
+}
+
+static void
+pgtk_gl_note_draw_clip (struct frame *f, GtkWidget *widget, cairo_t *cr)
+{
+  int x, y, width, height;
+  bool full = pgtk_gl_cairo_clip_rect (widget, cr, &x, &y,
+				       &width, &height);
+
+  FRAME_GL_DRAW_COUNT (f)++;
+  FRAME_GL_DRAW_CLIP_PIXELS (f) += pgtk_gl_rect_pixels (width, height);
+  FRAME_GL_DRAW_LAST_CLIP_X (f) = x;
+  FRAME_GL_DRAW_LAST_CLIP_Y (f) = y;
+  FRAME_GL_DRAW_LAST_CLIP_WIDTH (f) = width;
+  FRAME_GL_DRAW_LAST_CLIP_HEIGHT (f) = height;
+
+  if (full)
+    FRAME_GL_DRAW_FULL_CLIP_COUNT (f)++;
+}
+
+static void
+pgtk_gl_queue_draw (struct frame *f)
+{
+  GtkWidget *drawing_area = FRAME_GL_DRAWING_AREA (f);
+
+  if (!drawing_area)
+    return;
+
+  if (FRAME_GL_DAMAGE_VALID (f) && !FRAME_GL_DAMAGE_FULL (f))
+    {
+      FRAME_GL_QUEUE_AREA_COUNT (f)++;
+      FRAME_GL_QUEUE_AREA_PIXELS (f)
+	+= pgtk_gl_rect_pixels (FRAME_GL_DAMAGE_WIDTH (f),
+				FRAME_GL_DAMAGE_HEIGHT (f));
+      FRAME_GL_QUEUE_LAST_X (f) = FRAME_GL_DAMAGE_X (f);
+      FRAME_GL_QUEUE_LAST_Y (f) = FRAME_GL_DAMAGE_Y (f);
+      FRAME_GL_QUEUE_LAST_WIDTH (f) = FRAME_GL_DAMAGE_WIDTH (f);
+      FRAME_GL_QUEUE_LAST_HEIGHT (f) = FRAME_GL_DAMAGE_HEIGHT (f);
+      gtk_widget_queue_draw_area (drawing_area,
+				  FRAME_GL_DAMAGE_X (f),
+				  FRAME_GL_DAMAGE_Y (f),
+				  FRAME_GL_DAMAGE_WIDTH (f),
+				  FRAME_GL_DAMAGE_HEIGHT (f));
+    }
+  else
+    {
+      int width = max (FRAME_PIXEL_WIDTH (f), 1);
+      int height = max (FRAME_PIXEL_HEIGHT (f), 1);
+
+      FRAME_GL_QUEUE_FULL_COUNT (f)++;
+      FRAME_GL_QUEUE_FULL_PIXELS (f) += pgtk_gl_rect_pixels (width, height);
+      FRAME_GL_QUEUE_LAST_X (f) = 0;
+      FRAME_GL_QUEUE_LAST_Y (f) = 0;
+      FRAME_GL_QUEUE_LAST_WIDTH (f) = width;
+      FRAME_GL_QUEUE_LAST_HEIGHT (f) = height;
+      gtk_widget_queue_draw (drawing_area);
+    }
+
+  FRAME_GL_DAMAGE_VALID (f) = false;
+  FRAME_GL_DAMAGE_FULL (f) = false;
 }
 
 static void
@@ -388,7 +573,8 @@ pgtk_gl_context_recreate_cb (gpointer user_data)
     {
       FRAME_GL_CONTEXT_RECREATE_AFTER (f) = 0;
       SET_FRAME_GARBAGED (f);
-      gtk_widget_queue_draw (FRAME_GL_DRAWING_AREA (f));
+      pgtk_gl_note_full_damage (f);
+      pgtk_gl_queue_draw (f);
     }
 
   return G_SOURCE_REMOVE;
@@ -1947,6 +2133,7 @@ fill_background_by_face (struct frame *f, struct face *face, int x,
       emacs_skia_paint_set_blend_mode (paint,
 				       EMACS_SKIA_BLEND_SRC_OVER);
       emacs_skia_canvas_restore (canvas);
+      pgtk_gl_note_damage (f, x, y, width, height);
       pgtk_end_skia_clip (f);
     }
   else
@@ -2053,6 +2240,7 @@ pgtk_draw_rectangle (struct frame *f, unsigned long color, int x,
   emacs_skia_rect_t rect
     = { x + 0.5f, y + 0.5f, x + width + 0.5f, y + height + 0.5f };
   emacs_skia_canvas_draw_rect (canvas, &rect, paint);
+  pgtk_gl_note_damage (f, x, y, width, height);
 
   emacs_skia_paint_set_stroke (paint, false);
   pgtk_end_skia_clip (f);
@@ -2722,6 +2910,7 @@ pgtk_draw_relief_rect (struct frame *f, int left_x, int top_y,
 				   corners);
 
 #ifdef USE_SKIA
+  pgtk_gl_note_damage_bounds (f, left_x, top_y, right_x, bottom_y);
   pgtk_end_skia_clip (f);
 #else
   pgtk_end_cr_clip (f);
@@ -3860,6 +4049,7 @@ pgtk_draw_glyph_string (struct glyph_string *s)
 
   /* Reset clipping.  */
 #ifdef USE_SKIA
+  pgtk_gl_note_damage (s->f, s->x, s->y, s->width, s->height);
 done:
   pgtk_end_skia_clip (s->f);
 #else
@@ -3964,6 +4154,7 @@ pgtk_draw_hollow_cursor (struct window *w, struct glyph_row *row)
       emacs_skia_rect_t rect
 	= { x + 0.5f, y + 0.5f, x + wd + 0.5f, y + h - 1 + 0.5f };
       emacs_skia_canvas_draw_rect (canvas, &rect, paint);
+      pgtk_gl_note_damage (f, x, y, wd, h);
 
       emacs_skia_paint_set_stroke (paint, false);
       pgtk_end_skia_clip (f);
@@ -4063,6 +4254,10 @@ pgtk_draw_bar_cursor (struct window *w, struct glyph_row *row,
 		      + row->height };
 	      emacs_skia_canvas_draw_rect (canvas, &rect,
 					   FRAME_SKIA_PAINT (f));
+	      pgtk_gl_note_damage (f, x,
+				   WINDOW_TO_FRAME_PIXEL_Y (w,
+							    w->phys_cursor.y),
+				   width, row->height);
 	    }
 	  else /* HBAR_CURSOR */
 	    {
@@ -4091,6 +4286,8 @@ pgtk_draw_bar_cursor (struct window *w, struct glyph_row *row,
 		= { x, y, x + w->phys_cursor_width - 1, y + width };
 	      emacs_skia_canvas_draw_rect (canvas, &rect,
 					   FRAME_SKIA_PAINT (f));
+	      pgtk_gl_note_damage (f, x, y,
+				   w->phys_cursor_width - 1, width);
 	    }
 
 	  pgtk_end_skia_clip (f);
@@ -4237,13 +4434,14 @@ pgtk_copy_bits_gl (struct frame *f, cairo_rectangle_t *src_rect,
   int dst_x0, dst_y0, dst_x1, dst_y1;
   int src_width, src_height;
   struct pgtk_fbo_bindings saved_fbo;
+  struct pgtk_gl_clear_state saved_gl_state;
   bool ok = true;
 
   if (!skia_surface || !FRAME_GL_FRAMEBUFFER (f))
     return false;
 
   if (!pgtk_skia_make_gl_context_current (f))
-    return true;
+    return false;
 
   emacs_skia_surface_flush (skia_surface);
 
@@ -4283,6 +4481,12 @@ pgtk_copy_bits_gl (struct frame *f, cairo_rectangle_t *src_rect,
       return false;
     }
 
+  /* Skia may leave GL scissor enabled for its last canvas clip; raw
+     framebuffer blits must copy the whole requested rectangle.  */
+  pgtk_save_gl_clear_state (&saved_gl_state);
+  glColorMask (GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glDisable (GL_SCISSOR_TEST);
+
   pgtk_clear_gl_errors ();
   glBindFramebuffer (GL_READ_FRAMEBUFFER, FRAME_GL_FRAMEBUFFER (f));
   glBindFramebuffer (GL_DRAW_FRAMEBUFFER,
@@ -4307,7 +4511,11 @@ pgtk_copy_bits_gl (struct frame *f, cairo_rectangle_t *src_rect,
       goto out;
     }
 
+  pgtk_gl_note_damage (f, (int) dst_rect->x, (int) dst_rect->y,
+		       (int) dst_rect->width, (int) dst_rect->height);
+
  out:
+  pgtk_restore_gl_clear_state (&saved_gl_state);
   pgtk_restore_fbo_bindings (f, &saved_fbo);
   return ok;
 }
@@ -4387,6 +4595,8 @@ pgtk_copy_bits (struct frame *f, cairo_rectangle_t *src_rect,
       emacs_skia_canvas_draw_image_rect (canvas, snapshot,
 					 NULL, &dst_sk,
 					 false, paint);
+      pgtk_gl_note_damage (f, (int) dst_rect->x, (int) dst_rect->y,
+			   (int) dst_rect->width, (int) dst_rect->height);
 
       pgtk_end_skia_clip (f);
       emacs_skia_image_destroy (snapshot);
@@ -4804,23 +5014,26 @@ pgtk_frame_up_to_date (struct frame *f)
   FRAME_MOUSE_UPDATE (f);
 
 #ifdef USE_SKIA
-  /* For Skia GL rendering, bypass the buffer_flipping_blocked check
-     since we don't use Cairo's double-buffering mechanism.  */
   if (FRAME_GL_DRAWING_AREA (f)
       && (!FRAME_GDK_GL_CONTEXT (f) || !FRAME_GL_TEXTURE (f)))
     {
-      gtk_widget_queue_draw (FRAME_GL_DRAWING_AREA (f));
+      pgtk_gl_queue_draw (f);
       unblock_input ();
       return;
     }
 
   if (FRAME_GDK_GL_CONTEXT (f) && FRAME_GL_TEXTURE (f))
     {
+      if (buffer_flipping_blocked_p ())
+	{
+	  unblock_input ();
+	  return;
+	}
+
       /* Queue a draw on the drawing area.  The draw callback makes
 	 the GL context current and submits the Skia surface immediately
 	 before handing the texture to GDK.  */
-      if (FRAME_GL_DRAWING_AREA (f))
-	gtk_widget_queue_draw (FRAME_GL_DRAWING_AREA (f));
+      pgtk_gl_queue_draw (f);
       unblock_input ();
       return;
     }
@@ -5180,6 +5393,7 @@ pgtk_draw_fringe_bitmap (struct window *w, struct glyph_row *row,
 	  emacs_skia_canvas_draw_image_rect (canvas, img, NULL, &dst,
 					     false, paint);
 	  emacs_skia_canvas_restore (canvas);
+	  pgtk_gl_note_damage (f, p->x, p->y, p->wd, p->h);
 	}
     }
 
@@ -5354,8 +5568,8 @@ recover_from_visible_bell (struct atimer *timer)
   pgtk_destroy_skia_pre_bell_image (f);
 
   /* Queue a draw to composite the restored content.  */
-  if (FRAME_GL_DRAWING_AREA (f))
-    gtk_widget_queue_draw (FRAME_GL_DRAWING_AREA (f));
+  pgtk_gl_note_full_damage (f);
+  pgtk_gl_queue_draw (f);
 
   unblock_input ();
 #else
@@ -5482,8 +5696,8 @@ pgtk_flash (struct frame *f)
   /* Flush the flash into the GL texture and queue a draw so the
      compositing callback displays it immediately.  */
   emacs_skia_surface_flush (FRAME_SKIA_SURFACE (f));
-  if (FRAME_GL_DRAWING_AREA (f))
-    gtk_widget_queue_draw (FRAME_GL_DRAWING_AREA (f));
+  pgtk_gl_note_full_damage (f);
+  pgtk_gl_queue_draw (f);
 
   delay = make_timespec (0, 50 * 1000 * 1000);
 
@@ -6577,16 +6791,17 @@ pgtk_buffer_flipping_unblocked_hook (struct frame *f)
   /* For Skia GL, queue a draw on the drawing area.  */
   if (FRAME_SKIA_SURFACE (f))
     {
-      /* Flush Skia first.  Do not queue another draw if the GL
-	 context cannot be made current; that feeds an EGL failure loop.  */
-      if (pgtk_skia_make_gl_context_current (f))
+      if (FRAME_GL_DAMAGE_VALID (f)
+	  /* Flush Skia first.  Do not queue another draw if the GL
+	     context cannot be made current; that feeds an EGL failure loop.  */
+	  && pgtk_skia_make_gl_context_current (f))
 	{
 	  emacs_skia_surface_flush (FRAME_SKIA_SURFACE (f));
-	  if (FRAME_GL_DRAWING_AREA (f))
-	    gtk_widget_queue_draw (FRAME_GL_DRAWING_AREA (f));
+	  pgtk_gl_queue_draw (f);
 	}
+      unblock_input ();
+      return;
     }
-  else
 #endif
     {
 #ifdef USE_CAIRO
@@ -9579,9 +9794,20 @@ pgtk_present_gl_texture (struct frame *f, GtkWidget *widget, cairo_t *cr,
 			 int width, int height)
 {
   GdkWindow *gdk_window = gtk_widget_get_window (widget);
+  int present_x, present_y, present_width, present_height;
 
   if (!gdk_window || !FRAME_GL_TEXTURE (f) || width <= 0 || height <= 0)
     return false;
+
+  pgtk_gl_cairo_clip_rect (widget, cr, &present_x, &present_y,
+			   &present_width, &present_height);
+  FRAME_GL_PRESENT_COUNT (f)++;
+  FRAME_GL_PRESENT_PIXELS (f) += pgtk_gl_rect_pixels (present_width,
+						      present_height);
+  FRAME_GL_PRESENT_LAST_X (f) = present_x;
+  FRAME_GL_PRESENT_LAST_Y (f) = present_y;
+  FRAME_GL_PRESENT_LAST_WIDTH (f) = present_width;
+  FRAME_GL_PRESENT_LAST_HEIGHT (f) = present_height;
 
   cairo_save (cr);
   gdk_cairo_draw_from_gl (cr, gdk_window, FRAME_GL_TEXTURE (f),
@@ -9621,6 +9847,8 @@ pgtk_gl_drawing_area_draw (GtkWidget *widget, cairo_t *cr,
 
   if (!gtk_widget_get_window (widget))
     return FALSE;
+
+  pgtk_gl_note_draw_clip (f, widget, cr);
 
   skia_surface = FRAME_SKIA_SURFACE (f);
 
@@ -9755,6 +9983,67 @@ pgtk_ensure_resize_scratch_framebuffer (struct frame *f, int width,
   return ok;
 }
 
+static bool
+pgtk_skia_frame_needs_texture_alpha (struct frame *f)
+{
+  return f->alpha_background < 1.0 || FRAME_GL_TEXTURE_FORCE_ALPHA (f);
+}
+
+static void
+pgtk_gl_texture_image_2d (int width, int height, bool has_alpha)
+{
+  glTexImage2D (GL_TEXTURE_2D, 0, has_alpha ? GL_RGBA8 : GL_RGB8,
+		width, height, 0, has_alpha ? GL_RGBA : GL_RGB,
+		GL_UNSIGNED_BYTE, NULL);
+}
+
+static bool
+pgtk_setup_gl_framebuffer_storage (struct frame *f, int width, int height,
+				   bool has_alpha)
+{
+  pgtk_gl_texture_image_2d (width, height, has_alpha);
+  if (pgtk_check_gl_error (has_alpha ? "glTexImage2D RGBA8"
+				     : "glTexImage2D RGB8"))
+    return false;
+
+  pgtk_configure_gl_texture_2d ();
+  FRAME_GL_TEXTURE_HAS_ALPHA (f) = has_alpha;
+  return true;
+}
+
+static bool
+pgtk_check_gl_framebuffer_complete (struct frame *f, int width, int height)
+{
+  GLenum status = glCheckFramebufferStatus (GL_FRAMEBUFFER);
+  if (status != GL_FRAMEBUFFER_COMPLETE)
+    {
+      const char *status_str;
+      switch (status)
+	{
+	case GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT:
+	  status_str = "INCOMPLETE_ATTACHMENT";
+	  break;
+	case GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT:
+	  status_str = "INCOMPLETE_MISSING_ATTACHMENT";
+	  break;
+	case GL_FRAMEBUFFER_UNSUPPORTED:
+	  status_str = "UNSUPPORTED";
+	  break;
+	default:
+	  status_str = "UNKNOWN";
+	  break;
+	}
+      fprintf (stderr,
+	       "Skia: Framebuffer incomplete for %s texture: %s (0x%x), "
+	       "size=%dx%d\n",
+	       FRAME_GL_TEXTURE_HAS_ALPHA (f) ? "RGBA8" : "RGB8",
+	       status_str, status, width, height);
+      return false;
+    }
+
+  return true;
+}
+
 static void
 pgtk_clear_gl_framebuffer_to_background (struct frame *f, int width,
 					 int height)
@@ -9872,7 +10161,9 @@ pgtk_setup_gl_framebuffer (struct frame *f, int width, int height,
   alloc_width = width;
   alloc_height = height;
   resize_storage = (alloc_width != FRAME_GL_TEXTURE_WIDTH (f)
-		    || alloc_height != FRAME_GL_TEXTURE_HEIGHT (f));
+		    || alloc_height != FRAME_GL_TEXTURE_HEIGHT (f)
+		    || FRAME_GL_TEXTURE_HAS_ALPHA (f)
+			 != pgtk_skia_frame_needs_texture_alpha (f));
 
   glGetIntegerv (GL_TEXTURE_BINDING_2D, &old_texture);
   glGetIntegerv (GL_RENDERBUFFER_BINDING, &old_renderbuffer);
@@ -9881,18 +10172,24 @@ pgtk_setup_gl_framebuffer (struct frame *f, int width, int height,
   /* Bind and configure the texture.  */
   glBindTexture (GL_TEXTURE_2D, FRAME_GL_TEXTURE (f));
   if (resize_storage)
-    glTexImage2D (GL_TEXTURE_2D, 0, GL_RGBA8, alloc_width,
-		  alloc_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-
-  /* Check for GL errors after texture allocation - this is where
-     out-of-memory errors would typically appear.  */
-  if (pgtk_check_gl_error ("glTexImage2D"))
     {
-      pgtk_clear_primary_gl_size (f);
-      goto out;
+      bool has_alpha = pgtk_skia_frame_needs_texture_alpha (f);
+      if (!pgtk_setup_gl_framebuffer_storage (f, alloc_width, alloc_height,
+					      has_alpha))
+	{
+	  if (has_alpha
+	      || !pgtk_setup_gl_framebuffer_storage (f, alloc_width,
+						    alloc_height, true))
+	    {
+	      pgtk_clear_primary_gl_size (f);
+	      goto out;
+	    }
+	  FRAME_GL_TEXTURE_FORCE_ALPHA (f) = true;
+	  fprintf (stderr,
+		   "Skia: Falling back to RGBA8 texture for frame %p\n",
+		   (void *) f);
+	}
     }
-
-  pgtk_configure_gl_texture_2d ();
 
   /* Create or resize the stencil renderbuffer.  Skia needs this for
      clip mask operations.  */
@@ -9910,38 +10207,32 @@ pgtk_setup_gl_framebuffer (struct frame *f, int width, int height,
       goto out;
     }
 
-  /* Bind the framebuffer and attach the texture and stencil.  */
   glBindFramebuffer (GL_FRAMEBUFFER, FRAME_GL_FRAMEBUFFER (f));
   glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
 			  GL_TEXTURE_2D, FRAME_GL_TEXTURE (f), 0);
   glFramebufferRenderbuffer (GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
 			     GL_RENDERBUFFER, FRAME_GL_STENCIL (f));
-
-  GLenum status = glCheckFramebufferStatus (GL_FRAMEBUFFER);
-  if (status != GL_FRAMEBUFFER_COMPLETE)
+  if (!pgtk_check_gl_framebuffer_complete (f, width, height))
     {
-      const char *status_str;
-      switch (status)
+      if (FRAME_GL_TEXTURE_HAS_ALPHA (f)
+	  || !pgtk_setup_gl_framebuffer_storage (f, alloc_width,
+						alloc_height, true))
 	{
-	case GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT:
-	  status_str = "INCOMPLETE_ATTACHMENT";
-	  break;
-	case GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT:
-	  status_str = "INCOMPLETE_MISSING_ATTACHMENT";
-	  break;
-	case GL_FRAMEBUFFER_UNSUPPORTED:
-	  status_str = "UNSUPPORTED";
-	  break;
-	default:
-	  status_str = "UNKNOWN";
-	  break;
+	  pgtk_clear_primary_gl_size (f);
+	  goto out;
+	}
+
+      FRAME_GL_TEXTURE_FORCE_ALPHA (f) = true;
+      glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			      GL_TEXTURE_2D, FRAME_GL_TEXTURE (f), 0);
+      if (!pgtk_check_gl_framebuffer_complete (f, width, height))
+	{
+	  pgtk_clear_primary_gl_size (f);
+	  goto out;
 	}
       fprintf (stderr,
-	       "Skia: Framebuffer incomplete: %s (0x%x), "
-	       "size=%dx%d\n",
-	       status_str, status, width, height);
-      pgtk_clear_primary_gl_size (f);
-      goto out;
+	       "Skia: Falling back to RGBA8 texture for frame %p\n",
+	       (void *) f);
     }
 
   /* Clear the active render target to the frame background so a draw
@@ -9949,6 +10240,7 @@ pgtk_setup_gl_framebuffer (struct frame *f, int width, int height,
      deterministic pixels.  The texture may be overallocated, so
      scissor the clear to the Skia surface dimensions.  */
   pgtk_clear_gl_framebuffer_to_background (f, width, height);
+  pgtk_gl_note_full_damage (f);
   if (flush_clear)
     glFlush ();
 
@@ -10114,7 +10406,25 @@ pgtk_create_skia_gl_surface (struct frame *f, int width, int height,
     = emacs_skia_surface_create_gl (FRAME_SKIA_GL_CONTEXT (f),
 				    width, height,
 				    FRAME_GL_FRAMEBUFFER (f),
-				    (float) pgtk_gl_scale (f));
+				    (float) pgtk_gl_scale (f),
+				    FRAME_GL_TEXTURE_HAS_ALPHA (f));
+  if (!FRAME_SKIA_SURFACE (f)
+      && !FRAME_GL_TEXTURE_HAS_ALPHA (f))
+    {
+      FRAME_GL_TEXTURE_FORCE_ALPHA (f) = true;
+      if (pgtk_setup_gl_framebuffer (f, width, height, true))
+	{
+	  fprintf (stderr,
+		   "Skia: Falling back to RGBA8 surface for frame %p\n",
+		   (void *) f);
+	  FRAME_SKIA_SURFACE (f)
+	    = emacs_skia_surface_create_gl (FRAME_SKIA_GL_CONTEXT (f),
+					    width, height,
+					    FRAME_GL_FRAMEBUFFER (f),
+					    (float) pgtk_gl_scale (f),
+					    FRAME_GL_TEXTURE_HAS_ALPHA (f));
+	}
+    }
   if (FRAME_SKIA_SURFACE (f))
     return;
 
@@ -10143,12 +10453,20 @@ pgtk_prepare_skia_gl_surface (struct frame *f, int width, int height,
 
   int render_width = FRAME_GL_RENDER_WIDTH (f);
   int render_height = FRAME_GL_RENDER_HEIGHT (f);
+  bool alpha_mismatch
+    = FRAME_GL_TEXTURE_HAS_ALPHA (f) != pgtk_skia_frame_needs_texture_alpha (f);
 
   if (render_width != width || render_height != height)
     {
       pgtk_resize_fbo_preserve_content (f, render_width,
 					render_height, width, height);
       pgtk_destroy_skia_surface (f);
+    }
+  else if (alpha_mismatch)
+    {
+      pgtk_skia_destroy_surface_only (f);
+      if (!pgtk_setup_gl_framebuffer (f, width, height, true))
+	return false;
     }
 
   if (!FRAME_SKIA_SURFACE (f) && FRAME_GL_FRAMEBUFFER (f))
@@ -10174,7 +10492,9 @@ pgtk_begin_skia_clip (struct frame *f)
       int cur_w = FRAME_GL_RENDER_WIDTH (f);
       int cur_h = FRAME_GL_RENDER_HEIGHT (f);
 
-      if (cur_w != desired_w || cur_h != desired_h)
+      if (cur_w != desired_w || cur_h != desired_h
+	  || FRAME_GL_TEXTURE_HAS_ALPHA (f)
+	       != pgtk_skia_frame_needs_texture_alpha (f))
 	{
 	  pgtk_skia_destroy_surface_only (f);
 	  canvas = NULL;
@@ -10380,6 +10700,7 @@ pgtk_skia_fill_rectangle (struct frame *f, unsigned long color, int x,
 
   emacs_skia_rect_t rect = { x, y, x + width, y + height };
   emacs_skia_canvas_draw_rect (canvas, &rect, FRAME_SKIA_PAINT (f));
+  pgtk_gl_note_damage (f, x, y, width, height);
 
   pgtk_end_skia_clip (f);
 }
@@ -10436,6 +10757,90 @@ If FRAME is nil, use the selected frame.  */)
   if (FRAME_GDK_GL_CONTEXT (f) && FRAME_SKIA_GL_CONTEXT (f))
     return Qt;
   return Qnil;
+}
+
+DEFUN ("pgtk-skia-gl-texture-alpha-size", Fpgtk_skia_gl_texture_alpha_size,
+       Spgtk_skia_gl_texture_alpha_size, 0, 1, 0,
+       doc: /* Return selected FRAME's Skia GL texture alpha bit size.
+If FRAME is nil, use the selected frame.  Return nil if no Skia GL
+texture is available.  */)
+(Lisp_Object frame)
+{
+  struct frame *f = decode_window_system_frame (frame);
+  GLint old_texture = 0;
+  GLint alpha_size = 0;
+  bool ok = false;
+
+  if (!FRAME_GDK_GL_CONTEXT (f) || !FRAME_GL_TEXTURE (f))
+    return Qnil;
+
+  block_input ();
+  if (pgtk_frame_gl_context_make_current (f))
+    {
+      glGetIntegerv (GL_TEXTURE_BINDING_2D, &old_texture);
+      glBindTexture (GL_TEXTURE_2D, FRAME_GL_TEXTURE (f));
+      glGetTexLevelParameteriv (GL_TEXTURE_2D, 0, GL_TEXTURE_ALPHA_SIZE,
+				&alpha_size);
+      glBindTexture (GL_TEXTURE_2D, old_texture);
+      ok = !pgtk_check_gl_error ("pgtk-skia-gl-texture-alpha-size");
+    }
+  unblock_input ();
+
+  return ok ? make_fixnum (alpha_size) : Qnil;
+}
+
+static Lisp_Object
+pgtk_gl_stat_cons (const char *name, Lisp_Object value, Lisp_Object stats)
+{
+  return Fcons (Fcons (intern_c_string (name), value), stats);
+}
+
+DEFUN ("pgtk-skia-gl-presentation-stats",
+       Fpgtk_skia_gl_presentation_stats,
+       Spgtk_skia_gl_presentation_stats, 0, 2, 0,
+       doc: /* Return Skia GL presentation counters for FRAME.
+If FRAME is nil, use the selected frame.  If RESET is non-nil, reset
+the counters after reading them.  */)
+(Lisp_Object frame, Lisp_Object reset)
+{
+  struct frame *f = decode_window_system_frame (frame);
+  Lisp_Object stats = Qnil;
+
+#define PUSH_STAT(name, value) \
+  stats = pgtk_gl_stat_cons (name, value, stats)
+
+  PUSH_STAT ("queue-area-count", make_uint (FRAME_GL_QUEUE_AREA_COUNT (f)));
+  PUSH_STAT ("queue-full-count", make_uint (FRAME_GL_QUEUE_FULL_COUNT (f)));
+  PUSH_STAT ("queue-area-pixels", make_uint (FRAME_GL_QUEUE_AREA_PIXELS (f)));
+  PUSH_STAT ("queue-full-pixels", make_uint (FRAME_GL_QUEUE_FULL_PIXELS (f)));
+  PUSH_STAT ("queue-last-rect",
+	     list4i (FRAME_GL_QUEUE_LAST_X (f),
+		     FRAME_GL_QUEUE_LAST_Y (f),
+		     FRAME_GL_QUEUE_LAST_WIDTH (f),
+		     FRAME_GL_QUEUE_LAST_HEIGHT (f)));
+  PUSH_STAT ("draw-count", make_uint (FRAME_GL_DRAW_COUNT (f)));
+  PUSH_STAT ("draw-clip-pixels", make_uint (FRAME_GL_DRAW_CLIP_PIXELS (f)));
+  PUSH_STAT ("draw-full-clip-count",
+	     make_uint (FRAME_GL_DRAW_FULL_CLIP_COUNT (f)));
+  PUSH_STAT ("draw-last-clip",
+	     list4i (FRAME_GL_DRAW_LAST_CLIP_X (f),
+		     FRAME_GL_DRAW_LAST_CLIP_Y (f),
+		     FRAME_GL_DRAW_LAST_CLIP_WIDTH (f),
+		     FRAME_GL_DRAW_LAST_CLIP_HEIGHT (f)));
+  PUSH_STAT ("present-count", make_uint (FRAME_GL_PRESENT_COUNT (f)));
+  PUSH_STAT ("present-pixels", make_uint (FRAME_GL_PRESENT_PIXELS (f)));
+  PUSH_STAT ("present-last-rect",
+	     list4i (FRAME_GL_PRESENT_LAST_X (f),
+		     FRAME_GL_PRESENT_LAST_Y (f),
+		     FRAME_GL_PRESENT_LAST_WIDTH (f),
+		     FRAME_GL_PRESENT_LAST_HEIGHT (f)));
+
+#undef PUSH_STAT
+
+  stats = Fnreverse (stats);
+  if (!NILP (reset))
+    pgtk_gl_clear_presentation_stats (f);
+  return stats;
 }
 
 #endif
@@ -10530,6 +10935,8 @@ If set to a non-float value, there will be no wait at all.  */);
 
 #ifdef USE_SKIA
   defsubr (&Spgtk_skia_gl_enabled_p);
+  defsubr (&Spgtk_skia_gl_texture_alpha_size);
+  defsubr (&Spgtk_skia_gl_presentation_stats);
 #endif
 
   /* Tell Emacs about this window system.  */
