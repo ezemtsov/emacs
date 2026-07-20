@@ -928,10 +928,8 @@ DEFUN ("x-export-frames", Fx_export_frames, Sx_export_frames, 0, 2, 0,
   frames = Fnreverse (tmp);
 
 #ifdef USE_SKIA
-  /* Skia export supports pdf, svg, and png.  */
-  if (NILP (type) || EQ (type, Qpdf) || EQ (type, Qsvg) || EQ (type, Qpng))
-    return pgtk_skia_export_frames (frames, type);
-  error ("Skia export supports pdf, svg, and png types");
+  /* pgtk_skia_export_frames validates TYPE itself.  */
+  return pgtk_skia_export_frames (frames, type);
 #else /* USE_CAIRO */
 #ifdef CAIRO_HAS_PDF_SURFACE
   if (NILP (type) || EQ (type, Qpdf))
@@ -3565,33 +3563,24 @@ position (0, 0) of the selected frame's terminal. */)
 }
 
 
-#ifdef USE_CAIRO
 DEFUN ("pgtk-page-setup-dialog", Fpgtk_page_setup_dialog,
        Spgtk_page_setup_dialog, 0, 0, 0,
        doc: /* Pop up a page setup dialog.
-The current page setup can be obtained using `x-get-page-setup'.  */)
+The current page setup can be obtained using `x-get-page-setup'.
+This requires a Cairo build; in Skia builds it signals an error.  */)
   (void)
 {
+#ifdef USE_CAIRO
   block_input ();
   xg_page_setup_dialog ();
   unblock_input ();
 
   return Qnil;
-}
-#elif defined USE_SKIA
-DEFUN ("pgtk-page-setup-dialog", Fpgtk_page_setup_dialog,
-       Spgtk_page_setup_dialog, 0, 0, 0,
-       doc: /* Pop up a page setup dialog.
-The current page setup can be obtained using `x-get-page-setup'.
-Note: Print dialogs are not available when Emacs is built with Skia.  */)
-  (void)
-{
+#else
   error ("Print dialogs are not available in Skia builds; rebuild with Cairo for printing support");
-  return Qnil;
-}
 #endif
+}
 
-#ifdef USE_CAIRO
 DEFUN ("pgtk-get-page-setup", Fpgtk_get_page_setup,
        Spgtk_get_page_setup, 0, 0, 0,
        doc: /* Return the value of the current page setup.
@@ -3610,9 +3599,12 @@ right-margin values if the page orientation is `portrait' or
 and bottom-margin values.  Likewise, the paper height is the sum of
 height, top-margin, and bottom-margin values if the page orientation
 is `portrait' or `reverse-portrait'.  Otherwise, it is the sum of
-height, left-margin, and right-margin values.  */)
+height, left-margin, and right-margin values.
+
+This requires a Cairo build; in Skia builds it signals an error.  */)
   (void)
 {
+#ifdef USE_CAIRO
   Lisp_Object result;
 
   block_input ();
@@ -3620,27 +3612,21 @@ height, left-margin, and right-margin values.  */)
   unblock_input ();
 
   return result;
-}
-#elif defined USE_SKIA
-DEFUN ("pgtk-get-page-setup", Fpgtk_get_page_setup,
-       Spgtk_get_page_setup, 0, 0, 0,
-       doc: /* Return the value of the current page setup.
-Note: Print dialogs are not available when Emacs is built with Skia.  */)
-  (void)
-{
+#else
   error ("Print dialogs are not available in Skia builds; rebuild with Cairo for printing support");
-  return Qnil;
-}
 #endif
+}
 
-#ifdef USE_CAIRO
 DEFUN ("pgtk-print-frames-dialog", Fpgtk_print_frames_dialog, Spgtk_print_frames_dialog, 0, 1, "",
        doc: /* Pop up a print dialog to print the current contents of FRAMES.
 FRAMES should be nil (the selected frame), a frame, or a list of
 frames (each of which corresponds to one page).  Each frame should be
-visible.  */)
+visible.
+
+This requires a Cairo build; in Skia builds it signals an error.  */)
   (Lisp_Object frames)
 {
+#ifdef USE_CAIRO
   Lisp_Object rest, tmp;
 
   if (!CONSP (frames))
@@ -3667,18 +3653,10 @@ visible.  */)
   unblock_input ();
 
   return Qnil;
-}
-#elif defined USE_SKIA
-DEFUN ("pgtk-print-frames-dialog", Fpgtk_print_frames_dialog, Spgtk_print_frames_dialog, 0, 1, "",
-       doc: /* Pop up a print dialog to print the current contents of FRAMES.
-Note: Print dialogs are not available when Emacs is built with Skia.  */)
-  (Lisp_Object frames)
-{
-  (void) frames;
+#else
   error ("Print dialogs are not available in Skia builds; rebuild with Cairo for printing support");
-  return Qnil;
-}
 #endif
+}
 
 static void
 clean_up_dialog (void)
@@ -3923,11 +3901,9 @@ syms_of_pgtkfns (void)
   defsubr (&Sx_hide_tip);
 
   defsubr (&Sx_export_frames);
-#if defined USE_CAIRO || defined USE_SKIA
   defsubr (&Spgtk_page_setup_dialog);
   defsubr (&Spgtk_get_page_setup);
   defsubr (&Spgtk_print_frames_dialog);
-#endif
   defsubr (&Spgtk_backend_display_class);
 
   defsubr (&Spgtk_set_monitor_scale_factor);

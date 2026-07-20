@@ -38,7 +38,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 typedef XColor Emacs_Color;
 typedef Cursor Emacs_Cursor;
 #define No_Cursor (None)
-#if !defined (USE_CAIRO) && !defined (USE_SKIA)
+#ifndef USE_CAIRO
 typedef Pixmap Emacs_Pixmap;
 #endif
 typedef XRectangle Emacs_Rectangle;
@@ -113,10 +113,10 @@ xstrcasecmp (char const *a, char const *b)
 #ifdef HAVE_X_WINDOWS
 #include <X11/Xresource.h> /* for XrmDatabase */
 typedef struct x_display_info Display_Info;
-#if !defined (USE_CAIRO) && !defined (USE_SKIA)
+#ifndef USE_CAIRO
 typedef XImage *Emacs_Pix_Container;
 typedef XImage *Emacs_Pix_Context;
-#endif	/* !USE_CAIRO && !USE_SKIA */
+#endif	/* !USE_CAIRO */
 #define NativeRectangle XRectangle
 #endif
 
@@ -3189,8 +3189,9 @@ struct redisplay_interface
 
 #ifdef HAVE_WINDOW_SYSTEM
 
-# if (defined HAVE_X_WINDOWS || defined USE_CAIRO || defined USE_SKIA \
-     || defined HAVE_HAIKU || defined HAVE_NS || defined HAVE_ANDROID)
+# if (defined USE_CAIRO || defined USE_SKIA || defined HAVE_XRENDER	\
+      || defined HAVE_NS || defined HAVE_NTGUI || defined HAVE_HAIKU	\
+      || defined HAVE_ANDROID)
 #  define HAVE_NATIVE_TRANSFORMS
 # endif
 

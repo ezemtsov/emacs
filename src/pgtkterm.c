@@ -184,6 +184,23 @@ pgtk_clear_primary_gl_size (struct frame *f)
   FRAME_GL_DAMAGE_FULL (f) = false;
 }
 
+/* Release the committed (pre-context-loss) frame texture.  With
+   HAVE_CONTEXT true a GL context in the drawing area's share group is
+   current and the texture object is deleted; otherwise the share
+   group itself is going away and dropping the name suffices.  */
+static void
+pgtk_gl_release_committed_texture (struct frame *f, bool have_context)
+{
+  if (!FRAME_GL_COMMITTED_TEXTURE (f))
+    return;
+
+  if (have_context)
+    glDeleteTextures (1, &FRAME_GL_COMMITTED_TEXTURE (f));
+  FRAME_GL_COMMITTED_TEXTURE (f) = 0;
+  FRAME_GL_COMMITTED_WIDTH (f) = 0;
+  FRAME_GL_COMMITTED_HEIGHT (f) = 0;
+}
+
 static void
 pgtk_gl_note_full_damage (struct frame *f)
 {
@@ -395,7 +412,7 @@ pgtk_frame_has_live_gl_refs (struct frame *f)
 
 static void
 pgtk_skia_surface_device_size (struct frame *f, int *width,
-			       int *height, int *scale)
+			       int *height)
 {
   int logical_width = FRAME_SKIA_SURFACE_DESIRED_WIDTH (f);
   int logical_height = FRAME_SKIA_SURFACE_DESIRED_HEIGHT (f);
@@ -408,8 +425,6 @@ pgtk_skia_surface_device_size (struct frame *f, int *width,
 
   *width = logical_width * frame_scale;
   *height = logical_height * frame_scale;
-  if (scale)
-    *scale = frame_scale;
 }
 
 static void
@@ -482,6 +497,24 @@ pgtk_abandon_gl_context (struct frame *f)
 
   pgtk_destroy_skia_paint (f);
 
+  /* Keep the last rendered frame presentable while the context is
+     rebuilt: texture names are shared with the drawing area's paint
+     context, so the object outlives our render context and
+     gdk_cairo_draw_from_gl can keep compositing it.  If an earlier
+     loss already left a committed frame (the replacement context died
+     before rendering anything), prefer that one — it has real
+     content.  */
+  if (!FRAME_GL_COMMITTED_TEXTURE (f)
+      && FRAME_GL_TEXTURE (f)
+      && FRAME_GL_RENDER_WIDTH (f) > 0
+      && FRAME_GL_RENDER_HEIGHT (f) > 0)
+    {
+      FRAME_GL_COMMITTED_TEXTURE (f) = FRAME_GL_TEXTURE (f);
+      FRAME_GL_COMMITTED_WIDTH (f) = FRAME_GL_RENDER_WIDTH (f);
+      FRAME_GL_COMMITTED_HEIGHT (f) = FRAME_GL_RENDER_HEIGHT (f);
+      FRAME_GL_TEXTURE (f) = 0;
+    }
+
   pgtk_clear_primary_gl_refs (f);
   pgtk_clear_resize_scratch_refs (f);
 
@@ -493,14 +526,25 @@ pgtk_abandon_gl_context (struct frame *f)
 
   FRAME_SKIA_GL_STATE_DIRTY (f) = true;
   FRAME_SKIA_GL_CONTEXT_LOST (f) = true;
-  FRAME_GL_CONTEXT_RECREATE_AFTER (f) = g_get_monotonic_time () + 1000000;
   FRAME_GL_SURFACE_CREATION_FAILURES (f) = 0;
+
+  /* Recreate on the next main-loop iteration for an isolated loss —
+     the transient condition that broke the context (typically GDK
+     mid-reconfigure) needs the main loop to run, not a fixed wait.
+     Back off for a second only when losses repeat, to avoid a tight
+     EGL failure loop.  */
+  gint64 now = g_get_monotonic_time ();
+  bool repeated = (FRAME_GL_LAST_ABANDON_TIME (f)
+		   && now - FRAME_GL_LAST_ABANDON_TIME (f) < 10000000);
+  FRAME_GL_LAST_ABANDON_TIME (f) = now;
+  guint delay_ms = repeated ? 1000 : 0;
+  FRAME_GL_CONTEXT_RECREATE_AFTER (f) = now + (gint64) delay_ms * 1000;
 
   SET_FRAME_GARBAGED (f);
   if (FRAME_GL_DRAWING_AREA (f)
       && !FRAME_GL_CONTEXT_RECREATE_SOURCE (f))
     FRAME_GL_CONTEXT_RECREATE_SOURCE (f)
-      = g_timeout_add (1000, pgtk_gl_context_recreate_cb, f);
+      = g_timeout_add (delay_ms, pgtk_gl_context_recreate_cb, f);
 }
 
 static bool
@@ -627,17 +671,19 @@ pgtk_frame_gl_context_make_current (struct frame *f)
 #ifdef GDK_WINDOWING_WAYLAND
   GdkDisplay *dpy = gtk_widget_get_display (FRAME_GTK_WIDGET (f));
   bool wayland = GDK_IS_WAYLAND_DISPLAY (dpy);
+
+  /* GDK can believe CTX is current while no EGL context is actually
+     bound (its cached current context goes stale around its own
+     paint-context switches).  That mismatch is recoverable: discard
+     the cached state and force a real rebind below instead of
+     treating it as a context loss.  */
+  if (wayland && current == ctx
+      && eglGetCurrentContext () == EGL_NO_CONTEXT)
+    current = NULL;
 #endif
 
   if (current == ctx)
     {
-#ifdef GDK_WINDOWING_WAYLAND
-      if (wayland && eglGetCurrentContext () == EGL_NO_CONTEXT)
-	{
-	  pgtk_note_gl_make_current_failure (f);
-	  return false;
-	}
-#endif
       pgtk_note_gl_make_current_success (f);
       return true;
     }
@@ -762,8 +808,9 @@ pgtk_restore_gl_clear_state (const struct pgtk_gl_clear_state *saved)
 static inline emacs_skia_color_t
 pgtk_color_to_skia_alpha (unsigned long color, uint8_t alpha)
 {
-  return EMACS_SKIA_COLOR (alpha, (color >> 16) & 0xff,
-			   (color >> 8) & 0xff, color & 0xff);
+  return EMACS_SKIA_COLOR (alpha, RED_FROM_ULONG (color),
+			   GREEN_FROM_ULONG (color),
+			   BLUE_FROM_ULONG (color));
 }
 #endif
 
@@ -2102,17 +2149,13 @@ fill_background_by_face (struct frame *f, struct face *face, int x,
       if (!canvas)
 	return;
       emacs_skia_paint_t *paint = FRAME_SKIA_PAINT (f);
-      uint8_t alpha = (uint8_t) (f->alpha_background * 255);
 
       emacs_skia_rect_t clip = { x, y, x + width, y + height };
       emacs_skia_canvas_save (canvas);
       emacs_skia_canvas_clip_rect (canvas, &clip);
 
       /* Draw background color.  */
-      emacs_skia_paint_set_color (
-	paint, pgtk_color_to_skia_alpha (face->background, alpha));
-      emacs_skia_paint_set_blend_mode (paint, EMACS_SKIA_BLEND_SRC);
-      emacs_skia_paint_set_stroke (paint, false);
+      pgtk_skia_set_paint_color (f, face->background, true);
       emacs_skia_canvas_draw_rect (canvas, &clip, paint);
 
       /* Draw stipple pattern with foreground color.  */
@@ -2122,9 +2165,7 @@ fill_background_by_face (struct frame *f, struct face *face, int x,
 	    .skia_image;
       if (stipple_image)
 	{
-	  emacs_skia_paint_set_color (
-	    paint,
-	    pgtk_color_to_skia_alpha (face->foreground, alpha));
+	  pgtk_skia_set_paint_color (f, face->foreground, true);
 	  emacs_skia_paint_set_image_shader (paint, stipple_image);
 	  emacs_skia_canvas_draw_rect (canvas, &clip, paint);
 	  emacs_skia_paint_set_image_shader (paint, NULL);
@@ -2240,7 +2281,9 @@ pgtk_draw_rectangle (struct frame *f, unsigned long color, int x,
   emacs_skia_rect_t rect
     = { x + 0.5f, y + 0.5f, x + width + 0.5f, y + height + 0.5f };
   emacs_skia_canvas_draw_rect (canvas, &rect, paint);
-  pgtk_gl_note_damage (f, x, y, width, height);
+  /* The 1px stroke is centered on the +0.5 rect edges, so it extends
+     one pixel past WIDTH/HEIGHT on the right and bottom.  */
+  pgtk_gl_note_damage (f, x, y, width + 1, height + 1);
 
   emacs_skia_paint_set_stroke (paint, false);
   pgtk_end_skia_clip (f);
@@ -4138,27 +4181,15 @@ pgtk_draw_hollow_cursor (struct window *w, struct glyph_row *row)
 	wd -= 1;
     }
 
+  /* Set clipping, draw the rectangle, and reset clipping again.  */
 #ifdef USE_SKIA
-  /* Use Skia directly with Skia clipping.  */
   emacs_skia_canvas_t *canvas = pgtk_begin_skia_clip (f);
-  if (canvas)
-    {
-      pgtk_skia_clip_to_row (w, row, TEXT_AREA, canvas);
-      pgtk_skia_set_paint_color (f, FRAME_X_OUTPUT (f)->cursor_color,
-				 false);
-
-      emacs_skia_paint_t *paint = FRAME_SKIA_PAINT (f);
-      emacs_skia_paint_set_stroke (paint, true);
-      emacs_skia_paint_set_stroke_width (paint, 1.0f);
-
-      emacs_skia_rect_t rect
-	= { x + 0.5f, y + 0.5f, x + wd + 0.5f, y + h - 1 + 0.5f };
-      emacs_skia_canvas_draw_rect (canvas, &rect, paint);
-      pgtk_gl_note_damage (f, x, y, wd, h);
-
-      emacs_skia_paint_set_stroke (paint, false);
-      pgtk_end_skia_clip (f);
-    }
+  if (!canvas)
+    return;
+  pgtk_skia_clip_to_row (w, row, TEXT_AREA, canvas);
+  pgtk_draw_rectangle (f, FRAME_X_OUTPUT (f)->cursor_color, x, y, wd,
+		       h - 1, false);
+  pgtk_end_skia_clip (f);
 #else
   /* The foreground of cursor_gc is typically the same as the normal
      background color, which can cause the cursor box to be invisible.
@@ -4166,7 +4197,6 @@ pgtk_draw_hollow_cursor (struct window *w, struct glyph_row *row)
   cairo_t *cr = pgtk_begin_cr_clip (f);
   pgtk_set_cr_source_with_color (f, FRAME_X_OUTPUT (f)->cursor_color,
 				 false);
-  /* Set clipping, draw the rectangle, and reset clipping again.  */
   pgtk_clip_to_row (w, row, TEXT_AREA, cr);
   pgtk_draw_rectangle (f, FRAME_X_OUTPUT (f)->cursor_color, x, y, wd,
 		       h - 1, false);
@@ -4225,77 +4255,14 @@ pgtk_draw_bar_cursor (struct window *w, struct glyph_row *row,
 
 #ifdef USE_SKIA
       emacs_skia_canvas_t *canvas = pgtk_begin_skia_clip (f);
-      if (canvas)
-	{
-	  pgtk_skia_clip_to_row (w, row, TEXT_AREA, canvas);
-	  pgtk_skia_set_paint_color (f, color, false);
-
-	  if (kind == BAR_CURSOR)
-	    {
-	      int x
-		= WINDOW_TEXT_TO_FRAME_PIXEL_X (w, w->phys_cursor.x);
-
-	      if (width < 0)
-		width = FRAME_CURSOR_WIDTH (f);
-	      width = min (cursor_glyph->pixel_width, width);
-
-	      w->phys_cursor_width = width;
-
-	      /* If the character under cursor is R2L, draw the bar
-		 cursor on the right of its glyph, rather than on the
-		 left.  */
-	      if ((cursor_glyph->resolved_level & 1) != 0)
-		x += cursor_glyph->pixel_width - width;
-
-	      emacs_skia_rect_t rect
-		= { x, WINDOW_TO_FRAME_PIXEL_Y (w, w->phys_cursor.y),
-		    x + width,
-		    WINDOW_TO_FRAME_PIXEL_Y (w, w->phys_cursor.y)
-		      + row->height };
-	      emacs_skia_canvas_draw_rect (canvas, &rect,
-					   FRAME_SKIA_PAINT (f));
-	      pgtk_gl_note_damage (f, x,
-				   WINDOW_TO_FRAME_PIXEL_Y (w,
-							    w->phys_cursor.y),
-				   width, row->height);
-	    }
-	  else /* HBAR_CURSOR */
-	    {
-	      int dummy_x, dummy_y, dummy_h;
-	      int x
-		= WINDOW_TEXT_TO_FRAME_PIXEL_X (w, w->phys_cursor.x);
-
-	      if (width < 0)
-		width = row->height;
-
-	      width = min (row->height, width);
-
-	      get_phys_cursor_geometry (w, row, cursor_glyph,
-					&dummy_x, &dummy_y, &dummy_h);
-
-	      if ((cursor_glyph->resolved_level & 1) != 0
-		  && cursor_glyph->pixel_width
-		       > w->phys_cursor_width - 1)
-		x += cursor_glyph->pixel_width - w->phys_cursor_width
-		     + 1;
-
-	      int y = WINDOW_TO_FRAME_PIXEL_Y (w, w->phys_cursor.y
-						    + row->height
-						    - width);
-	      emacs_skia_rect_t rect
-		= { x, y, x + w->phys_cursor_width - 1, y + width };
-	      emacs_skia_canvas_draw_rect (canvas, &rect,
-					   FRAME_SKIA_PAINT (f));
-	      pgtk_gl_note_damage (f, x, y,
-				   w->phys_cursor_width - 1, width);
-	    }
-
-	  pgtk_end_skia_clip (f);
-	}
+      if (!canvas)
+	return;
+      pgtk_skia_clip_to_row (w, row, TEXT_AREA, canvas);
 #else
       cairo_t *cr = pgtk_begin_cr_clip (f);
 
       pgtk_clip_to_row (w, row, TEXT_AREA, cr);
+#endif
 
       if (kind == BAR_CURSOR)
 	{
@@ -4345,6 +4312,9 @@ pgtk_draw_bar_cursor (struct window *w, struct glyph_row *row,
 			       false);
 	}
 
+#ifdef USE_SKIA
+      pgtk_end_skia_clip (f);
+#else
       pgtk_end_cr_clip (f);
 #endif
     }
@@ -4434,7 +4404,6 @@ pgtk_copy_bits_gl (struct frame *f, cairo_rectangle_t *src_rect,
   int dst_x0, dst_y0, dst_x1, dst_y1;
   int src_width, src_height;
   struct pgtk_fbo_bindings saved_fbo;
-  struct pgtk_gl_clear_state saved_gl_state;
   bool ok = true;
 
   if (!skia_surface || !FRAME_GL_FRAMEBUFFER (f))
@@ -4482,8 +4451,10 @@ pgtk_copy_bits_gl (struct frame *f, cairo_rectangle_t *src_rect,
     }
 
   /* Skia may leave GL scissor enabled for its last canvas clip; raw
-     framebuffer blits must copy the whole requested rectangle.  */
-  pgtk_save_gl_clear_state (&saved_gl_state);
+     framebuffer blits must copy the whole requested rectangle.  No
+     state save/restore is needed: the only consumer of this context's
+     state is Skia, and pgtk_restore_fbo_bindings below marks the Skia
+     GL state dirty, forcing a resetContext() before its next draw.  */
   glColorMask (GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   glDisable (GL_SCISSOR_TEST);
 
@@ -4515,7 +4486,6 @@ pgtk_copy_bits_gl (struct frame *f, cairo_rectangle_t *src_rect,
 		       (int) dst_rect->width, (int) dst_rect->height);
 
  out:
-  pgtk_restore_gl_clear_state (&saved_gl_state);
   pgtk_restore_fbo_bindings (f, &saved_fbo);
   return ok;
 }
@@ -5366,12 +5336,8 @@ pgtk_draw_fringe_bitmap (struct window *w, struct glyph_row *row,
 	     fringe_bg color computed above to avoid color banding in
 	     child frames.  */
 	  if (!p->overlay_p)
-	    {
-	      emacs_skia_rect_t bg_rect
-		= { p->x, p->y, p->x + p->wd, p->y + p->h };
-	      pgtk_skia_set_paint_color (f, fringe_bg, false);
-	      emacs_skia_canvas_draw_rect (canvas, &bg_rect, paint);
-	    }
+	    pgtk_skia_fill_rectangle (f, fringe_bg, p->x, p->y, p->wd,
+				      p->h, false);
 
 	  /* Draw the fringe bitmap as a mask with foreground color.
 	     The fringe bitmap is an alpha-only (A8) image.  When
@@ -5556,20 +5522,18 @@ recover_from_visible_bell (struct atimer *timer)
   block_input ();
 
   if (!pgtk_skia_make_gl_context_current (f))
+    FRAME_X_OUTPUT (f)->skia_image_pre_bell = NULL;
+  else
     {
-      FRAME_X_OUTPUT (f)->skia_image_pre_bell = NULL;
-      unblock_input ();
-      goto out;
+      if (pgtk_draw_skia_pre_bell_image (f))
+	emacs_skia_surface_flush (FRAME_SKIA_SURFACE (f));
+
+      pgtk_destroy_skia_pre_bell_image (f);
+
+      /* Queue a draw to composite the restored content.  */
+      pgtk_gl_note_full_damage (f);
+      pgtk_gl_queue_draw (f);
     }
-
-  if (pgtk_draw_skia_pre_bell_image (f))
-    emacs_skia_surface_flush (FRAME_SKIA_SURFACE (f));
-
-  pgtk_destroy_skia_pre_bell_image (f);
-
-  /* Queue a draw to composite the restored content.  */
-  pgtk_gl_note_full_damage (f);
-  pgtk_gl_queue_draw (f);
 
   unblock_input ();
 #else
@@ -5581,9 +5545,7 @@ recover_from_visible_bell (struct atimer *timer)
     }
 #endif
 
- out:
-  if (FRAME_X_OUTPUT (f)->atimer_visible_bell != NULL)
-    FRAME_X_OUTPUT (f)->atimer_visible_bell = NULL;
+  FRAME_X_OUTPUT (f)->atimer_visible_bell = NULL;
 }
 
 /* Invert the middle quarter of the frame for .15 sec.  */
@@ -9823,6 +9785,42 @@ pgtk_present_gl_texture (struct frame *f, GtkWidget *widget, cairo_t *cr,
   return true;
 }
 
+/* Paint a placeholder while the GL pipeline is unavailable (context
+   lost and not yet rebuilt, or no content rendered yet): the frame
+   background first, so the window never shows through transparent,
+   then the last committed frame on top if one is retained.  The
+   committed texture belongs to the paint context's share group, so
+   presenting it does not require our render context.  */
+static void
+pgtk_gl_draw_placeholder (struct frame *f, GtkWidget *widget,
+			  cairo_t *cr)
+{
+  GdkWindow *gdk_window = gtk_widget_get_window (widget);
+  Emacs_Color col;
+
+  col.pixel = FRAME_X_OUTPUT (f)->background_color;
+  pgtk_query_color (f, &col);
+
+  cairo_save (cr);
+  cairo_set_source_rgba (cr, (col.red >> 8) / 255.0,
+			 (col.green >> 8) / 255.0,
+			 (col.blue >> 8) / 255.0, f->alpha_background);
+  cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
+  cairo_paint (cr);
+  cairo_restore (cr);
+
+  if (FRAME_GL_COMMITTED_TEXTURE (f) && gdk_window)
+    {
+      cairo_save (cr);
+      gdk_cairo_draw_from_gl (cr, gdk_window,
+			      FRAME_GL_COMMITTED_TEXTURE (f), GL_TEXTURE,
+			      gtk_widget_get_scale_factor (widget), 0, 0,
+			      FRAME_GL_COMMITTED_WIDTH (f),
+			      FRAME_GL_COMMITTED_HEIGHT (f));
+      cairo_restore (cr);
+    }
+}
+
 /* Drawing area "draw" callback — composite our FBO texture to the
    window via gdk_cairo_draw_from_gl.  This eliminates the extra FBO
    copy that GtkGLArea's internal FBO required: we hand our texture
@@ -9839,14 +9837,17 @@ pgtk_gl_drawing_area_draw (GtkWidget *widget, cairo_t *cr,
   emacs_skia_surface_t *skia_surface;
   int width, height;
 
+  if (!gtk_widget_get_window (widget))
+    return FALSE;
+
   if (!FRAME_GDK_GL_CONTEXT (f) || !FRAME_GL_TEXTURE (f))
     {
       if (!pgtk_init_gl_context (f) || !FRAME_GL_TEXTURE (f))
-	return FALSE;
+	{
+	  pgtk_gl_draw_placeholder (f, widget, cr);
+	  return TRUE;
+	}
     }
-
-  if (!gtk_widget_get_window (widget))
-    return FALSE;
 
   pgtk_gl_note_draw_clip (f, widget, cr);
 
@@ -9856,11 +9857,19 @@ pgtk_gl_drawing_area_draw (GtkWidget *widget, cairo_t *cr,
     {
       bool have_current = true;
 
-      /* Surface is NULL — during resize or before first redisplay.
-	 If the GL texture still has content from a previous frame,
-	 composite it rather than showing a black box.  The stale
-	 content is a much better placeholder than black until
-	 redisplay creates a new surface.  */
+      /* Surface is NULL — during resize, before first redisplay, or
+	 right after a context loss was recovered.  If a committed
+	 pre-loss frame is retained, it is the best content we have
+	 until redisplay repaints; otherwise, if the GL texture still
+	 has content from a previous frame, composite it rather than
+	 showing a black box.  */
+      if (FRAME_GL_COMMITTED_TEXTURE (f))
+	{
+	  pgtk_gl_draw_placeholder (f, widget, cr);
+	  SET_FRAME_GARBAGED (f);
+	  return TRUE;
+	}
+
       if (FRAME_GL_TEXTURE (f) && FRAME_GDK_GL_CONTEXT (f))
 	{
 	  have_current = pgtk_frame_gl_context_make_current (f);
@@ -9884,6 +9893,10 @@ pgtk_gl_drawing_area_draw (GtkWidget *widget, cairo_t *cr,
      (e.g. during compositor shutdown).  */
   if (!pgtk_skia_make_gl_context_current (f))
     return FALSE;
+
+  /* Fresh content is about to be presented; a committed pre-loss
+     frame retained across a context loss is no longer needed.  */
+  pgtk_gl_release_committed_texture (f, true);
 
   emacs_skia_surface_flush (skia_surface);
 
@@ -9943,8 +9956,13 @@ pgtk_ensure_resize_scratch_framebuffer (struct frame *f, int width,
       FRAME_GL_RESIZE_TEXTURE_HEIGHT (f) = 0;
     }
 
-  alloc_width = width;
-  alloc_height = height;
+  /* Grow-only storage: scroll copies request varying sizes, and
+     reallocating GPU storage on every scroll causes driver-side
+     allocation churn.  The blits below always address the
+     (0,0)..(width,height) sub-rect, so retained extra capacity is
+     harmless; the texture is freed with the frame's GL objects.  */
+  alloc_width = max (width, FRAME_GL_RESIZE_TEXTURE_WIDTH (f));
+  alloc_height = max (height, FRAME_GL_RESIZE_TEXTURE_HEIGHT (f));
 
   if (alloc_width != FRAME_GL_RESIZE_TEXTURE_WIDTH (f)
       || alloc_height != FRAME_GL_RESIZE_TEXTURE_HEIGHT (f))
@@ -10137,7 +10155,6 @@ static bool
 pgtk_setup_gl_framebuffer (struct frame *f, int width, int height,
 			   bool flush_clear)
 {
-  int alloc_width, alloc_height;
   bool resize_storage;
   bool create_stencil;
   GLint old_texture = 0;
@@ -10158,10 +10175,8 @@ pgtk_setup_gl_framebuffer (struct frame *f, int width, int height,
   /* Clear any stale GL errors before starting.  */
   pgtk_clear_gl_errors ();
 
-  alloc_width = width;
-  alloc_height = height;
-  resize_storage = (alloc_width != FRAME_GL_TEXTURE_WIDTH (f)
-		    || alloc_height != FRAME_GL_TEXTURE_HEIGHT (f)
+  resize_storage = (width != FRAME_GL_TEXTURE_WIDTH (f)
+		    || height != FRAME_GL_TEXTURE_HEIGHT (f)
 		    || FRAME_GL_TEXTURE_HAS_ALPHA (f)
 			 != pgtk_skia_frame_needs_texture_alpha (f));
 
@@ -10174,12 +10189,12 @@ pgtk_setup_gl_framebuffer (struct frame *f, int width, int height,
   if (resize_storage)
     {
       bool has_alpha = pgtk_skia_frame_needs_texture_alpha (f);
-      if (!pgtk_setup_gl_framebuffer_storage (f, alloc_width, alloc_height,
+      if (!pgtk_setup_gl_framebuffer_storage (f, width, height,
 					      has_alpha))
 	{
 	  if (has_alpha
-	      || !pgtk_setup_gl_framebuffer_storage (f, alloc_width,
-						    alloc_height, true))
+	      || !pgtk_setup_gl_framebuffer_storage (f, width,
+						    height, true))
 	    {
 	      pgtk_clear_primary_gl_size (f);
 	      goto out;
@@ -10199,7 +10214,7 @@ pgtk_setup_gl_framebuffer (struct frame *f, int width, int height,
   glBindRenderbuffer (GL_RENDERBUFFER, FRAME_GL_STENCIL (f));
   if (resize_storage || create_stencil)
     glRenderbufferStorage (GL_RENDERBUFFER, GL_STENCIL_INDEX8,
-			   alloc_width, alloc_height);
+			   width, height);
 
   if (pgtk_check_gl_error ("glRenderbufferStorage"))
     {
@@ -10215,8 +10230,8 @@ pgtk_setup_gl_framebuffer (struct frame *f, int width, int height,
   if (!pgtk_check_gl_framebuffer_complete (f, width, height))
     {
       if (FRAME_GL_TEXTURE_HAS_ALPHA (f)
-	  || !pgtk_setup_gl_framebuffer_storage (f, alloc_width,
-						alloc_height, true))
+	  || !pgtk_setup_gl_framebuffer_storage (f, width,
+						height, true))
 	{
 	  pgtk_clear_primary_gl_size (f);
 	  goto out;
@@ -10246,8 +10261,8 @@ pgtk_setup_gl_framebuffer (struct frame *f, int width, int height,
 
   /* Mark GL state as dirty so Skia will reset its cached state.  */
   FRAME_SKIA_GL_STATE_DIRTY (f) = true;
-  FRAME_GL_TEXTURE_WIDTH (f) = alloc_width;
-  FRAME_GL_TEXTURE_HEIGHT (f) = alloc_height;
+  FRAME_GL_TEXTURE_WIDTH (f) = width;
+  FRAME_GL_TEXTURE_HEIGHT (f) = height;
   FRAME_GL_RENDER_WIDTH (f) = width;
   FRAME_GL_RENDER_HEIGHT (f) = height;
   ok = true;
@@ -10326,6 +10341,8 @@ pgtk_cleanup_gl_context (struct frame *f, bool clear_drawing_area)
     }
   else
     pgtk_abandon_skia_gl_wrappers (f);
+
+  pgtk_gl_release_committed_texture (f, have_current);
 
   pgtk_destroy_skia_paint (f);
 
@@ -10480,6 +10497,14 @@ pgtk_begin_skia_clip (struct frame *f)
 {
   emacs_skia_canvas_t *canvas = FRAME_SKIA_CANVAS (f);
 
+  /* Desired surface size in device pixels.  On HiDPI displays
+     (scale > 1), the texture is larger than the logical window so
+     that each CSS pixel maps to multiple device pixels, producing
+     crisp text and graphics.  The Skia canvas gets a scale transform
+     so drawing code can continue using logical pixel coordinates.  */
+  int width, height;
+  pgtk_skia_surface_device_size (f, &width, &height);
+
   /* Check if the existing surface needs recreation due to a size
      change.  pgtk_skia_update_surface_desired_size defers surface
      destruction so that the draw callback can composite stale content
@@ -10487,12 +10512,8 @@ pgtk_begin_skia_clip (struct frame *f)
      destroy the old surface atomically before creating the new one.  */
   if (canvas && FRAME_SKIA_SURFACE (f))
     {
-      int desired_w, desired_h;
-      pgtk_skia_surface_device_size (f, &desired_w, &desired_h, NULL);
-      int cur_w = FRAME_GL_RENDER_WIDTH (f);
-      int cur_h = FRAME_GL_RENDER_HEIGHT (f);
-
-      if (cur_w != desired_w || cur_h != desired_h
+      if (FRAME_GL_RENDER_WIDTH (f) != width
+	  || FRAME_GL_RENDER_HEIGHT (f) != height
 	  || FRAME_GL_TEXTURE_HAS_ALPHA (f)
 	       != pgtk_skia_frame_needs_texture_alpha (f))
 	{
@@ -10503,15 +10524,6 @@ pgtk_begin_skia_clip (struct frame *f)
 
   if (!canvas)
     {
-      /* Scale to device pixels for the FBO and Skia surface.  On
-	 HiDPI displays (scale > 1), the texture is larger than the
-	 logical window so that each CSS pixel maps to multiple device
-	 pixels, producing crisp text and graphics.  The Skia canvas
-	 gets a scale transform so drawing code can continue using
-	 logical pixel coordinates.  */
-      int width, height;
-      pgtk_skia_surface_device_size (f, &width, &height, NULL);
-
       /* If we've exceeded the maximum number of consecutive surface
 	 creation failures, don't attempt again.  The counter is reset
 	 when the GL context is re-realized or
@@ -10565,10 +10577,6 @@ pgtk_begin_skia_clip (struct frame *f)
     }
   else if (FRAME_GDK_GL_CONTEXT (f))
     {
-      /* Scale to device pixels, matching the FBO dimensions.  */
-      int width, height;
-      pgtk_skia_surface_device_size (f, &width, &height, NULL);
-
       /* For GL surfaces, ensure the GL context is current before any
 	 drawing operations.  Skia's GL backend requires this.
 	 Switching the GL context invalidates Skia's cached state; we
@@ -11171,7 +11179,7 @@ pgtk_cr_export_frames (Lisp_Object frames,
 
 #ifdef USE_SKIA
 /* Skia-based frame export.
-   Export types: pdf, svg (PNG would need additional work).  */
+   Export types: pdf, svg, png.  */
 
 /* Callback adapter for Skia write function.  */
 struct skia_export_accumulator

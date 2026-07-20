@@ -65,11 +65,6 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>. */
 # include TERM_HEADER
 #endif /* HAVE_WINDOW_SYSTEM */
 
-/* Work around GCC bug 54561.  */
-#if GNUC_PREREQ(4, 3, 0)
-# pragma GCC diagnostic ignored "-Wclobbered"
-#endif
-
 #ifdef USE_SKIA
 # include "skia/emacs_skia.h"
 #endif
@@ -7545,28 +7540,29 @@ image_pixmap_draw_cross (struct frame *f, Emacs_Pixmap pixmap, int x,
   cairo_destroy (cr);
 # elif defined USE_SKIA
   /* For Skia without Cairo, draw the cross directly on the pixel
-   * data.  */
-  if (pixmap && pixmap->data && pixmap->bits_per_pixel == 32)
+     data.  PIXMAP is either a 32-bit BGRA color pixmap or an 8-bit
+     alpha mask; PUT_PIXEL handles both depths.  */
+  if (pixmap && pixmap->data)
     {
-      uint32_t *data = (uint32_t *) pixmap->data;
-      int stride = pixmap->bytes_per_line / 4;
-      uint32_t pixel = 0xFF000000 | (color & 0xFFFFFF); /* ARGB */
+      unsigned long pixel = (pixmap->bits_per_pixel == 32
+			     ? 0xFF000000 | (color & 0xFFFFFF) /* ARGB */
+			     : color & 0xFF);		       /* A8 */
 
-      /* Draw diagonal line from top-left to bottom-right.  */
       for (unsigned int i = 0; i < width && i < height; i++)
 	{
-	  int px = x + i, py = y + i;
-	  if (px >= 0 && px < pixmap->width && py >= 0
-	      && py < pixmap->height)
-	    data[py * stride + px] = pixel;
-	}
-      /* Draw diagonal line from bottom-left to top-right.  */
-      for (unsigned int i = 0; i < width && i < height; i++)
-	{
-	  int px = x + i, py = y + height - 1 - i;
-	  if (px >= 0 && px < pixmap->width && py >= 0
-	      && py < pixmap->height)
-	    data[py * stride + px] = pixel;
+	  int px = x + (int) i;
+	  /* Diagonals from top-left to bottom-right and from
+	     bottom-left to top-right.  */
+	  int py1 = y + (int) i;
+	  int py2 = y + (int) height - 1 - (int) i;
+
+	  if (px >= 0 && px < pixmap->width)
+	    {
+	      if (py1 >= 0 && py1 < pixmap->height)
+		PUT_PIXEL (pixmap, px, py1, pixel);
+	      if (py2 >= 0 && py2 < pixmap->height)
+		PUT_PIXEL (pixmap, px, py2, pixel);
+	    }
 	}
     }
 # elif HAVE_X_WINDOWS

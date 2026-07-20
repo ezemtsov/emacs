@@ -420,12 +420,10 @@ struct pgtk_output
      Zero if not using an external tool bar or if tool bar is horizontal.  */
   int toolbar_left_width, toolbar_right_width;
 
-#if defined (USE_CAIRO) || defined (USE_SKIA)
-  /* Cairo drawing contexts (also used for PDF/SVG export with Skia).  */
+#ifdef USE_CAIRO
+  /* Cairo drawing contexts.  */
   cairo_t *cr_context, *cr_active;
   int cr_surface_desired_width, cr_surface_desired_height;
-#endif
-#ifdef USE_CAIRO
   /* Cairo surface for double buffering */
   cairo_surface_t *cr_surface_visible_bell;
 #endif
@@ -456,6 +454,18 @@ struct pgtk_output
      cost of frame-local GrDirectContexts.  */
   int gl_texture_width, gl_texture_height;
   int gl_render_width, gl_render_height;
+  /* Last fully rendered frame texture, retained after a GL context
+     loss so the draw callback can keep presenting it while a new
+     context is created.  Texture names are shared with the drawing
+     area's paint context (gdk_window_create_gl_context shares with
+     it), so the object outlives our render context and remains valid
+     for gdk_cairo_draw_from_gl until the drawing area is
+     unrealized.  */
+  unsigned int gl_committed_texture;
+  int gl_committed_width, gl_committed_height;
+  /* Time of the last GL context abandon, for crash-loop throttling
+     of context recreation.  */
+  gint64 gl_last_abandon_time;
   bool gl_texture_has_alpha;
   bool gl_texture_force_alpha;
   bool gl_damage_valid;
@@ -595,7 +605,7 @@ enum
   (! (FRAME_HAS_VERTICAL_SCROLL_BARS_ON_LEFT (f)) ? 0	\
    : FRAME_SCROLL_BAR_COLS (f))
 
-#if defined (USE_CAIRO) || defined (USE_SKIA)
+#ifdef USE_CAIRO
 #define FRAME_CR_SURFACE_DESIRED_WIDTH(f)		\
   ((f)->output_data.pgtk->cr_surface_desired_width)
 #define FRAME_CR_SURFACE_DESIRED_HEIGHT(f) \
@@ -620,6 +630,14 @@ enum
 # define FRAME_GL_TEXTURE_HEIGHT(f) ((f)->output_data.pgtk->gl_texture_height)
 # define FRAME_GL_RENDER_WIDTH(f) ((f)->output_data.pgtk->gl_render_width)
 # define FRAME_GL_RENDER_HEIGHT(f) ((f)->output_data.pgtk->gl_render_height)
+# define FRAME_GL_COMMITTED_TEXTURE(f) \
+    ((f)->output_data.pgtk->gl_committed_texture)
+# define FRAME_GL_COMMITTED_WIDTH(f) \
+    ((f)->output_data.pgtk->gl_committed_width)
+# define FRAME_GL_COMMITTED_HEIGHT(f) \
+    ((f)->output_data.pgtk->gl_committed_height)
+# define FRAME_GL_LAST_ABANDON_TIME(f) \
+    ((f)->output_data.pgtk->gl_last_abandon_time)
 # define FRAME_GL_TEXTURE_HAS_ALPHA(f) \
     ((f)->output_data.pgtk->gl_texture_has_alpha)
 # define FRAME_GL_TEXTURE_FORCE_ALPHA(f) \
@@ -781,9 +799,8 @@ extern void pgtk_set_no_focus_on_map (struct frame *, Lisp_Object, Lisp_Object);
 extern void pgtk_set_no_accept_focus (struct frame *, Lisp_Object, Lisp_Object);
 extern void pgtk_set_z_group (struct frame *, Lisp_Object, Lisp_Object);
 
-#if defined (USE_CAIRO) || defined (USE_SKIA)
-/* Cairo related functions implemented in pgtkterm.c
-   (also needed as bridge for Skia rendering to GTK).  */
+#ifdef USE_CAIRO
+/* Cairo related functions implemented in pgtkterm.c */
 extern void pgtk_cr_update_surface_desired_size (struct frame *, int, int, bool);
 extern cairo_t *pgtk_begin_cr_clip (struct frame *);
 extern void pgtk_end_cr_clip (struct frame *);
@@ -800,12 +817,9 @@ extern Lisp_Object pgtk_cr_export_frames (Lisp_Object , cairo_surface_type_t);
 extern void pgtk_skia_update_surface_desired_size (struct frame *, int, int, bool);
 extern emacs_skia_canvas_t *pgtk_begin_skia_clip (struct frame *);
 extern void pgtk_end_skia_clip (struct frame *);
-extern void pgtk_skia_set_paint_foreground (struct frame *, Emacs_GC *);
-extern void pgtk_skia_set_paint_background (struct frame *, Emacs_GC *);
 extern void pgtk_skia_set_paint_color (struct frame *, unsigned long, bool);
 extern void pgtk_skia_set_glyph_string_clipping (struct glyph_string *,
 						 emacs_skia_canvas_t *);
-extern void pgtk_skia_draw_frame (struct frame *);
 extern Lisp_Object pgtk_skia_export_frames (Lisp_Object frames, Lisp_Object type);
 extern void pgtk_skia_destroy_frame_context (struct frame *);
 #endif
