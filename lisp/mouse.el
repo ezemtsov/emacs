@@ -695,6 +695,8 @@ Some context functions add menu items below the separator."
   (let ((map (make-sparse-keymap)))
     (define-key map [mouse-3] #'ignore)
     (define-key map [down-mouse-3] context-menu-entry)
+    (define-key map [mode-line mouse-3] #'ignore)
+    (define-key map [mode-line down-mouse-3] context-menu-entry)
     (define-key map [menu] #'context-menu-open)
     (if (featurep 'w32)
         (define-key map [apps] #'context-menu-open))
@@ -708,7 +710,8 @@ Some context functions add menu items below the separator."
   "Toggle Context Menu mode.
 
 When Context Menu mode is enabled, clicking the mouse button down-mouse-3
-activates the menu whose contents depends on its surrounding context."
+activates the menu whose contents depends on its surrounding context.
+The same binding is used on mode lines."
   :global t)
 
 (defun context-menu-open ()

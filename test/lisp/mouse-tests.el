@@ -66,6 +66,13 @@ translate `mouse-1' events into `mouse-2' events."
     (should (equal (mouse-position)
                    (cons frame (cons 0 0))))))
 
+(ert-deftest context-menu-mode-line-bindings ()
+  "Check that Context Menu mode handles mode-line mouse-3 events."
+  (let ((mode-line-map (lookup-key context-menu-mode-map [mode-line])))
+    (should (eq (lookup-key mode-line-map [mouse-3]) #'ignore))
+    (should (equal (cdr (assq 'down-mouse-3 (cdr mode-line-map)))
+                   context-menu-entry))))
+
 (ert-deftest context-menu-map-remove-consecutive-separators ()
   "Check that `context-menu-map' removes consecutive separators."
   ;; Both separators after the overall prompt string.
