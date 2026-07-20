@@ -2455,6 +2455,7 @@ static void
 uncache_image (struct frame *f, Lisp_Object spec)
 {
   struct image *img;
+  struct image_cache *c = FRAME_IMAGE_CACHE (f);
   EMACS_UINT hash = sxhash (filter_image_spec (spec));
 
   /* Because the background colors are based on the current face, we
@@ -2468,6 +2469,21 @@ uncache_image (struct frame *f, Lisp_Object spec)
 	 must garbage the frame (Bug#6426).  */
       SET_FRAME_GARBAGED (f);
     }
+
+  /* Some Lisp code mutates an existing image spec before flushing it.
+     Such entries keep their original hash bucket even though their
+     stored spec now compares equal to SPEC.  Find those stale-bucket
+     entries by scanning the ID vector.  */
+  if (c)
+    for (ptrdiff_t i = 0; i < c->used; ++i)
+      {
+	img = c->images[i];
+	if (img && !NILP (Fequal (img->spec, spec)))
+	  {
+	    free_image (f, img);
+	    SET_FRAME_GARBAGED (f);
+	  }
+      }
 }
 
 
