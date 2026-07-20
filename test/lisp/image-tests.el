@@ -24,6 +24,8 @@
 (eval-when-compile
   (require 'cl-lib))
 
+(declare-function lookup-image "image.c" (spec))
+
 (defconst image-tests--emacs-images-directory
   (expand-file-name "images" data-directory)
   "Directory containing Emacs images.")
@@ -137,6 +139,79 @@
 
 (ert-deftest image-type-from-file-header-test/xpm ()
   (image-tests--type-from-file-header 'xpm))
+
+(defun image-tests--solid-xpm-data (color)
+  "Return a 16x16 solid XPM image using COLOR."
+  (mapconcat
+   #'identity
+   `("/* XPM */"
+     "static char *image_tests_solid_xpm[] = {"
+     "\"16 16 1 1\","
+     ,(format "\". c %s\"," color)
+     ,@(make-list 15 "\"................\",")
+     "\"................\""
+     "};")
+   "\n"))
+
+(defun image-tests--temp-xpm-file (prefix color)
+  "Write a temporary XPM file with PREFIX and solid COLOR."
+  (let ((file (make-temp-file prefix nil ".xpm")))
+    (with-temp-file file
+      (insert (image-tests--solid-xpm-data color)))
+    file))
+
+(defun image-tests--cache-filter-spec (spec)
+  "Return SPEC's cache key, mirroring image.c's filter_image_spec."
+  (let ((spec (cdr spec))
+        out)
+    (while (consp spec)
+      (let ((key (pop spec)))
+        (when (consp spec)
+          (let ((value (pop spec)))
+            (unless (memq key '(:animate-buffer
+                                :animate-tardiness
+                                :animate-position))
+              (push value out)
+              (push key out))))))
+    out))
+
+(ert-deftest image-flush-mutated-spec ()
+  "Flush cached images even if their Lisp image spec was mutated."
+  (skip-unless (display-graphic-p))
+  (skip-unless (fboundp 'lookup-image))
+  (skip-unless (image-type-available-p 'xpm))
+  (let (file-a file-b)
+    (unwind-protect
+        (let* ((attempt 0)
+               (spec (progn
+                       (setq file-a
+                             (image-tests--temp-xpm-file
+                              "emacs-image-flush-a-" "#ff0000"))
+                       (create-image file-a 'xpm nil :ascent 'center)))
+               next)
+          (while (or (null next)
+                     (= (sxhash (image-tests--cache-filter-spec spec))
+                        (sxhash (image-tests--cache-filter-spec next))))
+            (when file-b
+              (delete-file file-b))
+            (setq file-b
+                  (image-tests--temp-xpm-file
+                   (format "emacs-image-flush-b-%d-" attempt) "#000000")
+                  next (create-image file-b 'xpm nil :ascent 'center)
+                  attempt (1+ attempt))
+            (when (> attempt 1000)
+              (ert-skip "Could not create image specs with different hashes")))
+          (let ((id (lookup-image spec)))
+            (should (>= id 0))
+            (setcdr spec (cdr next))
+            (image-flush spec)
+            (should (= (lookup-image spec) id))))
+      (when file-a
+        (ignore-errors (clear-image-cache file-a))
+        (ignore-errors (delete-file file-a)))
+      (when file-b
+        (ignore-errors (clear-image-cache file-b))
+        (ignore-errors (delete-file file-b))))))
 
 (ert-deftest image-rotate ()
   "Test `image-rotate'."
