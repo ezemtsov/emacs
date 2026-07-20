@@ -382,6 +382,7 @@ HAIKU_CFLAGS = @HAIKU_CFLAGS@
 
 SKIA_CXX_OBJ = @SKIA_CXX_OBJ@
 SKIA_CFLAGS = @SKIA_CFLAGS@
+SKIA_CXXFLAGS = @SKIA_CXXFLAGS@
 SKIA_LIBS = @SKIA_LIBS@
 
 ANDROID_OBJ = @ANDROID_OBJ@
@@ -444,14 +445,12 @@ ALL_OBJC_CFLAGS = $(EMACS_CFLAGS) \
 ALL_CXX_CFLAGS = $(EMACS_CFLAGS) \
   $(filter-out $(NON_CXX_CFLAGS),$(WARN_CFLAGS)) $(CXXFLAGS)
 
-.SUFFIXES: .c .m .cc .cpp
+.SUFFIXES: .c .m .cc
 .c.o:
 	$(AM_V_CC)$(CC) -c $(CPPFLAGS) $(ALL_CFLAGS) $(PROFILING_CFLAGS) $<
 .m.o:
 	$(AM_V_CC)$(CC) -c $(CPPFLAGS) $(ALL_OBJC_CFLAGS) $(PROFILING_CFLAGS) $<
 .cc.o:
-	$(AM_V_CXX)$(CXX) -c $(CPPFLAGS) $(ALL_CXX_CFLAGS) $(PROFILING_CFLAGS) $<
-.cpp.o:
 	$(AM_V_CXX)$(CXX) -c $(CPPFLAGS) $(ALL_CXX_CFLAGS) $(PROFILING_CFLAGS) $<
 
 base_obj = dispnew.o frame.o scroll.o xdisp.o menu.o $(XMENU_OBJ) window.o     \
@@ -703,7 +702,7 @@ skia-build-dirs:
 	$(MKDIR_P) skia $(DEPDIR)/skia
 
 skia/emacs_skia.o: $(srcdir)/skia/emacs_skia.cpp $(srcdir)/skia/emacs_skia.h $(config_h) | skia-build-dirs
-	$(AM_V_CXX)$(CXX) -c $(CPPFLAGS) $(ALL_CXX_CFLAGS) $(DEPFLAGS) $(SKIA_CFLAGS) -o $@ $<
+	$(AM_V_CXX)$(CXX) -c $(CPPFLAGS) $(ALL_CXX_CFLAGS) $(DEPFLAGS) $(SKIA_CFLAGS) $(SKIA_CXXFLAGS) -o $@ $<
 endif
 
 $(LIBEGNU_ARCHIVE): $(config_h)
@@ -721,11 +720,8 @@ endif
 ## to start if Vinstallation_directory has the wrong value.
 temacs$(EXEEXT): $(LIBXMENU) $(ALLOBJS) $(LIBEGNU_ARCHIVE) $(EMACSRES) \
   $(charsets) $(charscript) ${emoji-zwj} $(MAKE_PDUMPER_FINGERPRINT)
-ifeq ($(HAVE_BE_APP),yes)
-	$(AM_V_CXXLD)$(CXX) -o $@.tmp \
-	  $(ALL_CFLAGS) $(TEMACS_LDFLAGS) $(LDFLAGS) \
-	  $(ALLOBJS) $(LIBEGNU_ARCHIVE) $(W32_RES_LINK) $(LIBES) -lstdc++
-else ifeq ($(HAVE_SKIA),yes)
+## Haiku and Skia builds contain C++ objects, so link with $(CXX).
+ifneq ($(filter yes,$(HAVE_BE_APP) $(HAVE_SKIA)),)
 	$(AM_V_CXXLD)$(CXX) -o $@.tmp \
 	  $(ALL_CFLAGS) $(TEMACS_LDFLAGS) $(LDFLAGS) \
 	  $(ALLOBJS) $(LIBEGNU_ARCHIVE) $(W32_RES_LINK) $(LIBES) -lstdc++

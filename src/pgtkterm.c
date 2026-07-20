@@ -10424,7 +10424,8 @@ pgtk_create_skia_gl_surface (struct frame *f, int width, int height,
 				    width, height,
 				    FRAME_GL_FRAMEBUFFER (f),
 				    (float) pgtk_gl_scale (f),
-				    FRAME_GL_TEXTURE_HAS_ALPHA (f));
+				    FRAME_GL_TEXTURE_HAS_ALPHA (f),
+				    EMACS_SKIA_PIXEL_GEOMETRY_UNKNOWN);
   if (!FRAME_SKIA_SURFACE (f)
       && !FRAME_GL_TEXTURE_HAS_ALPHA (f))
     {
@@ -10439,7 +10440,8 @@ pgtk_create_skia_gl_surface (struct frame *f, int width, int height,
 					    width, height,
 					    FRAME_GL_FRAMEBUFFER (f),
 					    (float) pgtk_gl_scale (f),
-					    FRAME_GL_TEXTURE_HAS_ALPHA (f));
+					    FRAME_GL_TEXTURE_HAS_ALPHA (f),
+					    EMACS_SKIA_PIXEL_GEOMETRY_UNKNOWN);
 	}
     }
   if (FRAME_SKIA_SURFACE (f))

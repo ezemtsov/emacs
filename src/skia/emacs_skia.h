@@ -36,6 +36,7 @@ extern "C"
   typedef struct emacs_skia_typeface emacs_skia_typeface_t;
   typedef struct emacs_skia_image emacs_skia_image_t;
   typedef struct emacs_skia_gl_context emacs_skia_gl_context_t;
+  typedef struct emacs_skia_backend_texture emacs_skia_backend_texture_t;
 
   /* Color representation: ARGB in native byte order */
   typedef uint32_t emacs_skia_color_t;
@@ -76,7 +77,6 @@ extern "C"
     float width;  /* Glyph width */
     float height; /* Glyph height */
     float x_advance; /* Horizontal advance */
-    float y_advance; /* Vertical advance (usually 0) */
   } emacs_skia_glyph_extents_t;
 
   /* Font extents (replacement for cairo_font_extents_t) */
@@ -86,7 +86,6 @@ extern "C"
     float descent;	 /* Distance from baseline to bottom */
     float height;	 /* Recommended line height */
     float max_x_advance; /* Maximum horizontal advance */
-    float max_y_advance; /* Maximum vertical advance */
   } emacs_skia_font_extents_t;
 
   /* Blend modes */
@@ -96,6 +95,19 @@ extern "C"
     EMACS_SKIA_BLEND_SRC_OVER,
     EMACS_SKIA_BLEND_DIFFERENCE,
   } emacs_skia_blend_mode_t;
+
+  /* Pixel geometry of a render target, used by Skia when deciding whether
+     LCD/subpixel text rendering is valid.  UNKNOWN is the safe default when
+     the compositor or output transform does not provide a trustworthy
+     device-pixel subpixel order.  */
+  typedef enum
+  {
+    EMACS_SKIA_PIXEL_GEOMETRY_UNKNOWN,
+    EMACS_SKIA_PIXEL_GEOMETRY_RGB_H,
+    EMACS_SKIA_PIXEL_GEOMETRY_BGR_H,
+    EMACS_SKIA_PIXEL_GEOMETRY_RGB_V,
+    EMACS_SKIA_PIXEL_GEOMETRY_BGR_V,
+  } emacs_skia_pixel_geometry_t;
 
   /* Opaque path type for complex shapes */
   typedef struct emacs_skia_path emacs_skia_path_t;
@@ -127,7 +139,15 @@ extern "C"
      a GL surface to clear Skia's internal caches.  */
   void emacs_skia_gl_context_reset (emacs_skia_gl_context_t *ctx);
 
-  /* Return Skia GPU context diagnostics.  */
+  /* Drop the SkImage wrap of GL texture TEXTURE that
+     emacs_skia_canvas_draw_gl_texture_rect caches in CTX.  Must be
+     called before the texture's GL deletion; a later texture reusing
+     the id would otherwise alias the stale wrap.  */
+  void emacs_skia_gl_context_forget_gl_texture (
+    emacs_skia_gl_context_t *ctx, unsigned int texture);
+
+  /* Return Skia GPU context diagnostics.  Consumed by the development
+     pgtk-skia-test-* hooks; keep in sync with that tooling.  */
   bool emacs_skia_gl_context_get_diagnostics (
     emacs_skia_gl_context_t *ctx, void **direct_context,
     int *resource_count, size_t *resource_bytes,
@@ -145,7 +165,8 @@ extern "C"
   /* Create a GPU-backed surface using GL framebuffer */
   emacs_skia_surface_t *emacs_skia_surface_create_gl (
     emacs_skia_gl_context_t *ctx, int width, int height,
-    unsigned int framebuffer_id, float scale, bool has_alpha);
+    unsigned int framebuffer_id, float scale, bool has_alpha,
+    emacs_skia_pixel_geometry_t pixel_geometry);
 
   void emacs_skia_surface_destroy (emacs_skia_surface_t *surface);
 
@@ -204,6 +225,26 @@ extern "C"
     emacs_skia_canvas_t *canvas, emacs_skia_image_t *image,
     const emacs_skia_rect_t *src, const emacs_skia_rect_t *dst,
     bool smooth, emacs_skia_paint_t *paint);
+
+  /* Draw a GL texture by borrowing it into the Skia GL context.  The
+     caller retains ownership of the GL texture, must keep it alive
+     until the drawing surface's flush, and must call
+     emacs_skia_gl_context_forget_gl_texture before deleting it (the
+     borrow wrap is cached in CTX and reused across draws).  */
+  void emacs_skia_canvas_draw_gl_texture_rect (
+    emacs_skia_canvas_t *canvas, emacs_skia_gl_context_t *ctx,
+    unsigned int texture, unsigned int gl_format, int width, int height,
+    bool has_alpha, const emacs_skia_rect_t *src,
+    const emacs_skia_rect_t *dst, bool smooth, emacs_skia_paint_t *paint);
+
+  /* Render SRC_TEXTURE into DST_TEXTURE using the current Skia GL context.
+     The caller retains ownership of both GL textures.  */
+  bool emacs_skia_render_gl_texture_to_texture (
+    emacs_skia_gl_context_t *ctx,
+    unsigned int src_texture, unsigned int src_gl_format,
+    int src_width, int src_height, bool src_has_alpha,
+    unsigned int dst_texture, unsigned int dst_gl_format,
+    int dst_width, int dst_height, bool smooth);
 
   /* Draw image with transformation applied.  */
   void emacs_skia_canvas_draw_image_transformed (
@@ -275,6 +316,44 @@ extern "C"
      Font and Typeface
      ============================================================ */
 
+  typedef enum emacs_skia_font_hinting
+  {
+    EMACS_SKIA_FONT_HINTING_NONE,
+    EMACS_SKIA_FONT_HINTING_SLIGHT,
+    EMACS_SKIA_FONT_HINTING_NORMAL,
+    EMACS_SKIA_FONT_HINTING_FULL
+  } emacs_skia_font_hinting_t;
+
+  typedef enum emacs_skia_font_subpixel_rendering
+  {
+    EMACS_SKIA_FONT_SUBPIXEL_RENDERING_NONE,
+    EMACS_SKIA_FONT_SUBPIXEL_RENDERING_RGB,
+    EMACS_SKIA_FONT_SUBPIXEL_RENDERING_BGR,
+    EMACS_SKIA_FONT_SUBPIXEL_RENDERING_VRGB,
+    EMACS_SKIA_FONT_SUBPIXEL_RENDERING_VBGR
+  } emacs_skia_font_subpixel_rendering_t;
+
+  typedef struct emacs_skia_font_render_params
+  {
+    bool antialiasing;
+    bool subpixel_positioning;
+    bool autohint;
+    bool use_bitmaps;
+    bool allow_subpixel_antialiasing;
+    /* Synthetic bold (fontconfig FC_EMBOLDEN).  */
+    bool embolden;
+    emacs_skia_font_hinting_t hinting;
+    emacs_skia_font_subpixel_rendering_t subpixel_rendering;
+    /* 2x2 glyph-space transform (fontconfig FC_MATRIX), identity by
+       default.  SkFont can express the x-scale and x-shear components
+       (fontconfig's synthetic oblique); yx and yy are carried for
+       completeness but not representable, so they are ignored.  */
+    double matrix_xx, matrix_xy, matrix_yx, matrix_yy;
+  } emacs_skia_font_render_params_t;
+
+  void emacs_skia_font_render_params_init (
+    emacs_skia_font_render_params_t *params);
+
 #ifdef HAVE_FONTCONFIG
   /* Forward declaration for FcPattern */
   struct _FcPattern;
@@ -284,6 +363,9 @@ extern "C"
      (replacement for cairo_ft_font_face_create_for_pattern) */
   emacs_skia_typeface_t *
   emacs_skia_typeface_create_from_fc_pattern (FcPattern *pattern);
+
+  void emacs_skia_font_render_params_from_fc_pattern (
+    FcPattern *pattern, emacs_skia_font_render_params_t *params);
 #endif
 
   void emacs_skia_typeface_destroy (emacs_skia_typeface_t *typeface);
@@ -292,6 +374,12 @@ extern "C"
   emacs_skia_font_t *
   emacs_skia_font_create (emacs_skia_typeface_t *typeface,
 			  float size);
+
+  emacs_skia_font_t *
+  emacs_skia_font_create_with_render_params (
+    emacs_skia_typeface_t *typeface, float size,
+    const emacs_skia_font_render_params_t *params);
+
   void emacs_skia_font_destroy (emacs_skia_font_t *font);
 
   /* Get font extents (replacement for cairo_scaled_font_extents) */
@@ -324,15 +412,37 @@ extern "C"
 
   void emacs_skia_image_destroy (emacs_skia_image_t *image);
 
+  size_t emacs_skia_image_size_in_bytes (emacs_skia_image_t *image);
+  int emacs_skia_image_width (emacs_skia_image_t *image);
+  int emacs_skia_image_height (emacs_skia_image_t *image);
+
+  /* Upload IMAGE to the current Skia GL context and return the owned
+     backend texture plus its GL texture id and internal format.  The
+     caller must destroy the backend texture while a compatible GL context
+     is current.  */
+  bool emacs_skia_image_make_gl_texture (
+    emacs_skia_gl_context_t *ctx, emacs_skia_image_t *image,
+    emacs_skia_backend_texture_t **backend_texture,
+    unsigned int *texture, unsigned int *gl_format);
+
+  void emacs_skia_backend_texture_destroy (
+    emacs_skia_backend_texture_t *backend_texture, bool release_texture);
+
   /* Scale IMAGE into a newly allocated RGBA pixel buffer.  ROW_BYTES,
      if non-NULL, receives the returned buffer's row stride.  The
      caller must free the returned buffer with xfree.  */
   unsigned char *emacs_skia_image_to_rgba_pixels (
     emacs_skia_image_t *image, int width, int height, size_t *row_bytes);
 
+  /* Scale IMAGE into a newly allocated premultiplied RGBA pixel buffer.
+     ROW_BYTES, if non-NULL, receives the returned buffer's row stride.
+     The caller must free the returned buffer with xfree.  */
+  unsigned char *emacs_skia_image_to_premultiplied_rgba_pixels (
+    emacs_skia_image_t *image, int width, int height, size_t *row_bytes);
+
   /* Create a 1-bit (A1 format) image from packed bitmap data.
      This is used for fringe bitmaps and stipple patterns.
-     data: packed 1-bit data, MSB first, rows padded to byte boundary
+     data: packed 1-bit data, LSB first, rows padded to byte boundary
      width, height: dimensions in pixels
      stride: bytes per row (0 = calculate from width) */
   emacs_skia_image_t *emacs_skia_image_create_from_bitmap (

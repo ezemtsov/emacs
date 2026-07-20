@@ -48,6 +48,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>. */
 #include "core/SkShader.h"
 #include "core/SkStream.h"
 #include "core/SkSurface.h"
+#include "core/SkSurfaceProps.h"
 #include "core/SkTileMode.h"
 #include "core/SkTypeface.h"
 #include "effects/SkDashPathEffect.h"
@@ -60,7 +61,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>. */
 # include "ports/SkFontScanner_FreeType.h"
 #endif
 
+#include <cstddef>
+#include <map>
 #include <memory>
+#include <string>
 #include <utility>
 
 extern "C" void *xmalloc (size_t);
@@ -78,6 +82,7 @@ extern "C" void xfree (void *);
 #ifdef SK_GL
 # include "gpu/ganesh/GrBackendSurface.h"
 # include "gpu/ganesh/GrDirectContext.h"
+# include "gpu/ganesh/SkImageGanesh.h"
 # include "gpu/ganesh/SkSurfaceGanesh.h"
 # include "gpu/ganesh/gl/GrGLAssembleInterface.h"
 # include "gpu/ganesh/gl/GrGLBackendSurface.h"
@@ -150,6 +155,9 @@ struct emacs_skia_typeface
 struct emacs_skia_image
 {
   sk_sp<SkImage> image;
+  /* Lazily-created repeating shader for stipple fills; the tile mode
+     and sampling are constant, so it can be reused across draws.  */
+  sk_sp<SkShader> tiled_shader;
 };
 
 struct emacs_skia_path
@@ -158,13 +166,42 @@ struct emacs_skia_path
 };
 
 #ifdef SK_GL
+/* A cached SkImage wrap of an external GL texture (see
+   emacs_skia_canvas_draw_gl_texture_rect).  The attributes identify
+   the wrapped texture so a stale entry is never reused.  */
+struct emacs_skia_borrowed_texture
+{
+  sk_sp<SkImage> image;
+  unsigned int gl_format;
+  int width, height;
+  bool has_alpha;
+};
+
 struct emacs_skia_gl_context
 {
   sk_sp<GrDirectContext> context;
   bool abandoned = false;
+  /* SkImage wraps of external GL textures drawn through
+     emacs_skia_canvas_draw_gl_texture_rect, keyed by GL texture id.
+     Wrapping allocates a Ganesh texture proxy and an SkImage per call;
+     the wrapped textures are immutable, so the wrap is reused until
+     the texture is deleted and the caller drops it with
+     emacs_skia_gl_context_forget_gl_texture.  */
+  std::map<unsigned int, emacs_skia_borrowed_texture> borrowed_textures;
+};
+
+struct emacs_skia_backend_texture
+{
+  GrBackendTexture texture;
+  SkImages::BackendTextureReleaseProc release_proc;
 };
 #else
 struct emacs_skia_gl_context
+{
+  int dummy;
+};
+
+struct emacs_skia_backend_texture
 {
   int dummy;
 };
@@ -315,25 +352,6 @@ get_gl_proc (void *ctx, const char *name)
   return reinterpret_cast<GrGLFuncPtr> (dlsym (gl_lib_handle, name));
 }
 
-static emacs_skia_gl_context_t *
-make_gl_context (sk_sp<const GrGLInterface> interface,
-		 const char *interface_error, const char *context_error)
-{
-  if (!interface)
-    {
-      fprintf (stderr, "%s\n", interface_error);
-      return nullptr;
-    }
-
-  auto context = GrDirectContexts::MakeGL (interface);
-  if (!context)
-    {
-      fprintf (stderr, "%s\n", context_error);
-      return nullptr;
-    }
-
-  return new emacs_skia_gl_context_t { context };
-}
 #endif
 
 emacs_skia_gl_context_t *
@@ -345,10 +363,24 @@ emacs_skia_gl_context_create_native (void)
   if (!interface)
     interface = GrGLMakeAssembledInterface (nullptr, get_gl_proc);
 
-  return make_gl_context (
-    interface,
-    "Skia: Failed to create GL interface (is GL context current?)",
-    "Skia: Failed to create GrDirectContext (GL version may be too old)");
+  if (!interface)
+    {
+      fprintf (stderr,
+	       "Skia: Failed to create GL interface "
+	       "(is GL context current?)\n");
+      return nullptr;
+    }
+
+  auto context = GrDirectContexts::MakeGL (interface);
+  if (!context)
+    {
+      fprintf (stderr,
+	       "Skia: Failed to create GrDirectContext "
+	       "(GL version may be too old)\n");
+      return nullptr;
+    }
+
+  return new emacs_skia_gl_context_t { context };
 #else
   return nullptr;
 #endif
@@ -360,6 +392,9 @@ emacs_skia_gl_context_destroy (emacs_skia_gl_context_t *ctx)
 {
   if (ctx)
     {
+      /* Release the cached texture wraps first so their proxies are
+	 returned while the context is still live.  */
+      ctx->borrowed_textures.clear ();
       if (ctx->context && !ctx->abandoned)
 	ctx->context->releaseResourcesAndAbandonContext ();
       delete ctx;
@@ -373,7 +408,17 @@ emacs_skia_gl_context_abandon (emacs_skia_gl_context_t *ctx)
     {
       ctx->context->abandonContext ();
       ctx->abandoned = true;
+      /* Releasing the wraps after abandoning issues no GL commands.  */
+      ctx->borrowed_textures.clear ();
     }
+}
+
+void
+emacs_skia_gl_context_forget_gl_texture (emacs_skia_gl_context_t *ctx,
+					 unsigned int texture)
+{
+  if (ctx)
+    ctx->borrowed_textures.erase (texture);
 }
 
 void
@@ -420,6 +465,7 @@ emacs_skia_gl_context_get_diagnostics (
     *purgeable_bytes = ctx->context->getResourceCachePurgeableBytes ();
   return true;
 }
+
 #else
 void
 emacs_skia_gl_context_destroy (emacs_skia_gl_context_t *ctx)
@@ -437,6 +483,14 @@ void
 emacs_skia_gl_context_reset (emacs_skia_gl_context_t *ctx)
 {
   (void) ctx;
+}
+
+void
+emacs_skia_gl_context_forget_gl_texture (emacs_skia_gl_context_t *ctx,
+					 unsigned int texture)
+{
+  (void) ctx;
+  (void) texture;
 }
 
 bool
@@ -469,10 +523,30 @@ emacs_skia_surface_create_raster (int width, int height)
 }
 
 #ifdef SK_GL
+static SkPixelGeometry
+to_sk_pixel_geometry (emacs_skia_pixel_geometry_t pixel_geometry)
+{
+  switch (pixel_geometry)
+    {
+    case EMACS_SKIA_PIXEL_GEOMETRY_RGB_H:
+      return kRGB_H_SkPixelGeometry;
+    case EMACS_SKIA_PIXEL_GEOMETRY_BGR_H:
+      return kBGR_H_SkPixelGeometry;
+    case EMACS_SKIA_PIXEL_GEOMETRY_RGB_V:
+      return kRGB_V_SkPixelGeometry;
+    case EMACS_SKIA_PIXEL_GEOMETRY_BGR_V:
+      return kBGR_V_SkPixelGeometry;
+    case EMACS_SKIA_PIXEL_GEOMETRY_UNKNOWN:
+    default:
+      return kUnknown_SkPixelGeometry;
+    }
+}
+
 emacs_skia_surface_t *
 emacs_skia_surface_create_gl (emacs_skia_gl_context_t *ctx, int width,
 			      int height, unsigned int framebuffer_id,
-			      float scale, bool has_alpha)
+			      float scale, bool has_alpha,
+			      emacs_skia_pixel_geometry_t pixel_geometry)
 {
   if (!ctx || !ctx->context)
     return nullptr;
@@ -489,13 +563,16 @@ emacs_skia_surface_create_gl (emacs_skia_gl_context_t *ctx, int width,
     = GrBackendRenderTargets::MakeGL (width, height,
 				      GL_SURFACE_MSAA_SAMPLES,
 				      GL_SURFACE_STENCIL_BITS, fbInfo);
+  SkSurfaceProps surface_props (0, to_sk_pixel_geometry (pixel_geometry));
 
   auto surface = SkSurfaces::
     WrapBackendRenderTarget (ctx->context.get (), backendRT,
 			     kBottomLeft_GrSurfaceOrigin,
 			     color_type, SkColorSpace::MakeSRGB (),
-			     nullptr);
-  if (surface && scale > 1.0f)
+			     &surface_props);
+  /* Any non-unit scale (fractional scales below 1.0 included) must be
+     baked into the canvas transform.  */
+  if (surface && scale > 0.0f && scale != 1.0f)
     surface->getCanvas ()->scale (scale, scale);
 
   /* Share ownership to prevent dangling pointer.  */
@@ -505,7 +582,8 @@ emacs_skia_surface_create_gl (emacs_skia_gl_context_t *ctx, int width,
 emacs_skia_surface_t *
 emacs_skia_surface_create_gl (emacs_skia_gl_context_t *ctx, int width,
 			      int height, unsigned int framebuffer_id,
-			      float scale, bool has_alpha)
+			      float scale, bool has_alpha,
+			      emacs_skia_pixel_geometry_t pixel_geometry)
 {
   (void) ctx;
   (void) width;
@@ -513,6 +591,7 @@ emacs_skia_surface_create_gl (emacs_skia_gl_context_t *ctx, int width,
   (void) framebuffer_id;
   (void) scale;
   (void) has_alpha;
+  (void) pixel_geometry;
   return nullptr;
 }
 #endif
@@ -640,16 +719,18 @@ emacs_skia_canvas_draw_glyphs (emacs_skia_canvas_t *canvas, int count,
       || !paint || count <= 0)
     return;
 
-  emacs_skia_stack_array<SkPoint, GLYPH_STACK_BUFFER_SIZE>
-    sk_positions (count);
-
-  /* Convert positions to SkPoint array.  */
-  for (int i = 0; i < count; i++)
-    sk_positions[i] = SkPoint::Make (positions[i].x, positions[i].y);
+  /* emacs_skia_point_t is layout-compatible with SkPoint, so the
+     positions can be passed through without a per-glyph copy on this
+     hot path.  */
+  static_assert (sizeof (emacs_skia_point_t) == sizeof (SkPoint)
+		 && offsetof (emacs_skia_point_t, x) == 0
+		 && offsetof (emacs_skia_point_t, y) == sizeof (float),
+		 "emacs_skia_point_t must match SkPoint layout");
 
   /* New Skia API uses SkSpan instead of raw pointers.  */
   SkSpan<const SkGlyphID> glyph_span (glyphs, count);
-  SkSpan<const SkPoint> pos_span (sk_positions.get (), count);
+  SkSpan<const SkPoint> pos_span (
+    reinterpret_cast<const SkPoint *> (positions), count);
   canvas->canvas->drawGlyphs (glyph_span, pos_span,
 			      SkPoint::Make (origin.x, origin.y), font->font,
 			      paint->paint);
@@ -680,13 +761,194 @@ emacs_skia_canvas_draw_image_rect (emacs_skia_canvas_t *canvas,
 				 SkCanvas::kStrict_SrcRectConstraint);
 }
 
+#ifdef SK_GL
+static SkColorType
+sk_color_type_for_gl_format (unsigned int gl_format)
+{
+  switch (gl_format)
+    {
+    case GL_RGB8:
+      return kRGB_888x_SkColorType;
+#ifdef GL_BGRA8
+    case GL_BGRA8:
+      return kBGRA_8888_SkColorType;
+#endif
+    case GL_RGBA8:
+    default:
+      return kRGBA_8888_SkColorType;
+    }
+}
+#endif
+
+void
+emacs_skia_canvas_draw_gl_texture_rect (emacs_skia_canvas_t *canvas,
+					emacs_skia_gl_context_t *ctx,
+					unsigned int texture,
+					unsigned int gl_format,
+					int width, int height, bool has_alpha,
+					const emacs_skia_rect_t *src,
+					const emacs_skia_rect_t *dst,
+					bool smooth,
+					emacs_skia_paint_t *paint)
+{
+#ifdef SK_GL
+  if (!canvas || !canvas->canvas || !ctx || !ctx->context
+      || ctx->abandoned || !texture || width <= 0 || height <= 0 || !dst)
+    return;
+
+  unsigned int format = gl_format ? gl_format : GL_RGBA8;
+  sk_sp<SkImage> image;
+
+  /* Reuse the wrap created by an earlier draw of this texture; the
+     per-call GrBackendTexture + BorrowTextureFrom path below allocates
+     a Ganesh texture proxy and an SkImage per draw, which a GPU-cached
+     image would otherwise pay on every redisplay.  */
+  auto cached = ctx->borrowed_textures.find (texture);
+  if (cached != ctx->borrowed_textures.end ()
+      && cached->second.gl_format == format
+      && cached->second.width == width
+      && cached->second.height == height
+      && cached->second.has_alpha == has_alpha)
+    image = cached->second.image;
+  else
+    {
+      GrGLTextureInfo texture_info;
+      texture_info.fID = texture;
+      texture_info.fTarget = GL_TEXTURE_2D;
+      texture_info.fFormat = format;
+
+      GrBackendTexture backend_texture
+	= GrBackendTextures::MakeGL (width, height, skgpu::Mipmapped::kNo,
+				     texture_info);
+      if (!backend_texture.isValid ())
+	return;
+
+      image = SkImages::BorrowTextureFrom (
+	ctx->context.get (), backend_texture, kTopLeft_GrSurfaceOrigin,
+	sk_color_type_for_gl_format (texture_info.fFormat),
+	has_alpha ? kPremul_SkAlphaType : kOpaque_SkAlphaType,
+	nullptr);
+      if (!image)
+	return;
+
+      ctx->borrowed_textures[texture]
+	= emacs_skia_borrowed_texture { image, format, width, height,
+					has_alpha };
+    }
+
+  SkSamplingOptions sampling (smooth ? SkFilterMode::kLinear
+				     : SkFilterMode::kNearest);
+  SkRect sk_src = src ? to_sk_rect (src)
+		      : SkRect::MakeWH (image->width (), image->height ());
+  canvas->canvas->drawImageRect (image.get (), sk_src, to_sk_rect (dst),
+				 sampling, paint ? &paint->paint : nullptr,
+				 SkCanvas::kStrict_SrcRectConstraint);
+#else
+  (void) canvas;
+  (void) ctx;
+  (void) texture;
+  (void) gl_format;
+  (void) width;
+  (void) height;
+  (void) has_alpha;
+  (void) src;
+  (void) dst;
+  (void) smooth;
+  (void) paint;
+#endif
+}
+
+bool
+emacs_skia_render_gl_texture_to_texture (emacs_skia_gl_context_t *ctx,
+					 unsigned int src_texture,
+					 unsigned int src_gl_format,
+					 int src_width, int src_height,
+					 bool src_has_alpha,
+					 unsigned int dst_texture,
+					 unsigned int dst_gl_format,
+					 int dst_width, int dst_height,
+					 bool smooth)
+{
+#ifdef SK_GL
+  if (!ctx || !ctx->context || ctx->abandoned
+      || !src_texture || src_width <= 0 || src_height <= 0
+      || !dst_texture || dst_width <= 0 || dst_height <= 0)
+    return false;
+
+  GrGLTextureInfo src_texture_info;
+  src_texture_info.fID = src_texture;
+  src_texture_info.fTarget = GL_TEXTURE_2D;
+  src_texture_info.fFormat = src_gl_format ? src_gl_format : GL_RGBA8;
+  GrBackendTexture src_backend_texture
+    = GrBackendTextures::MakeGL (src_width, src_height,
+				 skgpu::Mipmapped::kNo,
+				 src_texture_info);
+  if (!src_backend_texture.isValid ())
+    return false;
+
+  sk_sp<SkImage> src_image = SkImages::BorrowTextureFrom (
+    ctx->context.get (), src_backend_texture, kTopLeft_GrSurfaceOrigin,
+    sk_color_type_for_gl_format (src_texture_info.fFormat),
+    src_has_alpha ? kPremul_SkAlphaType : kOpaque_SkAlphaType,
+    nullptr);
+  if (!src_image)
+    return false;
+
+  GrGLTextureInfo dst_texture_info;
+  dst_texture_info.fID = dst_texture;
+  dst_texture_info.fTarget = GL_TEXTURE_2D;
+  dst_texture_info.fFormat = dst_gl_format ? dst_gl_format : GL_RGBA8;
+  GrBackendTexture dst_backend_texture
+    = GrBackendTextures::MakeGL (dst_width, dst_height,
+				 skgpu::Mipmapped::kNo,
+				 dst_texture_info);
+  if (!dst_backend_texture.isValid ())
+    return false;
+
+  sk_sp<SkSurface> dst_surface = SkSurfaces::WrapBackendTexture (
+    ctx->context.get (), dst_backend_texture, kTopLeft_GrSurfaceOrigin,
+    0, sk_color_type_for_gl_format (dst_texture_info.fFormat), nullptr,
+    nullptr);
+  if (!dst_surface)
+    return false;
+
+  SkSamplingOptions sampling (smooth ? SkFilterMode::kLinear
+				     : SkFilterMode::kNearest);
+  SkPaint paint;
+  paint.setBlendMode (SkBlendMode::kSrc);
+  dst_surface->getCanvas ()->drawImageRect (
+    src_image.get (), SkRect::MakeWH (src_width, src_height),
+    SkRect::MakeWH (dst_width, dst_height), sampling, &paint,
+    SkCanvas::kStrict_SrcRectConstraint);
+  ctx->context->flushAndSubmit (dst_surface.get (), GrSyncCpu::kNo);
+  return true;
+#else
+  (void) ctx;
+  (void) src_texture;
+  (void) src_gl_format;
+  (void) src_width;
+  (void) src_height;
+  (void) src_has_alpha;
+  (void) dst_texture;
+  (void) dst_gl_format;
+  (void) dst_width;
+  (void) dst_height;
+  (void) smooth;
+  return false;
+#endif
+}
+
 void
 emacs_skia_canvas_draw_path (emacs_skia_canvas_t *canvas,
 			     emacs_skia_path_t *path,
 			     emacs_skia_paint_t *paint)
 {
+  /* snapshot(), not detach(): detach resets the builder to empty, which
+     would silently turn the caller's path into a single-use object --
+     a contract the C API does not (and should not) expose.  Paths are
+     short-lived, so the copy is negligible.  */
   if (canvas && canvas->canvas && path && paint)
-    canvas->canvas->drawPath (path->builder.detach (), paint->paint);
+    canvas->canvas->drawPath (path->builder.snapshot (), paint->paint);
 }
 
 void
@@ -694,7 +956,7 @@ emacs_skia_canvas_clip_path (emacs_skia_canvas_t *canvas,
 			     emacs_skia_path_t *path)
 {
   if (canvas && canvas->canvas && path)
-    canvas->canvas->clipPath (path->builder.detach ());
+    canvas->canvas->clipPath (path->builder.snapshot ());
 }
 
 /* ============================================================
@@ -736,12 +998,10 @@ emacs_skia_paint_set_blend_mode (emacs_skia_paint_t *paint,
 	case EMACS_SKIA_BLEND_SRC:
 	  paint->paint.setBlendMode (SkBlendMode::kSrc);
 	  break;
-	case EMACS_SKIA_BLEND_SRC_OVER:
-	  paint->paint.setBlendMode (SkBlendMode::kSrcOver);
-	  break;
 	case EMACS_SKIA_BLEND_DIFFERENCE:
 	  paint->paint.setBlendMode (SkBlendMode::kDifference);
 	  break;
+	case EMACS_SKIA_BLEND_SRC_OVER:
 	default:
 	  paint->paint.setBlendMode (SkBlendMode::kSrcOver);
 	  break;
@@ -807,17 +1067,203 @@ emacs_skia_paint_set_image_shader (emacs_skia_paint_t *paint,
       return;
     }
 
-  /* Create a tiled shader from the image */
-  SkSamplingOptions sampling (SkFilterMode::kNearest);
-  auto shader
-    = image->image->makeShader (SkTileMode::kRepeat,
-				SkTileMode::kRepeat, sampling);
-  paint->paint.setShader (shader);
+  /* Create the tiled shader once per image; stipple fills reuse it on
+     every draw.  */
+  if (!image->tiled_shader)
+    {
+      SkSamplingOptions sampling (SkFilterMode::kNearest);
+      image->tiled_shader
+	= image->image->makeShader (SkTileMode::kRepeat,
+				    SkTileMode::kRepeat, sampling);
+    }
+  paint->paint.setShader (image->tiled_shader);
 }
 
 /* ============================================================
    Font and Typeface
    ============================================================ */
+
+void
+emacs_skia_font_render_params_init (
+  emacs_skia_font_render_params_t *params)
+{
+  if (!params)
+    return;
+
+  params->antialiasing = true;
+  params->subpixel_positioning = true;
+  params->autohint = false;
+  params->use_bitmaps = false;
+  params->allow_subpixel_antialiasing = false;
+  params->embolden = false;
+  params->hinting = EMACS_SKIA_FONT_HINTING_NORMAL;
+  params->subpixel_rendering = EMACS_SKIA_FONT_SUBPIXEL_RENDERING_NONE;
+  params->matrix_xx = 1.0;
+  params->matrix_xy = 0.0;
+  params->matrix_yx = 0.0;
+  params->matrix_yy = 1.0;
+}
+
+#ifdef HAVE_FONTCONFIG
+static emacs_skia_font_hinting_t
+emacs_skia_convert_fontconfig_hint_style (int hint_style)
+{
+  switch (hint_style)
+    {
+    case FC_HINT_SLIGHT:
+      return EMACS_SKIA_FONT_HINTING_SLIGHT;
+    case FC_HINT_MEDIUM:
+      return EMACS_SKIA_FONT_HINTING_NORMAL;
+    case FC_HINT_FULL:
+      return EMACS_SKIA_FONT_HINTING_FULL;
+    case FC_HINT_NONE:
+    default:
+      return EMACS_SKIA_FONT_HINTING_NONE;
+    }
+}
+
+static emacs_skia_font_subpixel_rendering_t
+emacs_skia_convert_fontconfig_rgba (int rgba)
+{
+  switch (rgba)
+    {
+    case FC_RGBA_RGB:
+      return EMACS_SKIA_FONT_SUBPIXEL_RENDERING_RGB;
+    case FC_RGBA_BGR:
+      return EMACS_SKIA_FONT_SUBPIXEL_RENDERING_BGR;
+    case FC_RGBA_VRGB:
+      return EMACS_SKIA_FONT_SUBPIXEL_RENDERING_VRGB;
+    case FC_RGBA_VBGR:
+      return EMACS_SKIA_FONT_SUBPIXEL_RENDERING_VBGR;
+    case FC_RGBA_NONE:
+    case FC_RGBA_UNKNOWN:
+    default:
+      return EMACS_SKIA_FONT_SUBPIXEL_RENDERING_NONE;
+    }
+}
+
+void
+emacs_skia_font_render_params_from_fc_pattern (
+  FcPattern *pattern, emacs_skia_font_render_params_t *params)
+{
+  if (!params)
+    return;
+
+  emacs_skia_font_render_params_init (params);
+  if (!pattern)
+    return;
+
+  FcBool bool_value;
+  int int_value;
+
+  if (FcPatternGetBool (pattern, FC_ANTIALIAS, 0, &bool_value)
+      == FcResultMatch)
+    params->antialiasing = bool_value != FcFalse;
+
+  if (FcPatternGetBool (pattern, FC_AUTOHINT, 0, &bool_value)
+      == FcResultMatch)
+    params->autohint = bool_value != FcFalse;
+
+  if (FcPatternGetBool (pattern, FC_EMBEDDED_BITMAP, 0, &bool_value)
+      == FcResultMatch)
+    params->use_bitmaps = bool_value != FcFalse;
+
+  /* Synthetic bold: cairo-ft and Xft honor FC_EMBOLDEN from the match
+     (e.g. fonts.conf rules for families without a real bold face).  */
+  if (FcPatternGetBool (pattern, FC_EMBOLDEN, 0, &bool_value)
+      == FcResultMatch)
+    params->embolden = bool_value != FcFalse;
+
+  /* Glyph-space transform: fontconfig's standard synthetic-oblique
+     rules supply a shear matrix here, which cairo-ft applies via the
+     pattern.  */
+  FcMatrix *matrix;
+  if (FcPatternGetMatrix (pattern, FC_MATRIX, 0, &matrix)
+      == FcResultMatch && matrix)
+    {
+      params->matrix_xx = matrix->xx;
+      params->matrix_xy = matrix->xy;
+      params->matrix_yx = matrix->yx;
+      params->matrix_yy = matrix->yy;
+    }
+
+  if (FcPatternGetInteger (pattern, FC_HINT_STYLE, 0, &int_value)
+      == FcResultMatch)
+    params->hinting = emacs_skia_convert_fontconfig_hint_style (int_value);
+
+  if (FcPatternGetBool (pattern, FC_HINTING, 0, &bool_value)
+      == FcResultMatch && bool_value == FcFalse)
+    params->hinting = EMACS_SKIA_FONT_HINTING_NONE;
+
+  if (FcPatternGetInteger (pattern, FC_RGBA, 0, &int_value)
+      == FcResultMatch)
+    params->subpixel_rendering
+      = emacs_skia_convert_fontconfig_rgba (int_value);
+}
+#endif
+
+static SkFontHinting
+emacs_skia_convert_font_hinting (emacs_skia_font_hinting_t hinting)
+{
+  switch (hinting)
+    {
+    case EMACS_SKIA_FONT_HINTING_NONE:
+      return SkFontHinting::kNone;
+    case EMACS_SKIA_FONT_HINTING_SLIGHT:
+      return SkFontHinting::kSlight;
+    case EMACS_SKIA_FONT_HINTING_NORMAL:
+      return SkFontHinting::kNormal;
+    case EMACS_SKIA_FONT_HINTING_FULL:
+      return SkFontHinting::kFull;
+    }
+
+  return SkFontHinting::kNone;
+}
+
+static void
+emacs_skia_font_apply_render_params (
+  SkFont *font, const emacs_skia_font_render_params_t *params)
+{
+  emacs_skia_font_render_params_t default_params;
+
+  if (!font)
+    return;
+
+  if (!params)
+    {
+      emacs_skia_font_render_params_init (&default_params);
+      params = &default_params;
+    }
+
+  if (!params->antialiasing)
+    font->setEdging (SkFont::Edging::kAlias);
+  else if (params->allow_subpixel_antialiasing
+	   && params->subpixel_rendering
+	      != EMACS_SKIA_FONT_SUBPIXEL_RENDERING_NONE)
+    font->setEdging (SkFont::Edging::kSubpixelAntiAlias);
+  else
+    font->setEdging (SkFont::Edging::kAntiAlias);
+
+  font->setSubpixel (params->antialiasing
+		     && params->subpixel_positioning);
+  font->setForceAutoHinting (params->autohint);
+  font->setEmbeddedBitmaps (params->use_bitmaps);
+  font->setHinting (emacs_skia_convert_font_hinting
+		      (params->antialiasing
+		       ? params->hinting
+		       : EMACS_SKIA_FONT_HINTING_FULL));
+  font->setEmbolden (params->embolden);
+
+  /* FC_MATRIX: SkFont exposes the x-scale and x-shear components,
+     which cover fontconfig's synthetic oblique.  The matrix is given
+     in FreeType's y-up glyph space while SkFont::setSkewX skews in
+     Skia's y-down text space, so the shear sign flips (Skia's own
+     synthetic italic uses a negative skew).  The unrepresentable yx
+     and yy components (rotation, vertical shear/scale) are ignored.  */
+  if (params->matrix_xx > 0)
+    font->setScaleX ((float) params->matrix_xx);
+  font->setSkewX ((float) -params->matrix_xy);
+}
 
 void
 emacs_skia_typeface_destroy (emacs_skia_typeface_t *typeface)
@@ -848,22 +1294,46 @@ emacs_skia_typeface_create_from_fc_pattern (FcPattern *pattern)
 
   FcPatternGetInteger (pattern, FC_INDEX, 0, &index);
 
-  sk_sp<SkFontMgr> fontMgr = get_font_mgr ();
-  if (!fontMgr)
-    {
-      SKIA_LOG_ERROR ("typeface_create_from_fc_pattern: no font manager");
-      return nullptr;
-    }
+  /* SkTypeface is immutable and size-independent, but creating one
+     parses the font file.  Fonts are reopened for every size/weight
+     variant (and on text-scale changes), so cache typefaces by
+     (file, face index) for the session.  The cache has no
+     invalidation: a font file replaced on disk keeps serving the old
+     face until the size cap below clears the cache wholesale, which
+     also bounds it should a session touch an unusual number of
+     faces.  Live emacs_skia_typeface_t objects each hold their own
+     reference, so clearing never invalidates them.  */
+  static constexpr size_t typeface_cache_max = 256;
+  static std::map<std::pair<std::string, int>, sk_sp<SkTypeface>>
+    typeface_cache;
 
-  /* Load the typeface from file with the specified face index */
-  auto typeface
-    = fontMgr->makeFromFile (reinterpret_cast<const char *> (file),
-			     index);
+  auto key = std::make_pair (
+    std::string (reinterpret_cast<const char *> (file)), index);
+  if (typeface_cache.size () >= typeface_cache_max
+      && typeface_cache.find (key) == typeface_cache.end ())
+    typeface_cache.clear ();
+  auto &typeface = typeface_cache[key];
   if (!typeface)
     {
-      SKIA_LOG_ERROR ("typeface_create_from_fc_pattern: failed to load '%s' index %d",
-		      file, index);
-      return nullptr;
+      sk_sp<SkFontMgr> fontMgr = get_font_mgr ();
+      if (!fontMgr)
+	{
+	  SKIA_LOG_ERROR ("typeface_create_from_fc_pattern: no font manager");
+	  typeface_cache.erase (key);
+	  return nullptr;
+	}
+
+      /* Load the typeface from file with the specified face index */
+      typeface
+	= fontMgr->makeFromFile (reinterpret_cast<const char *> (file),
+				 index);
+      if (!typeface)
+	{
+	  SKIA_LOG_ERROR ("typeface_create_from_fc_pattern: failed to load '%s' index %d",
+			  file, index);
+	  typeface_cache.erase (key);
+	  return nullptr;
+	}
     }
 
   return new emacs_skia_typeface_t { typeface };
@@ -871,7 +1341,9 @@ emacs_skia_typeface_create_from_fc_pattern (FcPattern *pattern)
 #endif
 
 emacs_skia_font_t *
-emacs_skia_font_create (emacs_skia_typeface_t *typeface, float size)
+emacs_skia_font_create_with_render_params (
+  emacs_skia_typeface_t *typeface, float size,
+  const emacs_skia_font_render_params_t *params)
 {
   if (!typeface || !typeface->typeface)
     {
@@ -882,9 +1354,17 @@ emacs_skia_font_create (emacs_skia_typeface_t *typeface, float size)
   auto font = new emacs_skia_font_t {
     SkFont (typeface->typeface, size), typeface->typeface
   };
-  font->font.setSubpixel (true);
-  font->font.setHinting (SkFontHinting::kNormal);
+  emacs_skia_font_apply_render_params (&font->font, params);
   return font;
+}
+
+emacs_skia_font_t *
+emacs_skia_font_create (emacs_skia_typeface_t *typeface, float size)
+{
+  emacs_skia_font_render_params_t params;
+
+  emacs_skia_font_render_params_init (&params);
+  return emacs_skia_font_create_with_render_params (typeface, size, &params);
 }
 
 void
@@ -911,7 +1391,6 @@ emacs_skia_font_get_extents (emacs_skia_font_t *font,
   extents->height
     = -sk_metrics.fAscent + sk_metrics.fDescent + sk_metrics.fLeading;
   extents->max_x_advance = sk_metrics.fMaxCharWidth;
-  extents->max_y_advance = 0; /* Horizontal fonts */
 }
 
 void
@@ -941,7 +1420,6 @@ emacs_skia_font_get_glyph_extents (
       extents[i].width = bounds[i].width ();
       extents[i].height = bounds[i].height ();
       extents[i].x_advance = widths[i];
-      extents[i].y_advance = 0; /* Horizontal fonts */
     }
 }
 
@@ -988,9 +1466,113 @@ emacs_skia_image_destroy (emacs_skia_image_t *image)
   delete image;
 }
 
-unsigned char *
-emacs_skia_image_to_rgba_pixels (emacs_skia_image_t *image, int width,
-				 int height, size_t *row_bytes)
+size_t
+emacs_skia_image_size_in_bytes (emacs_skia_image_t *image)
+{
+  if (!image || !image->image)
+    return 0;
+
+  return image->image->imageInfo ().computeMinByteSize ();
+}
+
+int
+emacs_skia_image_width (emacs_skia_image_t *image)
+{
+  if (!image || !image->image)
+    return 0;
+
+  return image->image->width ();
+}
+
+int
+emacs_skia_image_height (emacs_skia_image_t *image)
+{
+  if (!image || !image->image)
+    return 0;
+
+  return image->image->height ();
+}
+
+bool
+emacs_skia_image_make_gl_texture (emacs_skia_gl_context_t *ctx,
+				  emacs_skia_image_t *image,
+				  emacs_skia_backend_texture_t **texture_ref,
+				  unsigned int *texture,
+				  unsigned int *gl_format)
+{
+  if (texture_ref)
+    *texture_ref = nullptr;
+  if (texture)
+    *texture = 0;
+  if (gl_format)
+    *gl_format = 0;
+
+#ifdef SK_GL
+  if (!ctx || !ctx->context || ctx->abandoned || !image || !image->image
+      || !texture_ref || !texture || !gl_format)
+    return false;
+
+  GrBackendTexture backend_texture;
+  SkImages::BackendTextureReleaseProc release_proc;
+  if (!SkImages::MakeBackendTextureFromImage (ctx->context.get (),
+					      image->image, &backend_texture,
+					      &release_proc))
+    return false;
+
+  GrGLTextureInfo texture_info;
+  if (!GrBackendTextures::GetGLTextureInfo (backend_texture, &texture_info)
+      || !texture_info.fID || !texture_info.fFormat)
+    {
+      if (release_proc)
+	release_proc (backend_texture);
+      else
+	ctx->context->deleteBackendTexture (backend_texture);
+      return false;
+    }
+
+  if (!release_proc)
+    {
+      ctx->context->deleteBackendTexture (backend_texture);
+      return false;
+    }
+
+  emacs_skia_backend_texture_t *backend_texture_ref
+    = new emacs_skia_backend_texture_t { backend_texture,
+					 std::move (release_proc) };
+  ctx->context->flushAndSubmit (GrSyncCpu::kNo);
+  *texture_ref = backend_texture_ref;
+  *texture = texture_info.fID;
+  *gl_format = texture_info.fFormat;
+  return true;
+#else
+  (void) ctx;
+  (void) image;
+  (void) texture_ref;
+  return false;
+#endif
+}
+
+void
+emacs_skia_backend_texture_destroy (
+  emacs_skia_backend_texture_t *backend_texture, bool release_texture)
+{
+  if (!backend_texture)
+    return;
+
+#ifdef SK_GL
+  if (release_texture && backend_texture->release_proc)
+    backend_texture->release_proc (backend_texture->texture);
+#else
+  (void) release_texture;
+#endif
+  delete backend_texture;
+}
+
+static unsigned char *
+emacs_skia_image_to_rgba_pixels_with_alpha_type (emacs_skia_image_t *image,
+						 int width, int height,
+						 SkAlphaType alpha_type,
+						 size_t *row_bytes)
 {
   if (row_bytes)
     *row_bytes = 0;
@@ -1005,7 +1587,7 @@ emacs_skia_image_to_rgba_pixels (emacs_skia_image_t *image, int width,
 
   SkImageInfo info = SkImageInfo::Make (width, height,
 					kRGBA_8888_SkColorType,
-					kUnpremul_SkAlphaType);
+					alpha_type);
   unsigned char *pixels
     = static_cast<unsigned char *> (xmalloc (stride * (size_t) height));
   SkPixmap pixmap (info, pixels, stride);
@@ -1019,6 +1601,23 @@ emacs_skia_image_to_rgba_pixels (emacs_skia_image_t *image, int width,
   if (row_bytes)
     *row_bytes = stride;
   return pixels;
+}
+
+unsigned char *
+emacs_skia_image_to_rgba_pixels (emacs_skia_image_t *image, int width,
+				 int height, size_t *row_bytes)
+{
+  return emacs_skia_image_to_rgba_pixels_with_alpha_type
+    (image, width, height, kUnpremul_SkAlphaType, row_bytes);
+}
+
+unsigned char *
+emacs_skia_image_to_premultiplied_rgba_pixels (emacs_skia_image_t *image,
+					       int width, int height,
+					       size_t *row_bytes)
+{
+  return emacs_skia_image_to_rgba_pixels_with_alpha_type
+    (image, width, height, kPremul_SkAlphaType, row_bytes);
 }
 
 emacs_skia_image_t *
@@ -1040,9 +1639,8 @@ emacs_skia_image_create_from_bitmap (const unsigned char *data,
   if ((size_t) height > SIZE_MAX / (size_t) width)
     return nullptr;
 
-  /* Convert 1-bit packed data to 8-bit alpha.
-     Cairo A1 format: MSB first, rows padded to 32-bit boundary.
-     We convert to Skia A8 format for compatibility.  */
+  /* Convert XBM-style 1-bit packed data to 8-bit alpha.  Emacs bitmap
+     data is LSB first with rows padded to STRIDE bytes.  */
   int a8_stride = width;
   size_t a8_size = (size_t) width * (size_t) height;
   std::unique_ptr<uint8_t[]> a8_data (new uint8_t[a8_size]);
@@ -1057,7 +1655,7 @@ emacs_skia_image_create_from_bitmap (const unsigned char *data,
       for (int x = 0; x < width; x++)
 	{
 	  int byte_idx = x / 8;
-	  int bit_idx = 7 - (x % 8); /* MSB first */
+	  int bit_idx = x % 8;
 	  bool bit_set = (src_row[byte_idx] >> bit_idx) & 1;
 	  dst_row[x] = bit_set ? 255 : 0;
 	}
@@ -1201,6 +1799,9 @@ emacs_skia_document_create_pdf (emacs_skia_write_fn write_fn,
     = std::make_unique<CallbackWStream> (write_fn, write_ctx);
 
   SkPDF::Metadata metadata;
+#ifdef SK_PDF_ALLOW_NO_JPEGS
+  metadata.allowNoJpegs = true;
+#endif
   /* Could add metadata like title, creator, etc. here.  */
 
   auto document = SkPDF::MakeDocument (stream.get (), metadata);

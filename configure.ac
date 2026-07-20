@@ -4615,7 +4615,136 @@ if test "${with_skia}" = "yes"; then
     fi
     AC_SUBST([HAVE_SKIA_GL])
 
+    dnl Auto-detect Skia document backends used by x-export-frames.
+    HAVE_SKIA_PDF=no
+    HAVE_SKIA_SVG=no
+    emacs_save_CXXFLAGS=$CXXFLAGS
+    emacs_save_LIBS=$LIBS
+    CXXFLAGS="$emacs_save_CXXFLAGS $SKIA_CFLAGS $SKIA_CXXFLAGS"
+    LIBS="$SKIA_LIBS $emacs_save_LIBS"
+    AC_LANG_PUSH([C++])
+
+    dnl Skia is commonly built without RTTI.  If so, the wrapper's
+    dnl SkWStream subclass must be compiled without RTTI as well.
+    AC_MSG_CHECKING([whether Skia C++ wrapper links with RTTI])
+    AC_LINK_IFELSE(
+      [AC_LANG_PROGRAM([[
+#include "core/SkStream.h"
+class EmacsSkiaConfigureWStream : public SkWStream
+{
+public:
+  bool write(const void *, size_t) override { return true; }
+  void flush() override {}
+  size_t bytesWritten() const override { return 0; }
+};
+	 ]], [[
+EmacsSkiaConfigureWStream stream;
+stream.flush();
+return stream.bytesWritten() == 0 ? 0 : 1;
+	 ]])],
+      [AC_MSG_RESULT([yes])],
+      [
+        AC_MSG_RESULT([no])
+        AC_MSG_CHECKING([whether Skia C++ wrapper links with -fno-rtti])
+        emacs_save_skia_test_CXXFLAGS=$CXXFLAGS
+        CXXFLAGS="$CXXFLAGS -fno-rtti"
+        AC_LINK_IFELSE(
+          [AC_LANG_PROGRAM([[
+#include "core/SkStream.h"
+class EmacsSkiaConfigureWStream : public SkWStream
+{
+public:
+  bool write(const void *, size_t) override { return true; }
+  void flush() override {}
+  size_t bytesWritten() const override { return 0; }
+};
+	     ]], [[
+EmacsSkiaConfigureWStream stream;
+stream.flush();
+return stream.bytesWritten() == 0 ? 0 : 1;
+	     ]])],
+          [
+            SKIA_CXXFLAGS="$SKIA_CXXFLAGS -fno-rtti"
+            CXXFLAGS="$emacs_save_CXXFLAGS $SKIA_CFLAGS $SKIA_CXXFLAGS"
+            AC_MSG_RESULT([yes])
+          ],
+          [
+            CXXFLAGS=$emacs_save_skia_test_CXXFLAGS
+            AC_MSG_RESULT([no])
+            AC_MSG_ERROR([Skia C++ wrapper cannot link an SkWStream subclass.
+Use a Skia build with RTTI or a compiler that supports -fno-rtti.])
+          ])
+      ])
+
+    AC_MSG_CHECKING([for Skia PDF document support])
+    AC_LINK_IFELSE(
+      [AC_LANG_PROGRAM([[
+#include "docs/SkPDFDocument.h"
+#include "core/SkStream.h"
+	 ]], [[
+SkDynamicMemoryWStream stream;
+SkPDF::Metadata metadata;
+auto document = SkPDF::MakeDocument(&stream, metadata);
+return document ? 0 : 1;
+	 ]])],
+      [
+        HAVE_SKIA_PDF=yes
+        AC_DEFINE([SK_PDF], [1],
+          [Define to 1 if Skia PDF support is available.])
+        SKIA_CFLAGS="$SKIA_CFLAGS -DSK_PDF=1"
+        AC_MSG_RESULT([yes])
+      ],
+      [AC_MSG_RESULT([no])])
+
+    if test "$HAVE_SKIA_PDF" = "yes"; then
+      AC_MSG_CHECKING([whether Skia PDF metadata supports allowNoJpegs])
+      AC_COMPILE_IFELSE(
+        [AC_LANG_PROGRAM([[
+#include "docs/SkPDFDocument.h"
+	 ]], [[
+SkPDF::Metadata metadata;
+metadata.allowNoJpegs = true;
+return metadata.allowNoJpegs ? 0 : 1;
+	 ]])],
+        [
+          AC_DEFINE([SK_PDF_ALLOW_NO_JPEGS], [1],
+            [Define to 1 if Skia PDF metadata supports allowNoJpegs.])
+          SKIA_CFLAGS="$SKIA_CFLAGS -DSK_PDF_ALLOW_NO_JPEGS=1"
+          AC_MSG_RESULT([yes])
+        ],
+        [AC_MSG_RESULT([no])])
+    fi
+
+    AC_MSG_CHECKING([for Skia SVG canvas support])
+    AC_LINK_IFELSE(
+      [AC_LANG_PROGRAM([[
+#include "svg/SkSVGCanvas.h"
+#include "core/SkCanvas.h"
+#include "core/SkRect.h"
+#include "core/SkStream.h"
+	 ]], [[
+SkDynamicMemoryWStream stream;
+SkRect bounds = SkRect::MakeWH(1, 1);
+auto canvas = SkSVGCanvas::Make(bounds, &stream);
+return canvas ? 0 : 1;
+	 ]])],
+      [
+        HAVE_SKIA_SVG=yes
+        AC_DEFINE([SK_SVG], [1],
+          [Define to 1 if Skia SVG support is available.])
+        SKIA_CFLAGS="$SKIA_CFLAGS -DSK_SVG=1"
+        AC_MSG_RESULT([yes])
+      ],
+      [AC_MSG_RESULT([no])])
+
+    AC_LANG_POP([C++])
+    CXXFLAGS=$emacs_save_CXXFLAGS
+    LIBS=$emacs_save_LIBS
+    AC_SUBST([HAVE_SKIA_PDF])
+    AC_SUBST([HAVE_SKIA_SVG])
+
     AC_SUBST([SKIA_CFLAGS])
+    AC_SUBST([SKIA_CXXFLAGS])
     AC_SUBST([SKIA_LIBS])
   else
     AC_MSG_RESULT([no])

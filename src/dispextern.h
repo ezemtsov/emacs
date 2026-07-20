@@ -3212,8 +3212,10 @@ struct image
   void *cr_data;
 #endif
 #ifdef USE_SKIA
-  /* Skia image for this image (separate from cr_data for hybrid builds).  */
+  /* Skia image for this image.  */
   void *skia_data;
+  /* Process-unique resource key for Skia backend caches.  */
+  uintmax_t skia_resource_key;
   /* Image transformation to apply at Skia draw time.  */
   bool skia_transform_p;
   double skia_transform[3][3];

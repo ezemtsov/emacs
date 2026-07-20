@@ -416,8 +416,21 @@ cr_put_image_to_cr_data (struct image *img)
 #endif /* USE_CAIRO || USE_SKIA */
 
 #ifdef USE_SKIA
+static uintmax_t image_next_skia_resource_key;
+
+static uintmax_t
+image_make_skia_resource_key (void)
+{
+  if (++image_next_skia_resource_key == 0)
+    ++image_next_skia_resource_key;
+  return image_next_skia_resource_key;
+}
+
 /* Create a Skia image from pixel containers.
-   This converts the pixel data into a Skia image for rendering.  */
+   This converts the pixel data into a Skia image for rendering.
+   Like cr_create_surface_from_pix_containers, ownership of the pixel
+   buffers is transferred: img->pixmap->data is premultiplied in place
+   and handed to the Skia image, and the mask data is freed.  */
 static void
 skia_put_image_to_skia_data (struct image *img)
 {
@@ -438,30 +451,27 @@ skia_put_image_to_skia_data (struct image *img)
 	  img->load_failed_p = 1;
 	  return;
 	}
-      /* Create a copy of the data since Skia needs to own it.
-	 For Skia, we create a copy with premultiplied alpha.  */
-      ptrdiff_t data_size;
-      if (ckd_mul (&data_size, (ptrdiff_t) stride, (ptrdiff_t) height))
-	{
-	  img->load_failed_p = 1;
-	  return;
-	}
-      unsigned char *data_copy = xmalloc (data_size);
-      memcpy (data_copy, data, data_size);
 
       Emacs_Pix_Context mask = img->mask && img->mask->data ? img->mask : NULL;
-      if (!image_argb_pixels_prepare (data_copy, width, height, stride,
+      if (!image_argb_pixels_prepare (data, width, height, stride,
 				      mask, true))
 	{
-	  xfree (data_copy);
 	  img->load_failed_p = 1;
 	  return;
 	}
 
+      /* The Skia image owns DATA from here on (it is freed even on
+	 failure), and the premultiplied pixels embed the mask.  */
       img->skia_data
 	= emacs_skia_image_create_from_bgra_pixels (width, height,
-						    data_copy, stride,
+						    data, stride,
 						    mask != NULL);
+      img->pixmap->data = NULL;
+      if (mask)
+	{
+	  xfree (mask->data);
+	  mask->data = NULL;
+	}
       if (!img->skia_data)
 	img->load_failed_p = 1;
     }
@@ -1887,6 +1897,9 @@ make_image (Lisp_Object spec, EMACS_UINT hash)
   img->ascent = DEFAULT_IMAGE_ASCENT;
   img->hash = hash;
   img->corners[BOT_CORNER] = -1; /* Full image */
+#ifdef USE_SKIA
+  img->skia_resource_key = image_make_skia_resource_key ();
+#endif
   return img;
 }
 
@@ -1996,12 +2009,6 @@ prepare_image_for_display (struct frame *f, struct image *img)
 	     we have img->pixmap->data/img->mask->data.  */
 	  IMAGE_BACKGROUND (img, f, img->pixmap);
 	  IMAGE_BACKGROUND_TRANSPARENT (img, f, img->mask);
-# ifdef USE_SKIA
-	  /* Create Skia image BEFORE cr_put_image_to_cr_data,
-	     which frees the pixel data.  */
-	  if (img->skia_data == NULL)
-	    skia_put_image_to_skia_data (img);
-# endif
 	  cr_put_image_to_cr_data (img);
 	  if (img->cr_data == NULL)
 	    {
@@ -2683,6 +2690,15 @@ image_size_in_bytes (struct image *img)
   Emacs_Pixmap msk = img->mask;
   if (msk)
     size += msk->height * msk->bytes_per_line;
+
+#elif defined USE_SKIA
+  if (img->skia_data)
+    size += emacs_skia_image_size_in_bytes (img->skia_data);
+  else if (img->pixmap && img->pixmap->data)
+    size += img->pixmap->height * img->pixmap->bytes_per_line;
+
+  if (img->mask && img->mask->data)
+    size += img->mask->height * img->mask->bytes_per_line;
 
 #elif defined HAVE_X_WINDOWS || defined HAVE_ANDROID
   /* Use a nominal depth of 24 and a bpp of 32 for pixmap and 1 bpp
@@ -3587,22 +3603,6 @@ image_set_transform (struct frame *f, struct image *img)
   memcpy (img->skia_transform, matrix, sizeof img->skia_transform);
   img->skia_transform_smoothing = smoothing;
   img->skia_transform_p = true;
-#  ifdef USE_CAIRO
-  /* For hybrid builds, also store in Cairo format for compatibility.
-   */
-  {
-    cairo_matrix_t cr_matrix
-      = { matrix[0][0], matrix[0][1], matrix[1][0],
-	  matrix[1][1], matrix[2][0], matrix[2][1] };
-    cairo_pattern_t *pattern = cairo_pattern_create_rgb (0, 0, 0);
-    cairo_pattern_set_matrix (pattern, &cr_matrix);
-    cairo_pattern_set_filter (pattern, smoothing
-					 ? CAIRO_FILTER_BEST
-					 : CAIRO_FILTER_NEAREST);
-    /* Dummy solid color pattern just to record pattern matrix.  */
-    img->cr_data = pattern;
-  }
-#  endif
 # elif defined USE_CAIRO
   cairo_matrix_t cr_matrix
     = { matrix[0][0], matrix[0][1], matrix[1][0],
