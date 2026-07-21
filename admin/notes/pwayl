@@ -1,0 +1,138 @@
+NOTES ON THE NATIVE WAYLAND BACKEND
+
+Copyright (C) 2026 Free Software Foundation, Inc.
+See the end of the file for license conditions.
+
+This backend makes Emacs a native Wayland client: it talks to the
+compositor directly with libwayland, with no GTK, GDK or Cairo in the
+loop.  Frames are rendered with Skia over EGL/OpenGL, reusing the Skia
+core that also backs the PGTK '--with-skia' build.  Configure with
+'--with-pwayl --with-skia'.
+
+* File layout
+
+pwaylterm.c      Renderer-neutral core: display connection and registry,
+              event loop, keyboard (xkbcommon) and pointer input,
+              client-side key repeat, monitors and fractional scale,
+              frame/surface lifecycle (xdg-shell toplevels, subsurface
+              child frames, xdg_popup override-redirect frames),
+              text-input-v3 IME, damage tracking, present sequencing
+              (frame callbacks, presentation-time feedback), terminal
+              hooks, and the redisplay-interface drawing bodies.
+pwaylterm.h      Display/frame output structs and the backend's extern API.
+pwaylrender.h    The renderer seam (see below).
+pwaylskia.c      The Skia/EGL render engine behind the seam: EGL display
+              and window surfaces, the persistent offscreen render
+              framebuffer, buffer-age repair and swap-with-damage, the
+              display-wide GPU resource cache for image textures,
+              scroll blits, frame export (PNG/PDF/SVG), visible bell.
+pwaylfns.c       Frame construction and display-query DEFUNs (adapted
+              from pgtkfns.c), tooltip support, monitor attributes.
+pwaylselect.c    Clipboard, primary selection and drag-and-drop over
+              wl_data_device / zwp_primary_selection; MIME + pipe fd
+              based, no ICCCM atoms.
+pwaylmenu.c      menu_show_hook/popup_dialog_hook bridge: converts the
+              menu_items vector into a Lisp model and calls
+              term/pwayl-win.el, which renders popup menus in child
+              frames and runs the selection loop.
+pwaylgui.h       Toolkit-free replacements for the X types dispextern.h
+              expects (Emacs_Cursor, rectangles, size hints).
+lisp/term/pwayl-win.el
+              window-system initialization, selection glue, DnD, IME
+              preedit overlay, tooltip frames, and the popup-menu
+              renderer used by pwaylmenu.c.
+
+* The renderer seam (pwaylrender.h)
+
+The neutral core never touches Skia, EGL or GL directly.  Its view of
+the renderer is:
+
+  - struct pwayl_skia_display / struct pwayl_skia_frame, embedded as the
+    `skia' member of pwayl_display_info / pwayl_frame_output;
+  - the function interface in pwaylrender.h: display init/release, frame
+    render-target create/resize/destroy, make-current, back-buffer
+    draw and swap for a pwayl_present_transaction, scroll copy, image
+    texture lookup, visible bell, and frame export.
+
+Renderer selection is compile-time (the xterm.c USE_CAIRO precedent).
+A future alternative renderer -- e.g. Cairo drawing into wl_shm
+buffers, which would drop the Skia and EGL dependencies -- implements
+pwaylrender.h and provides `#else' branches for the Skia calls in the
+redisplay drawing bodies, exactly as pgtkterm.c does for its two
+renderers.  The present contract it must honor: the neutral core
+queues its frame callback and presentation feedback before the swap
+call, and the swap publishes the buffer (eglSwapBuffers semantics
+today; explicit attach/damage_buffer/commit for an shm renderer).
+
+The persistent offscreen framebuffer exists because Emacs redisplay is
+incremental -- it assumes the previous frame's pixels survive -- while
+a wayland-egl swapchain leaves the back buffer undefined after each
+swap.  Skia draws into that framebuffer; presents blit the damaged
+region to the window and swap.
+
+* Presentation
+
+Presents are transactional (pwayl_present_transaction) and throttled by
+wl_surface.frame callbacks, with wp_presentation feedback used for
+timing statistics when enabled.  Compositors may withhold frame
+callbacks (e.g. for occluded surfaces), so a deferred present stops
+waiting after PWAYL_FRAME_CALLBACK_TIMEOUT_MS and presents anyway.
+Damage is tracked in bounded per-frame regions (device pixels); the
+experimental `pwayl-partial-present' restricts swaps to damaged
+regions when EGL supports buffer age + swap-with-damage.
+
+Coordinates: canvas drawing is in logical pixels (the scale is baked
+into the Skia canvas); the snapshot/readback/blit layer works in
+device pixels.  Fractional scale comes from wp_fractional_scale_v1
+with wp_viewporter mapping the buffer to the logical size.
+
+* Protocols
+
+Bound from the registry: wl_compositor, wl_subcompositor, wl_shm (for
+cursor themes), wl_seat, wl_output, xdg_wm_base, wp_viewporter,
+wp_fractional_scale_manager_v1, wl_data_device_manager,
+zwp_primary_selection_device_manager_v1, zwp_text_input_manager_v3,
+zxdg_decoration_manager_v1, zxdg_output_manager_v1, wp_presentation,
+xdg_activation_v1.  Protocol C sources are generated at build time by
+wayland-scanner from wayland-protocols (see src/Makefile.in); nothing
+generated is checked in.
+
+* Event loop
+
+The display fd is registered with add_read_fd; pwayl_read_socket runs
+the select-safe libwayland dance (dispatch_pending -> flush ->
+prepare_read -> poll -> read_events/cancel_read) plus client-side key
+repeat (timerfd) and deferred text-input/DnD work, then flushes the
+buffered input-event queue.
+
+* Known limitations
+
+  - No absolute frame positioning or pointer warping (Wayland does not
+    expose them; see etc/PROBLEMS).
+  - No client-side decorations; xdg-decoration server-side only.
+  - wl_touch, dmabuf/explicit-sync presentation are not implemented.
+
+* Testing
+
+test/lisp/term/pwayl-tests.el holds pure-Lisp tests for the menu and
+tooltip geometry code; they run in batch on any Wayland build.  The
+development-only integration suite (pwayl-integration-tests.el)
+exercises rendering and presentation through DEFUNs compiled in with
+'--enable-pwayl-skia-test-hooks' (textually included from
+wl*-tests.inc); it needs a live compositor.
+
+
+This file is part of GNU Emacs.
+
+GNU Emacs is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+GNU Emacs is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.

@@ -3693,6 +3693,28 @@ this command:
 
 Another reason may be an unsupported macOS version. For example: macOS 12.
 
+* Runtime problems specific to the native Wayland build
+
+** Frame positions cannot be read or changed.
+
+Wayland compositors do not let clients know or control where their
+windows are placed on the screen.  Functions such as 'frame-position'
+and 'set-frame-position' therefore do nothing on this port; frame
+coordinates reported to Lisp are relative to the frame itself.  Child
+frames, which Emacs positions relative to their parent, are not
+affected.
+
+** The mouse pointer cannot be warped.
+
+The Wayland protocol has no way for a client to move the pointer, so
+'set-mouse-position' and related functions have no effect.
+
+** Some window managers do not provide server-side decorations.
+
+When the compositor does not support the xdg-decoration protocol
+(GNOME's Mutter, for instance), frames appear without title bars and
+borders.  Emacs does not currently draw client-side decorations.
+
 * Runtime problems specific to PGTK build
 
 ** Whether a display server is available cannot be automatically detected.
