@@ -1,0 +1,206 @@
+NOTES ON THE NATIVE WAYLAND BACKEND
+
+Copyright (C) 2026 Free Software Foundation, Inc.
+See the end of the file for license conditions.
+
+This backend makes Emacs a native Wayland client: it talks to the
+compositor directly with libwayland, with no GTK, GDK or Cairo in the
+loop.  Frames are rendered with Skia over EGL/OpenGL through the C
+interface in src/skia_support.cc and the font driver in
+src/skiafont.c.  Configure with '--with-pwayl'.
+
+* File layout
+
+pwaylterm.c      Renderer-neutral core: display connection and registry,
+                 event loop, keyboard (xkbcommon) and pointer input,
+                 client-side key repeat, monitors and fractional scale,
+                 frame/surface lifecycle (xdg-shell toplevels, subsurface
+                 child frames, xdg_popup override-redirect frames),
+                 damage tracking, present sequencing (frame callbacks),
+                 terminal hooks, and the redisplay-interface drawing
+                 bodies.
+pwaylterm.h      Display/frame output structs and the backend's extern API.
+pwaylim.c        Input methods over text-input-v3 and text conversion.
+pwaylrender.h    The renderer seam (see below).
+pwaylskia.c      The Skia/EGL render engine behind the seam: EGL display,
+                 the window buffers, the persistent offscreen render
+                 framebuffer, the display-wide cache of Skia-owned GPU
+                 images, scroll blits, frame export (PNG/PDF/SVG).
+pwaylfns.c       Frame construction and display-query DEFUNs (adapted
+                 from pgtkfns.c), tooltip support, monitor attributes.
+pwaylselect.c    Clipboard, primary selection and drag-and-drop over
+                 wl_data_device / zwp_primary_selection; MIME + pipe fd
+                 based, no ICCCM atoms.
+pwaylmenu.c      menu_show_hook/popup_dialog_hook bridge: converts the
+                 menu_items vector into a Lisp model and calls
+                 term/pwayl-win.el, which renders popup menus in child
+                 frames and runs the selection loop.
+pwaylgui.h       Toolkit-free replacements for the X types dispextern.h
+                 expects (Emacs_Cursor, rectangles, size hints).
+skia_support.cc  C interface to the Skia C++ API: surfaces, canvases,
+                 paints, images, typefaces and the GL context.
+skiafont.c       Font drivers that draw FreeType fonts with Skia.
+lisp/term/pwayl-win.el
+                 window-system initialization, selection glue, DnD, IME
+                 preedit overlay, tooltip frames, and the popup-menu
+                 renderer used by pwaylmenu.c.
+
+* The renderer seam (pwaylrender.h)
+
+The neutral core owns no EGL or GL state; buffers, contexts and
+presentation go through pwaylrender.h.  Its redisplay drawing bodies
+do call the Skia C interface (skia_support.h) directly, under
+USE_SKIA.  Its view of the renderer is:
+
+  - struct pwayl_skia_display / struct pwayl_skia_frame, embedded as the
+    'skia' member of pwayl_display_info / pwayl_frame_output;
+  - the function interface in pwaylrender.h: display init/release, frame
+    render-target create/resize/destroy, make-current, window buffer
+    draw and commit for a pwayl_present_transaction, scroll copy, image
+    texture lookup, and frame export.
+
+Renderer selection is compile-time (the xterm.c USE_CAIRO precedent).
+A future alternative renderer -- e.g. Cairo drawing into wl_shm
+buffers, which would drop the Skia and EGL dependencies -- implements
+pwaylrender.h and provides '#else' branches for the Skia calls in the
+redisplay drawing bodies, exactly as pgtkterm.c does for its two
+renderers.  The present contract it must honor: the neutral core
+queues its frame callback before the renderer commits the window
+buffer (attach, damage_buffer and commit on the wl_surface).
+
+The persistent offscreen framebuffer exists because Emacs redisplay is
+incremental -- it assumes the previous frame's pixels survive -- while
+a window buffer that comes back from the compositor holds an older
+frame.  Skia draws into that framebuffer, and a present blits it to a
+window buffer.
+
+Window buffers are dmabufs the frame allocates on the device the
+compositor names in its linux-dmabuf feedback, and hands over as
+wl_buffers created with create_immed.  The EGL display is opened on
+that device with the GBM platform, not on the Wayland connection: the
+EGL Wayland platform would create the buffers inside EGL calls, which
+on NVIDIA block on the compositor with a lock of the whole process
+held.
+
+* Contexts and the GPU image cache
+
+A display connection has exactly one EGL context and one Skia
+(Ganesh) context, which is current without a surface.  Frames own
+only their window buffers, the render framebuffer and the Skia
+surface wrapping it.  Skia requires one GrDirectContext per GL
+context, so the two go together.
+
+Images drawn more than once are uploaded into a display-wide cache as
+GPU images that Skia owns (SkImages::TextureFromImage, unbudgeted,
+mipmapped) and drawn like any other image; simple scales are drawn
+scaled with mipmapped sampling.  Evicting an entry drops the image
+with the display context current.  Skia keeps the texture alive while
+a pending recording still uses it and may keep a released texture as a
+scratch resource for reuse, so eviction never deletes GL objects by
+hand.  Never steal a texture out of a Skia image with
+MakeBackendTextureFromImage: on the GL backend the release proc Skia
+returns is a no-op and the texture leaks.
+
+A canvas image is cached as a writable texture (an SkSurface, drawn
+through its temporary image) and rewritten from the pixel buffer of the
+canvas after each refresh; its raster image is brought up to date only
+when it is drawn without a texture.
+
+* Presentation
+
+Presents are transactional (pwayl_present_transaction) and throttled by
+wl_surface.frame callbacks.  Compositors may withhold frame
+callbacks (e.g. for occluded surfaces), so a deferred present stops
+waiting after PWAYL_FRAME_CALLBACK_TIMEOUT_MS and presents anyway.
+Damage is tracked in bounded per-frame regions (device pixels) and
+passed to the compositor with the commit.
+
+Unlike on other window systems, the hollow, bar and hbar cursors of a
+frame's selected window are not drawn into the persistent framebuffer.
+They are kept as a cursor overlay (struct pwayl_cursor_overlay) that
+each present paints over the window buffer, so moving or blinking such
+a cursor redraws no glyphs.  Box cursors, and the cursors of other
+windows, are drawn by redisplay as usual.
+
+Coordinates: frames lay out and draw in device pixels, as on X11.  A
+display has one scale, the largest among its outputs, and it plays the
+part Xft.dpi plays on X11: the font resolution is 96 dpi times it, and
+every frame renders at it.  Sizes and positions convert between device
+and logical pixels only at the protocol boundary, and wp_viewporter
+maps the buffer to the logical window size, so a frame on an output
+with a smaller scale is downscaled by the compositor while its metrics
+stay the same as everywhere else.  'display-monitor-attributes-list'
+reports geometry in device pixels and that scale as every monitor's
+'scale-factor'; 'frame-scale-factor' stays 1.
+
+An output's scale is read from its xdg-output size against its mode,
+falling back to the fractional scale the compositor preferred and then
+to the integer wl_output scale.  When connecting or disconnecting an
+output changes the maximum, the fonts of every frame are reopened once
+and each frame is laid out again at the new scale; a decrease waits a
+moment so that a flapping output costs nothing.  See
+pwayl_update_display_scale and pwayl_new_font.
+
+* Protocols
+
+Bound from the registry: wl_compositor, wl_subcompositor, wl_shm
+(cursor themes and the drag icon), wl_seat, wl_output, xdg_wm_base,
+zwp_linux_dmabuf_v1 (version 4, required), wp_viewporter,
+wp_fractional_scale_manager_v1, wl_data_device_manager,
+zwp_primary_selection_device_manager_v1, zwp_text_input_manager_v3,
+zxdg_decoration_manager_v1, zxdg_output_manager_v1,
+xdg_activation_v1.  Protocol C sources are generated at build time by
+wayland-scanner from wayland-protocols (see src/Makefile.in); nothing
+generated is checked in.
+
+* Event loop
+
+The display fd is registered with add_read_fd and, as on X, with
+SIGIO, so events are served while Emacs blocks in a subprocess;
+pwayl_read_socket runs the select-safe libwayland dance
+(dispatch_pending -> flush -> prepare_read -> poll ->
+read_events/cancel_read) plus client-side key repeat (timerfd) and
+deferred text-input/DnD work, then flushes the buffered input-event
+queue.
+
+* Selections
+
+Emacs converts a selection to every target it advertises when it takes
+ownership, and serves requests from those bytes: the requests arrive
+inside Wayland dispatch, where Lisp must not run.
+
+* Popup menus
+
+Popup menus are child frames made by term/pwayl-win.el.  The frame
+parameters 'pwayl--menu' and 'pwayl--popup-grab' it gives them are
+internal to that code: the first marks a frame as a level of a menu,
+the second asks x-create-frame for an xdg_popup grab.
+
+* Known limitations
+
+  - No absolute frame positioning or pointer warping (Wayland does not
+    expose them; see etc/PROBLEMS).
+  - No client-side decorations; xdg-decoration server-side only.
+  - Explicit-sync presentation is not implemented.
+
+* Testing
+
+test/lisp/term/pwayl-win-tests.el holds pure-Lisp tests for the menu and
+tooltip geometry code; they run in batch on an Emacs configured
+'--with-pwayl'.
+
+
+This file is part of GNU Emacs.
+
+GNU Emacs is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+GNU Emacs is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.

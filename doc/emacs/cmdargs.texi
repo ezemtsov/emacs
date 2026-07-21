@@ -823,7 +823,8 @@ the network library at startup, instead of waiting until the first
 time it is required.
 
 @item WAYLAND_DISPLAY
-Pgtk Emacs (built with @option{--with-pgtk}) can run on Wayland natively.
+Emacs built with @option{--with-pgtk} or @option{--with-pwayl} runs on
+Wayland natively.
 @env{WAYLAND_DISPLAY} specifies the connection to the compositor.
 
 @item emacs_dir
