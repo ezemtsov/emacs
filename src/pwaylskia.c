@@ -1632,11 +1632,17 @@ pwayl_back_buffer_repair_damage (struct frame *f,
   EGLint age = 0;
 
   *repair_damage = *frame_damage;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  out->present_last_buffer_age = -1;
+#endif
   /* Partial present is opt-in.  The persistent render FBO remains the
      source of truth either way; the default path favors robust full-buffer
      publication over EGL buffer-age/damage-swap edge cases.  */
   if (!pwayl_partial_present_enabled_p ())
     {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      out->present_last_buffer_age = -3;
+#endif
       pwayl_damage_region_set_full (repair_damage);
       return false;
     }
@@ -1650,10 +1656,16 @@ pwayl_back_buffer_repair_damage (struct frame *f,
   if (!eglQuerySurface (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
 			EGL_BUFFER_AGE_EXT, &age))
     {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      out->present_last_buffer_age = -2;
+#endif
       pwayl_damage_region_set_full (repair_damage);
       return false;
     }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  out->present_last_buffer_age = age;
+#endif
   if (age <= 0 || age > PWAYL_DAMAGE_HISTORY_SIZE + 1)
     {
       pwayl_damage_region_set_full (repair_damage);
@@ -2126,10 +2138,33 @@ pwayl_note_copy_area_path (struct pwayl_frame_output *out,
 			const struct pwayl_damage_rect *dst_rect,
 			bool gl_path, bool success)
 {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  if (!out)
+    return;
+
+  if (success)
+    {
+      if (gl_path)
+	out->copy_area_gl_count++;
+      else
+	out->copy_area_fallback_count++;
+
+      if (dst_rect && dst_rect->valid)
+	{
+	  out->copy_area_last_x = dst_rect->x;
+	  out->copy_area_last_y = dst_rect->y;
+	  out->copy_area_last_width = dst_rect->width;
+	  out->copy_area_last_height = dst_rect->height;
+	}
+    }
+  else
+    out->copy_area_failure_count++;
+#else
   (void) out;
   (void) dst_rect;
   (void) gl_path;
   (void) success;
+#endif
 }
 
 /* Record a clean copy decline: the per-edge device snapping refused the
@@ -2139,7 +2174,12 @@ pwayl_note_copy_area_path (struct pwayl_frame_output *out,
 static void
 pwayl_note_copy_area_declined (struct pwayl_frame_output *out)
 {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  if (out)
+    out->copy_area_declined_count++;
+#else
   (void) out;
+#endif
 }
 
 static bool
@@ -2194,6 +2234,9 @@ pwayl_copy_surface_area_gl (struct frame *f, int src_x, int src_y,
 	 scroll copies that happen before normal Skia drawing resumes.  */
       emacs_skia_surface_flush (out->skia.surface);
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      out->copy_area_prepare_count++;
+#endif
       if (batched)
 	out->skia.copy_batch_ready = true;
     }
@@ -3126,3 +3169,7 @@ pwayl_render_release_display (struct pwayl_display_info *dpyinfo)
       dpyinfo->skia.egl_dpy = EGL_NO_DISPLAY;
     }
 }
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+#include "pwaylskia-tests.inc"
+#endif /* PWAYL_SKIA_TEST_HOOKS */

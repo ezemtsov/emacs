@@ -581,6 +581,9 @@ pwayl_frame_callback_done (void *data, struct wl_callback *callback,
   if (out && out->frame_callback == callback)
     {
       out->frame_callback = NULL;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      out->frame_callback_done_count++;
+#endif
       wl_callback_destroy (callback);
 
       if (out->pending_present && !buffer_flipping_blocked_p ())
@@ -630,7 +633,14 @@ pwayl_presentation_feedback_sync_output (void *data,
 				      struct wp_presentation_feedback *feedback,
 				      struct wl_output *output)
 {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  struct pwayl_presentation_feedback_record *record = data;
+
+  if (record->out)
+    record->out->presentation_feedback_sync_output_count++;
+#else
   (void) data;
+#endif
 }
 
 static void
@@ -644,7 +654,21 @@ pwayl_presentation_feedback_presented (void *data,
   struct pwayl_presentation_feedback_record *record = data;
   struct pwayl_frame_output *out = record->out;
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  if (out)
+    {
+      out->presentation_feedback_presented_count++;
+      out->presentation_feedback_last_time_sec
+	= ((uint64_t) tv_sec_hi << 32) | tv_sec_lo;
+      out->presentation_feedback_last_time_nsec = tv_nsec;
+      out->presentation_feedback_last_refresh = refresh;
+      out->presentation_feedback_last_sequence
+	= ((uint64_t) seq_hi << 32) | seq_lo;
+      out->presentation_feedback_last_flags = flags;
+    }
+#else
   (void) out;
+#endif
 
   /* The protocol delivers exactly one presented/discarded event; the
      proxy must be destroyed here or it leaks per present.  */
@@ -656,6 +680,11 @@ pwayl_presentation_feedback_discarded (void *data,
 				    struct wp_presentation_feedback *feedback)
 {
   struct pwayl_presentation_feedback_record *record = data;
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  if (record->out)
+    record->out->presentation_feedback_discarded_count++;
+#endif
 
   pwayl_presentation_feedback_forget (record, true);
 }
@@ -671,8 +700,12 @@ pwayl_presentation_feedback_listener =
 static bool
 pwayl_presentation_feedback_enabled (struct pwayl_frame_output *out)
 {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  return out && out->presentation_feedback_enabled;
+#else
   (void) out;
   return false;
+#endif
 }
 
 static struct pwayl_presentation_feedback_record *
@@ -700,6 +733,9 @@ pwayl_request_presentation_feedback (struct frame *f)
 					 record);
   record->next = out->presentation_feedbacks;
   out->presentation_feedbacks = record;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  out->presentation_feedback_requested_count++;
+#endif
   return record;
 }
 
@@ -860,6 +896,56 @@ pwayl_damage_rects_touch_or_overlap (const struct pwayl_damage_rect *a,
 	  && a->y <= b->y + b->height
 	  && b->y <= a->y + a->height);
 }
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+static void
+pwayl_damage_rect_clear (struct pwayl_damage_rect *rect)
+{
+  rect->valid = false;
+  rect->x = rect->y = rect->width = rect->height = 0;
+}
+
+static uintmax_t
+pwayl_damage_rect_pixels (const struct pwayl_damage_rect *rect)
+{
+  return rect->valid && rect->width > 0 && rect->height > 0
+    ? (uintmax_t) rect->width * rect->height : 0;
+}
+
+void
+pwayl_damage_region_bounds (struct pwayl_frame_output *out,
+			 const struct pwayl_damage_region *region,
+			 struct pwayl_damage_rect *bounds)
+{
+  pwayl_damage_rect_clear (bounds);
+  if (region->full)
+    {
+      pwayl_damage_rect_set_full (out, bounds);
+      return;
+    }
+
+  for (int i = 0; i < region->nrects; ++i)
+    pwayl_damage_rect_union (bounds, &region->rects[i]);
+}
+
+static uintmax_t
+pwayl_damage_region_pixels (struct pwayl_frame_output *out,
+			 const struct pwayl_damage_region *region)
+{
+  uintmax_t pixels = 0;
+
+  if (region->full)
+    {
+      struct pwayl_damage_rect full;
+      pwayl_damage_rect_set_full (out, &full);
+      return pwayl_damage_rect_pixels (&full);
+    }
+
+  for (int i = 0; i < region->nrects; ++i)
+    pixels += pwayl_damage_rect_pixels (&region->rects[i]);
+  return pixels;
+}
+#endif
 
 static bool
 pwayl_damage_region_add_rect (struct pwayl_frame_output *out,
@@ -1082,8 +1168,32 @@ static void
 pwayl_note_frame_present_queued (struct pwayl_frame_output *out,
 			      const struct pwayl_damage_region *damage)
 {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  struct pwayl_damage_rect bounds;
+
+  if (!out || !damage || !pwayl_damage_region_valid (damage))
+    return;
+
+  pwayl_damage_region_bounds (out, damage, &bounds);
+  if (pwayl_damage_region_is_full (damage))
+    {
+      out->present_queue_full_count++;
+      out->present_queue_full_pixels += pwayl_damage_region_pixels (out, damage);
+    }
+  else
+    {
+      out->present_queue_area_count++;
+      out->present_queue_area_pixels += pwayl_damage_region_pixels (out, damage);
+    }
+
+  out->present_queue_last_x = bounds.x;
+  out->present_queue_last_y = bounds.y;
+  out->present_queue_last_width = bounds.width;
+  out->present_queue_last_height = bounds.height;
+#else
   (void) out;
   (void) damage;
+#endif
 }
 
 static void
@@ -1119,16 +1229,45 @@ void
 pwayl_note_present_draw (struct pwayl_frame_output *out,
 		      const struct pwayl_damage_region *damage)
 {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  struct pwayl_damage_rect bounds;
+
+  if (!out)
+    return;
+
+  pwayl_damage_region_bounds (out, damage, &bounds);
+  out->present_draw_count++;
+  out->present_draw_pixels += pwayl_damage_region_pixels (out, damage);
+  if (pwayl_damage_region_is_full (damage))
+    out->present_draw_full_clip_count++;
+  out->present_draw_last_x = bounds.x;
+  out->present_draw_last_y = bounds.y;
+  out->present_draw_last_width = bounds.width;
+  out->present_draw_last_height = bounds.height;
+#else
   (void) out;
   (void) damage;
+#endif
 }
 
 static void
 pwayl_note_present_swap (struct pwayl_frame_output *out,
 		      const struct pwayl_damage_region *damage)
 {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  struct pwayl_damage_rect bounds;
+
+  pwayl_damage_region_bounds (out, damage, &bounds);
+  out->present_swap_count++;
+  out->present_swap_pixels += pwayl_damage_region_pixels (out, damage);
+  out->present_swap_last_x = bounds.x;
+  out->present_swap_last_y = bounds.y;
+  out->present_swap_last_width = bounds.width;
+  out->present_swap_last_height = bounds.height;
+#else
   (void) out;
   (void) damage;
+#endif
 }
 
 static void
@@ -1356,12 +1495,19 @@ pwayl_present_or_defer_frame (struct frame *f)
 					   * 1000000))) > 0)
 	{
 	  pwayl_destroy_frame_callback (out);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+	  out->frame_callback_timeout_count++;
+#endif
 	}
     }
 
   blocked = buffer_flipping_blocked_p () || out->frame_callback;
   if (blocked && pwayl_frame_damage_pending_p (out))
     {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      if (out->frame_callback && !out->pending_present)
+	out->frame_callback_deferred_count++;
+#endif
       out->pending_present = true;
       return false;
     }
@@ -1375,6 +1521,10 @@ pwayl_present_or_defer_frame (struct frame *f)
   pwayl_note_frame_present_queued (out, &damage);
   if (blocked)
     {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      if (out->frame_callback && !out->pending_present)
+	out->frame_callback_deferred_count++;
+#endif
       out->pending_present = true;
       return false;
     }
@@ -8845,6 +8995,10 @@ If FRAME is nil, use the selected frame.  */)
     ? Qt : Qnil;
 }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+#include "pwaylterm-tests.inc"
+#endif /* PWAYL_SKIA_TEST_HOOKS */
+
 /* ==========================================================================
    GC / marking / syms
    ========================================================================== */
@@ -8923,6 +9077,11 @@ rendering artifacts.  */);
   pwayl_partial_present = false;
 
   defsubr (&Swl_skia_gl_enabled_p);
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  pwayl_defsubr_pwaylterm_tests ();
+  pwayl_defsubr_pwaylskia_tests ();
+#endif
 
   Fprovide (Qpwayl, Qnil);
 }

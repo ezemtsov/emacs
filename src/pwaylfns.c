@@ -2314,6 +2314,10 @@ Emacs windows by their dividers.  */)
   return Fcons (make_fixnum (x), make_fixnum (y));
 }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+#include "pwaylfns-tests.inc"
+#endif /* PWAYL_SKIA_TEST_HOOKS */
+
 DEFUN ("x-export-frames", Fx_export_frames, Sx_export_frames, 0, 2, 0,
        doc: /* SKIP: real doc in xfns.c.  */)
   (Lisp_Object frames, Lisp_Object type)
@@ -2356,6 +2360,9 @@ syms_of_pwaylfns (void)
   defsubr (&Swayland_frame_geometry);
   defsubr (&Swayland_frame_edges);
   defsubr (&Swayland_mouse_absolute_pixel_position);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  pwayl_defsubr_pwaylfns_tests ();
+#endif
   defsubr (&Sx_export_frames);
   defsubr (&Sx_open_connection);
   defsubr (&Sx_display_list);

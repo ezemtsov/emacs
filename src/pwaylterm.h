@@ -476,13 +476,58 @@ struct pwayl_frame_output
   struct pwayl_damage_region damage;
   struct pwayl_damage_region damage_history[PWAYL_DAMAGE_HISTORY_SIZE];
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  /* Development/test presentation counters.  Queue/present rectangles are
+     current-frame damage; draw rectangles are the EGL back-buffer repair
+     region, which may include older damage when buffer age is > 1.  Pixel
+     totals sum region rectangles; last-rect fields store region bounds.  */
+  uintmax_t present_queue_area_count;
+  uintmax_t present_queue_full_count;
+  uintmax_t present_queue_area_pixels;
+  uintmax_t present_queue_full_pixels;
+  int present_queue_last_x, present_queue_last_y;
+  int present_queue_last_width, present_queue_last_height;
+  uintmax_t present_draw_count, present_draw_full_clip_count;
+  uintmax_t present_draw_pixels;
+  int present_draw_last_x, present_draw_last_y;
+  int present_draw_last_width, present_draw_last_height;
+  uintmax_t present_swap_count;
+  uintmax_t present_swap_pixels;
+  int present_swap_last_x, present_swap_last_y;
+  int present_swap_last_width, present_swap_last_height;
+  int present_last_buffer_age;
+#endif
   struct wl_callback *frame_callback;
   /* When FRAME_CALLBACK was requested; deferred presents stop waiting
      for compositors that withhold callbacks (e.g. for occluded
      surfaces) once it is older than PWAYL_FRAME_CALLBACK_TIMEOUT_MS.  */
   struct timespec frame_callback_since;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  uintmax_t frame_callback_done_count;
+  uintmax_t frame_callback_deferred_count;
+  uintmax_t frame_callback_timeout_count;
+#endif
   bool pending_present;
   struct pwayl_presentation_feedback_record *presentation_feedbacks;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  uintmax_t presentation_feedback_requested_count;
+  uintmax_t presentation_feedback_presented_count;
+  uintmax_t presentation_feedback_discarded_count;
+  uintmax_t presentation_feedback_sync_output_count;
+  uint64_t presentation_feedback_last_time_sec;
+  uint32_t presentation_feedback_last_time_nsec;
+  uint32_t presentation_feedback_last_refresh;
+  uint64_t presentation_feedback_last_sequence;
+  uint32_t presentation_feedback_last_flags;
+  bool presentation_feedback_enabled;
+  uintmax_t copy_area_gl_count;
+  uintmax_t copy_area_fallback_count;
+  uintmax_t copy_area_failure_count;
+  uintmax_t copy_area_declined_count;
+  uintmax_t copy_area_prepare_count;
+  int copy_area_last_x, copy_area_last_y;
+  int copy_area_last_width, copy_area_last_height;
+#endif
 
   /* Transient text cursor overlay.  Rectangle cursors are composited into
      the volatile EGL back buffer during pwayl_present_frame, after the

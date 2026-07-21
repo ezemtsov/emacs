@@ -1,0 +1,2191 @@
+;;; pwayl-integration-tests.el --- Wayland backend integration tests  -*- lexical-binding: t -*-
+
+
+;; Copyright (C) 2026 Free Software Foundation, Inc.
+
+;; This file is part of GNU Emacs.
+
+;; GNU Emacs is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; GNU Emacs is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Integration coverage for the Wayland Skia backend.  These tests are
+;; inert unless Emacs is running on a live Wayland frame built with
+;; --enable-pwayl-skia-test-hooks; they exercise rendering, presentation,
+;; the GPU resource cache, selections, text input and child frames
+;; through the wl-*-test-* hook primitives.  Development use only:
+;; not intended for upstream.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'ert)
+
+(when (featurep 'pwayl)
+  (require 'term/pwayl-win))
+
+(declare-function pwayl--menu-build-rows "term/pwayl-win"
+                  (title model))
+(declare-function pwayl--menu-bar-neighbor-position "term/pwayl-win"
+                  (frame x delta))
+(declare-function pwayl--menu-clamp-scroll "term/pwayl-win"
+                  (rows visible-rows selected offset))
+(declare-function pwayl--menu-display-help "term/pwayl-win"
+                  (help previous-help &optional anchor))
+(declare-function pwayl--menu-face-colors "term/pwayl-win"
+                  (frame))
+(declare-function pwayl--menu-fit-size "term/pwayl-win"
+                  (parent cols rows))
+(declare-function pwayl--menu-frame-parameters "term/pwayl-win"
+                  (parent x y cols rows grab))
+(declare-function pwayl--menu-position "term/pwayl-win"
+                  (parent x y cols rows))
+(declare-function pwayl--menu-render "term/pwayl-win"
+                  (buffer rows width selected &optional offset visible-rows))
+(declare-function pwayl--menu-row-anchor "term/pwayl-win"
+                  (menu-frame selected offset visible-rows))
+(declare-function pwayl--tip-position-near-rect "term/pwayl-win"
+                  (parent cols rows rect))
+(declare-function pwayl-mouse-absolute-pixel-position "pwaylfns.c" ())
+(declare-function pwayl-skia-gl-enabled-p "pwaylterm.c" (&optional frame))
+(declare-function pwayl-skia-test-clear-area "pwaylterm.c" (&optional frame))
+(declare-function pwayl-skia-test-context-state "pwaylterm.c"
+                  (frame &optional ensure-current))
+(declare-function pwayl-skia-test-context-sharing-enabled-p "pwaylterm.c" (frame))
+(declare-function pwayl-skia-test-copy-bits-damage "pwaylterm.c" (&optional frame))
+(declare-function pwayl-skia-test-copy-bits-batched "pwaylterm.c" (&optional frame))
+(declare-function pwayl-skia-test-copy-bits-gl-error-return "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-copy-bits-horizontal-overlap "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-copy-bits-snapshot-fallback "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-cursor-overlay-appearance-damage "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-present-failure-retries "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-cursor-state "pwaylterm.c" (&optional frame))
+(declare-function pwayl-skia-test-draw-glyph-overlap-clip "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-draw-multirect-clip "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-draw-relief-polarity "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-flush-frame "pwaylterm.c" (&optional frame))
+(declare-function pwayl-skia-test-force-surface-update "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-glyph-damage-rect "pwaylterm.c"
+                  (x y width height left-overhang right-overhang))
+(declare-function pwayl-skia-test-gpu-resource-cache-probe "pwaylterm.c"
+                  (frame-a frame-b))
+(declare-function pwayl-skia-test-gpu-resource-cache-state "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-image-resource-keys "pwaylterm.c"
+                  (frame first-spec second-spec))
+(declare-function pwayl-skia-test-logical-to-device-rect "pwaylterm.c"
+                  (x y width height scale render-width render-height))
+(declare-function pwayl-skia-test-copy-device-rects "pwaylterm.c"
+                  (src-x src-y dst-x dst-y width height scale))
+(declare-function pwayl-skia-test-face-at-buffer-position "pwaylterm.c"
+                  (position &optional window))
+(declare-function pwayl-skia-test-framebuffer-color-counts "pwaylterm.c"
+                  (&optional frame rect))
+(declare-function pwayl-skia-test-egl-surface-size "pwaylterm.c" (&optional frame))
+(declare-function pwayl-skia-test-framebuffer-size "pwaylterm.c" (&optional frame))
+(declare-function pwayl-skia-test-input-unwind-preserved-p "pwaylterm.c" ())
+(declare-function pwayl-skia-test-event-queue-order "pwaylterm.c" (count))
+(declare-function pwayl-skia-test-pixel-at "pwaylterm.c" (frame x y))
+(declare-function pwayl-skia-test-presentation-stats "pwaylterm.c"
+                  (&optional frame reset))
+(declare-function pwayl-skia-test-redisplay-interface-state "pwaylterm.c" ())
+(declare-function pwayl-skia-test-render-target-state "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-scroll-state "pwaylterm.c"
+                  (smooth-x smooth-y discrete-x discrete-y source))
+(declare-function pwayl-skia-test-set-cursor "pwaylterm.c" (frame kind))
+(declare-function pwayl-skia-test-texture-shared-p "pwaylterm.c" (frame-a frame-b))
+(declare-function pwayl-skia-test-pointer-focus-clear "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-mouse-absolute-position "pwaylfns.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-focus-ownership "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-recover-visible-bell "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-skia-test-visible-bell-active-p "pwaylterm.c"
+                  (&optional frame))
+(declare-function pwayl-selection-test-state "pwaylselect.c" ())
+(declare-function pwayl-selection-test-dnd-frame-clear "pwaylselect.c"
+                  (&optional frame))
+(declare-function pwayl-selection-test-dnd-local-source "pwaylselect.c"
+                  (&optional frame))
+(declare-function pwayl-selection-test-dnd-timeouts "pwaylselect.c" ())
+(declare-function pwayl-selection-test-write-timeout "pwaylselect.c" ())
+(declare-function pwayl-selection-test-media-offer "pwaylselect.c" ())
+(declare-function pwayl-selection-test-media-source "pwaylselect.c" ())
+(declare-function pwayl-surface-test-state "pwaylterm.c" (&optional frame))
+(declare-function pwayl-text-input-test-commit "pwaylterm.c"
+                  (string &optional frame))
+(declare-function pwayl-text-input-test-pending-target "pwaylterm.c"
+                  (string &optional frame))
+(declare-function pwayl-text-input-test-encode-surrounding-text "pwaylterm.c"
+                  (string point mark))
+(declare-function pwayl-text-input-test-state "pwaylterm.c" (&optional frame))
+(declare-function x-export-frames "pwaylfns.c" (&optional frames type))
+
+
+(defun pwayl-tests--skip-unless (condition reason)
+  "Skip the current ERT test unless CONDITION is non-nil.
+REASON describes the missing test prerequisite."
+  (unless condition
+    (ert-skip reason)))
+
+(defun pwayl-tests--top-level-frame-p (frame)
+  "Return non-nil if FRAME is an ordinary top-level Wayland frame."
+  (and (frame-live-p frame)
+       (eq (window-system frame) 'pwayl)
+       (not (frame-parent frame))
+       (not (frame-parameter frame 'tooltip))))
+
+(defun pwayl-tests--live-frame (&rest functions)
+  "Return a live Wayland Skia test frame, or skip.
+FUNCTIONS are additional PWAYL_SKIA_TEST_HOOKS primitives required by
+the caller."
+  (pwayl-tests--skip-unless (featurep 'pwayl)
+                              "Wayland support is not compiled in")
+  (pwayl-tests--skip-unless (display-graphic-p)
+                              "This test needs a graphical display")
+  (pwayl-tests--skip-unless (eq (window-system) 'pwayl)
+                              "This test needs a Wayland frame")
+  (dolist (function (cons 'pwayl-skia-gl-enabled-p functions))
+    (pwayl-tests--skip-unless
+     (fboundp function)
+     (format "%S is not available; rebuild with PWAYL_SKIA_TEST_HOOKS"
+             function)))
+  ;; A tooltip lingering from an earlier test (or its hide timer) must
+  ;; not become the test frame or perturb pixel readback.
+  (when (fboundp 'x-hide-tip)
+    (x-hide-tip))
+  (redisplay t)
+  (let ((frame (selected-frame)))
+    ;; Never test against tooltip or child frames; if one is selected,
+    ;; fall back to an ordinary top-level frame.
+    (unless (pwayl-tests--top-level-frame-p frame)
+      (setq frame (seq-find #'pwayl-tests--top-level-frame-p
+                            (frame-list))))
+    (pwayl-tests--skip-unless
+     (and frame (frame-live-p frame))
+     "No suitable top-level Wayland frame is available")
+    (pwayl-tests--skip-unless
+     (pwayl-skia-gl-enabled-p frame)
+     "The selected Wayland frame has no live Skia GL surface")
+    frame))
+
+(defun pwayl-tests--pump-frame (frame)
+  "Force FRAME through redisplay and presentation."
+  (force-window-update frame)
+  (redraw-frame frame)
+  (redisplay t)
+  (sit-for 0.05)
+  (when (fboundp 'pwayl-skia-test-flush-frame)
+    (pwayl-skia-test-flush-frame frame)))
+
+(defun pwayl-tests--rect-p (rect)
+  "Return non-nil if RECT has the test-hook rectangle shape."
+  (and (proper-list-p rect)
+       (= (length rect) 4)
+       (catch 'bad
+         (dolist (value rect t)
+           (unless (and (integerp value) (>= value 0))
+             (throw 'bad nil))))
+       (> (nth 2 rect) 0)
+       (> (nth 3 rect) 0)))
+
+(defun pwayl-tests--framebuffer-size-p (size)
+  "Return non-nil if SIZE has the test-hook framebuffer shape."
+  (and (proper-list-p size)
+       (= (length size) 7)
+       (catch 'bad
+         (dolist (value (butlast size) t)
+           (unless (and (integerp value) (> value 0))
+             (throw 'bad nil))))
+       (numberp (nth 6 size))
+       (> (nth 6 size) 0)))
+
+(defun pwayl-tests--color-counts-p (counts)
+  "Return non-nil if COUNTS has the framebuffer color-counts shape."
+  (and (proper-list-p counts)
+       (= (length counts) 6)
+       (catch 'bad
+         (dolist (value (butlast counts) t)
+           (unless (and (integerp value) (>= value 0))
+             (throw 'bad nil))))
+       (or (null (nth 5 counts))
+           (and (proper-list-p (nth 5 counts))
+                (= (length (nth 5 counts)) 4)
+                (catch 'bad
+                  (dolist (value (nth 5 counts) t)
+                    (unless (and (integerp value) (>= value 0))
+                      (throw 'bad nil))))))))
+
+(defun pwayl-tests--color-counts (frame rect)
+  "Return checked color-count diagnostics for FRAME and RECT."
+  (let ((counts (pwayl-skia-test-framebuffer-color-counts frame rect)))
+    (should (pwayl-tests--color-counts-p counts))
+    counts))
+
+(defun pwayl-tests--has-red-p (frame rect)
+  "Return non-nil if RECT contains red pixels in FRAME."
+  (> (nth 2 (pwayl-tests--color-counts frame rect)) 0))
+
+(defun pwayl-tests--has-green-p (frame rect)
+  "Return non-nil if RECT contains green pixels in FRAME."
+  (> (nth 3 (pwayl-tests--color-counts frame rect)) 0))
+
+(defun pwayl-tests--has-translucent-green-p (frame rect)
+  "Return non-nil if RECT contains translucent green pixels in FRAME."
+  (> (nth 4 (pwayl-tests--color-counts frame rect)) 0))
+
+(defun pwayl-tests--rgb24 (pixel)
+  "Return PIXEL masked to an unsigned 24-bit RGB value."
+  (logand pixel #xffffff))
+
+(defun pwayl-tests--plist-shape (plist keys)
+  "Assert that PLIST has even length and contains KEYS."
+  (should (proper-list-p plist))
+  (should (zerop (% (length plist) 2)))
+  (dolist (key keys)
+    (should (plist-member plist key))))
+
+(defun pwayl-tests--plist-values (plist keys)
+  "Return PLIST values for KEYS."
+  (mapcar (lambda (key) (plist-get plist key)) keys))
+
+(defun pwayl-tests--alist-shape (alist keys)
+  "Assert that ALIST contains KEYS."
+  (should (proper-list-p alist))
+  (dolist (key keys)
+    (should (assq key alist))))
+
+
+(ert-deftest pwayl-tests/scroll-precision-payload ()
+  (pwayl-tests--skip-unless (featurep 'pwayl)
+                              "Wayland support is not compiled in")
+  (pwayl-tests--skip-unless
+   (fboundp 'pwayl-skia-test-scroll-state)
+   "pwayl-skia-test-scroll-state is not available; rebuild with PWAYL_SKIA_TEST_HOOKS")
+  (let* ((finger (pwayl-skia-test-scroll-state 4.5 -7.25 0 0 'finger))
+         (finger-arg (plist-get finger :arg)))
+    (should (plist-get finger :precise))
+    (should (= (plist-get finger :horizontal-delta) 1))
+    (should (= (plist-get finger :vertical-delta) -1))
+    (should (equal (car finger-arg) nil))
+    (should (= (cadr finger-arg) -11.25))
+    (should (= (caddr finger-arg) 18.125)))
+  (let* ((wheel (pwayl-skia-test-scroll-state 8.0 9.0 -2 3 'wheel))
+         (wheel-arg (plist-get wheel :arg)))
+    (should-not (plist-get wheel :precise))
+    (should (= (plist-get wheel :horizontal-delta) -2))
+    (should (= (plist-get wheel :vertical-delta) 3))
+    (should (= (car wheel-arg) 3))
+    (should (= (cadr wheel-arg) 80.0))
+    (should (= (caddr wheel-arg) -120.0)))
+  (let ((unknown-source (pwayl-skia-test-scroll-state -2.0 3.0 0 0 nil)))
+    (should (plist-get unknown-source :precise))
+    (should (equal (plist-get unknown-source :arg) '(nil 5.0 -7.5)))))
+
+(ert-deftest pwayl-tests/event-queue-order ()
+  (pwayl-tests--skip-unless
+   (fboundp 'pwayl-skia-test-event-queue-order)
+   "pwayl-skia-test-event-queue-order is not available")
+  (should (equal (pwayl-skia-test-event-queue-order 64)
+                 (number-sequence 0 127))))
+
+
+(defconst pwayl-tests--xpm-image
+  "/* XPM */
+static char *pwayl_tests_xpm[] = {
+\"16 16 2 1\",
+\"r c #ff0000\",
+\"g c #00ff00\",
+\"rrrrrrrrgggggggg\",
+\"rrrrrrrrgggggggg\",
+\"rrrrrrrrgggggggg\",
+\"rrrrrrrrgggggggg\",
+\"rrrrrrrrgggggggg\",
+\"rrrrrrrrgggggggg\",
+\"rrrrrrrrgggggggg\",
+\"rrrrrrrrgggggggg\",
+\"ggggggggrrrrrrrr\",
+\"ggggggggrrrrrrrr\",
+\"ggggggggrrrrrrrr\",
+\"ggggggggrrrrrrrr\",
+\"ggggggggrrrrrrrr\",
+\"ggggggggrrrrrrrr\",
+\"ggggggggrrrrrrrr\",
+\"ggggggggrrrrrrrr\"
+};")
+
+(defun pwayl-tests--solid-xpm-image (color)
+  "Return a 16x16 solid XPM image using COLOR."
+  (mapconcat
+   #'identity
+   `("/* XPM */"
+     "static char *pwayl_tests_solid_xpm[] = {"
+     "\"16 16 1 1\","
+     ,(format "\". c %s\"," color)
+     ,@(make-list 15 "\"................\",")
+     "\"................\""
+     "};")
+   "\n"))
+
+(defun pwayl-tests--transparent-xpm-image ()
+  "Return a 16x16 XPM image with red and transparent halves."
+  (mapconcat
+   #'identity
+   `("/* XPM */"
+     "static char *pwayl_tests_transparent_xpm[] = {"
+     "\"16 16 2 1\","
+     "\"r c #ff0000\","
+     "\". c None\","
+     ,@(make-list 15 "\"rrrrrrrr........\",")
+     "\"rrrrrrrr........\""
+     "};")
+   "\n"))
+
+(defun pwayl-tests--dark-pixel-p (pixel)
+  "Return non-nil if PIXEL is an opaque black-ish RGBA tuple."
+  (and (proper-list-p pixel)
+       (= (length pixel) 4)
+       (< (nth 0 pixel) 32)
+       (< (nth 1 pixel) 32)
+       (< (nth 2 pixel) 32)
+       (> (nth 3 pixel) 200)))
+
+(defun pwayl-tests--fractional-offset (origin scale)
+  "Return a small logical offset from ORIGIN that maps fractionally.
+SCALE is the Wayland output scale.  Return nil if no such offset is
+found."
+  (catch 'offset
+    (dotimes (i 16)
+      (let* ((offset (1+ i))
+             (device (* (+ origin offset) scale)))
+        (when (> (abs (- device (round device))) 1e-6)
+          (throw 'offset offset))))))
+
+(defun pwayl-tests--insert-offset-image (offset image)
+  "Insert OFFSET pixels of display space followed by IMAGE.
+Return the buffer position of IMAGE."
+  (insert (propertize " " 'display `(space :width (,offset))))
+  (let ((pos (point)))
+    (insert-image image)
+    (insert "\n")
+    pos))
+
+(defconst pwayl-tests--png-signature
+  (unibyte-string #x89 ?P ?N ?G #x0d #x0a #x1a #x0a)
+  "PNG file signature.")
+
+(defconst pwayl-tests--pdf-signature "%PDF-"
+  "PDF file signature.")
+
+(defun pwayl-tests--export-frame (frame type)
+  "Return FRAME exported as TYPE after basic shape checks."
+  (let ((data (x-export-frames frame type)))
+    (should (stringp data))
+    (should-not (multibyte-string-p data))
+    (should (> (length data) 32))
+    data))
+
+(ert-deftest pwayl-tests/skia-context-and-framebuffer ()
+  (let ((frame (pwayl-tests--live-frame
+                'pwayl-skia-test-context-state
+                'pwayl-skia-test-flush-frame
+                'pwayl-skia-test-force-surface-update
+                'pwayl-skia-test-framebuffer-size
+                'pwayl-skia-test-input-unwind-preserved-p
+                'pwayl-skia-test-presentation-stats
+                'pwayl-skia-test-redisplay-interface-state
+                'pwayl-skia-test-render-target-state
+                'pwayl-surface-test-state)))
+    (let ((size (pwayl-skia-test-framebuffer-size frame))
+          (target (pwayl-skia-test-render-target-state frame)))
+      (should (pwayl-tests--framebuffer-size-p size))
+      (pwayl-tests--plist-shape
+       target
+       '(:width :height :scale :has-alpha :monitor-known :pwayl-subpixel
+         :pwayl-transform :pixel-geometry :pixel-geometry-known
+         :lcd-text-safe))
+      (should (= (plist-get target :width) (nth 0 size)))
+      (should (= (plist-get target :height) (nth 1 size)))
+      (should (= (plist-get target :scale) (nth 6 size)))
+      (should (integerp (plist-get target :pwayl-subpixel)))
+      (should (integerp (plist-get target :pwayl-transform)))
+      (should (memq (plist-get target :pixel-geometry)
+                    '(unknown rgb-horizontal bgr-horizontal
+                      rgb-vertical bgr-vertical)))
+      (when (plist-get target :lcd-text-safe)
+        (should (plist-get target :pixel-geometry-known))
+        (should-not (plist-get target :has-alpha))
+        (should (= (plist-get target :scale)
+                   (round (plist-get target :scale))))))
+    (let ((state (pwayl-skia-test-context-state frame t)))
+      (should (proper-list-p state))
+      (should (= (length state) 9))
+      (should (nth 0 state))
+      (should (nth 1 state))
+      (should (nth 2 state))
+      (should (nth 3 state))
+      (should (integerp (nth 4 state)))
+      (should (integerp (nth 5 state)))
+      (should (nth 6 state))
+      (should (nth 7 state)))
+    (should (pwayl-skia-test-input-unwind-preserved-p))
+    (let ((rif (pwayl-skia-test-redisplay-interface-state)))
+      (pwayl-tests--plist-shape
+       rif
+       '(:draw-fringe-bitmap :define-fringe-bitmap
+         :destroy-fringe-bitmap :compute-glyph-string-overhangs))
+      (should (plist-get rif :draw-fringe-bitmap))
+      (should (plist-get rif :compute-glyph-string-overhangs))
+      (should (plist-get rif :define-fringe-bitmap))
+      (should (plist-get rif :destroy-fringe-bitmap)))
+    (pwayl-skia-test-presentation-stats frame t)
+    (should (pwayl-skia-test-force-surface-update frame))
+    (let ((surface (pwayl-surface-test-state frame)))
+      (should (= (plist-get surface :damage-history-count) 0))
+      (should (plist-get surface :render-dirty)))
+    (should (pwayl-skia-test-flush-frame frame))
+    (let ((stats (pwayl-skia-test-presentation-stats frame nil)))
+      (pwayl-tests--alist-shape
+       stats
+       '(queue-area-count draw-count present-count present-last-rect
+         frame-callback-done-count feedback-supported)))))
+
+(ert-deftest pwayl-tests/skia-contexts-share-textures-between-frames ()
+  (let ((parent (pwayl-tests--live-frame
+                 'pwayl-skia-test-context-sharing-enabled-p
+                 'pwayl-skia-test-framebuffer-size
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-texture-shared-p))
+        child)
+    (pwayl-tests--skip-unless
+     (pwayl-skia-test-context-sharing-enabled-p parent)
+     "EGL context sharing is not available")
+    (unwind-protect
+        (progn
+          (setq child
+                (make-frame
+                 `((parent-frame . ,parent)
+                   (visibility . nil)
+                   (minibuffer . nil)
+                   (width . 12)
+                   (height . 4)
+                   (left . 10)
+                   (top . 10)
+                   (undecorated . t)
+                   (no-accept-focus . t)
+                   (no-focus-on-map . t)
+                   (no-other-frame . t)
+                   (no-other-window . t))))
+          (make-frame-visible child)
+          (pwayl-tests--pump-frame parent)
+          (pwayl-tests--pump-frame child)
+          (let ((parent-size (pwayl-skia-test-framebuffer-size parent))
+                (child-size (pwayl-skia-test-framebuffer-size child)))
+            (pwayl-tests--skip-unless
+             (not (equal (list (nth 0 parent-size) (nth 1 parent-size))
+                         (list (nth 0 child-size) (nth 1 child-size))))
+             "Texture sharing test needs differently sized framebuffers"))
+          (should (pwayl-skia-test-context-sharing-enabled-p child))
+          (should (pwayl-skia-test-texture-shared-p parent child))
+          (should (pwayl-skia-test-texture-shared-p child parent)))
+      (when (and (framep child) (frame-live-p child))
+        (delete-frame child t)))))
+
+(ert-deftest pwayl-tests/skia-display-gpu-resource-cache ()
+  (let ((parent (pwayl-tests--live-frame
+                 'pwayl-skia-test-context-sharing-enabled-p
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-gpu-resource-cache-probe
+                 'pwayl-skia-test-gpu-resource-cache-state))
+        child)
+    (pwayl-tests--skip-unless
+     (pwayl-skia-test-context-sharing-enabled-p parent)
+     "EGL context sharing is not available")
+    (let ((state (pwayl-skia-test-gpu-resource-cache-state parent)))
+      (pwayl-tests--plist-shape
+       state
+       '(:enabled :surfaceless :share-context :skia-share-context :bytes
+         :max-bytes :count :test-textures :image-textures :lru-ok))
+      (should (plist-get state :lru-ok))
+      (pwayl-tests--skip-unless
+       (plist-get state :enabled)
+       "Display GPU resource cache is not available"))
+    (let ((state (pwayl-skia-test-gpu-resource-cache-state parent)))
+      (should (plist-get state :skia-share-context)))
+    (unwind-protect
+        (progn
+          (setq child
+                (make-frame
+                 `((parent-frame . ,parent)
+                   (visibility . nil)
+                   (minibuffer . nil)
+                   (width . 12)
+                   (height . 4)
+                   (left . 10)
+                   (top . 10)
+                   (undecorated . t)
+                   (no-accept-focus . t)
+                   (no-focus-on-map . t)
+                   (no-other-frame . t)
+                   (no-other-window . t))))
+          (make-frame-visible child)
+          (pwayl-tests--pump-frame parent)
+          (pwayl-tests--pump-frame child)
+          (let ((probe (pwayl-skia-test-gpu-resource-cache-probe
+                        parent child)))
+            (pwayl-tests--plist-shape
+             probe
+             '(:enabled :surfaceless :inserted :visible-in-a
+               :visible-in-b :texture :bytes :count :lru-ok))
+            (should (plist-get probe :enabled))
+            (should (plist-get probe :surfaceless))
+            (should (plist-get probe :inserted))
+            (should (plist-get probe :visible-in-a))
+            (should (plist-get probe :visible-in-b))
+            (should (plist-get probe :lru-ok))
+            (should (> (plist-get probe :bytes) 0))
+            (should (> (plist-get probe :count) 0))))
+      (when (and (framep child) (frame-live-p child))
+        (delete-frame child t)))))
+
+(ert-deftest pwayl-tests/skia-image-resource-keys-are-not-reused ()
+  (let ((frame (pwayl-tests--live-frame
+                'pwayl-skia-test-image-resource-keys)))
+    (pwayl-tests--skip-unless (image-type-available-p 'xpm)
+                                "XPM image support is not available")
+    (let ((red-image (create-image (pwayl-tests--solid-xpm-image "#ff0000")
+                                   'xpm t :ascent 'center))
+          (black-image (create-image (pwayl-tests--solid-xpm-image "#000000")
+                                     'xpm t :ascent 'center)))
+      (unwind-protect
+          (let ((keys (pwayl-skia-test-image-resource-keys
+                       frame red-image black-image)))
+            (pwayl-tests--plist-shape
+             keys
+             '(:first-id :second-id :first-key :second-key
+               :id-reused :keys-distinct))
+            (should (plist-get keys :id-reused))
+            (should (plist-get keys :keys-distinct)))
+        (clear-image-cache frame)))))
+
+(ert-deftest pwayl-tests/skia-cursor-overlay-appearance-damage ()
+  (let ((frame (pwayl-tests--live-frame
+                'pwayl-skia-test-cursor-overlay-appearance-damage)))
+    (pcase-let ((`(,damaged ,first-presented ,second-presented
+                   ,draw-count ,present-count)
+                 (pwayl-skia-test-cursor-overlay-appearance-damage frame)))
+      (should damaged)
+      (should first-presented)
+      (should second-presented)
+      (should (> draw-count 0))
+      (should (> present-count 0)))))
+
+(ert-deftest pwayl-tests/present-failure-keeps-pending ()
+  (let ((frame (pwayl-tests--live-frame
+                'pwayl-skia-test-present-failure-retries)))
+    (pcase-let ((`(,pending-after-failure ,retry-presented
+                   ,pending-after-retry ,present-count)
+                 (pwayl-skia-test-present-failure-retries frame)))
+      (should pending-after-failure)
+      (should retry-presented)
+      (should-not pending-after-retry)
+      (should (> present-count 0)))))
+
+(ert-deftest pwayl-tests/skia-glyph-overhang-damage-geometry ()
+  (pwayl-tests--live-frame 'pwayl-skia-test-glyph-damage-rect)
+  (should (equal (pwayl-skia-test-glyph-damage-rect 10 20 30 12 4 7)
+                 '(6 20 41 12)))
+  (should (equal (pwayl-skia-test-glyph-damage-rect 10 20 30 12 -4 -7)
+                 '(10 20 30 12))))
+
+(ert-deftest pwayl-tests/skia-fractional-logical-device-rounding ()
+  (pwayl-tests--live-frame 'pwayl-skia-test-logical-to-device-rect)
+  (should (equal (pwayl-skia-test-logical-to-device-rect 1 1 1 1 1.5 10 10)
+                 '(1 1 2 2)))
+  (should (equal (pwayl-skia-test-logical-to-device-rect 3 3 4 4 1.25 6 6)
+                 '(3 3 3 3)))
+  (should-not (pwayl-skia-test-logical-to-device-rect 1 1 0 1 1.5 10 10)))
+
+(ert-deftest pwayl-tests/skia-copy-device-damage-phase ()
+  (pwayl-tests--live-frame
+   'pwayl-skia-test-copy-device-rects
+   'pwayl-skia-test-logical-to-device-rect)
+  ;; Matched per-edge snapping: source and destination snap to the same
+  ;; device size, so the copy is allowed.
+  (should (equal (pwayl-skia-test-copy-device-rects 0 0 2 0 2 2 1.5)
+                 '((0 0 3 3) (3 0 3 3))))
+  ;; Mismatched snapping at a fractional scale (the source snaps to 2x2
+  ;; device pixels, the destination to 1x2): the copy is declined so the
+  ;; caller redraws instead of leaving a one-pixel stale seam.
+  (should-not (pwayl-skia-test-copy-device-rects 0 0 1 0 1 1 1.5)))
+
+(ert-deftest pwayl-tests/skia-clear-area-readback ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-clear-area
+                 'pwayl-skia-test-framebuffer-color-counts))
+         (rects (pwayl-skia-test-clear-area frame)))
+    (should (proper-list-p rects))
+    (should (= (length rects) 3))
+    (dolist (rect rects)
+      (should (pwayl-tests--rect-p rect)))
+    (let ((left-counts (pwayl-tests--color-counts frame (nth 0 rects)))
+          (middle-counts (pwayl-tests--color-counts frame (nth 1 rects)))
+          (right-counts (pwayl-tests--color-counts frame (nth 2 rects))))
+      (should (> (nth 2 left-counts) 0))
+      (should (> (nth 2 right-counts) 0))
+      (should (< (nth 2 middle-counts) (nth 2 left-counts))))))
+
+(ert-deftest pwayl-tests/skia-copy-bits-and-damage ()
+  (let ((frame (pwayl-tests--live-frame
+                'pwayl-skia-test-copy-bits-batched
+                'pwayl-skia-test-copy-bits-damage
+                'pwayl-skia-test-copy-bits-gl-error-return
+                'pwayl-skia-test-copy-bits-horizontal-overlap
+                'pwayl-skia-test-copy-bits-snapshot-fallback
+                'pwayl-skia-test-framebuffer-color-counts
+                'pwayl-skia-test-presentation-stats)))
+    (should (pwayl-skia-test-copy-bits-gl-error-return frame))
+    (pwayl-skia-test-presentation-stats frame t)
+    (let ((dst-rect (pwayl-skia-test-copy-bits-snapshot-fallback frame)))
+      (should (pwayl-tests--rect-p dst-rect))
+      (should (pwayl-tests--has-red-p frame dst-rect))
+      (let ((stats (pwayl-skia-test-presentation-stats frame nil)))
+        (should (= 0 (alist-get 'copy-gl-count stats)))
+        (should (= 1 (alist-get 'copy-fallback-count stats)))
+        (should (= 0 (alist-get 'copy-failure-count stats)))))
+    (pwayl-skia-test-presentation-stats frame t)
+    (let ((rects (pwayl-skia-test-copy-bits-horizontal-overlap frame)))
+      (should (proper-list-p rects))
+      (should (= (length rects) 2))
+      (dolist (rect rects)
+        (should (pwayl-tests--rect-p rect)))
+      (should (pwayl-tests--has-red-p frame (nth 0 rects)))
+      (should (pwayl-tests--has-green-p frame (nth 1 rects)))
+      (let ((stats (pwayl-skia-test-presentation-stats frame nil)))
+        (should (= 1 (alist-get 'copy-gl-count stats)))
+        (should (= 0 (alist-get 'copy-fallback-count stats)))
+        (should (= 0 (alist-get 'copy-failure-count stats)))))
+    (pcase-let ((`(,dst-rect ,damage-rect ,valid-damage ,full-damage)
+                 (pwayl-skia-test-copy-bits-damage frame)))
+      (should (pwayl-tests--rect-p dst-rect))
+      (should valid-damage)
+      (should (or full-damage
+                  (pwayl-tests--rect-p damage-rect))))
+    (pwayl-skia-test-presentation-stats frame t)
+    (let ((rects (pwayl-skia-test-copy-bits-batched frame)))
+      (should (proper-list-p rects))
+      (should (= (length rects) 2))
+      (dolist (rect rects)
+        (should (pwayl-tests--rect-p rect))
+        (should (pwayl-tests--has-red-p frame rect)))
+      (let ((stats (pwayl-skia-test-presentation-stats frame nil)))
+        (should (= 2 (alist-get 'copy-gl-count stats)))
+        (should (= 1 (alist-get 'copy-prepare-count stats)))
+        (should (= 0 (alist-get 'copy-fallback-count stats)))
+        (should (= 0 (alist-get 'copy-failure-count stats)))))))
+
+(ert-deftest pwayl-tests/skia-scroll-run-uses-gpu-copy ()
+  "Scroll runs take the GPU copy path with no fallbacks or failures.
+At a fractional scale an individual scroll may be declined cleanly
+when the per-edge-snapped source and destination device sizes disagree
+\(counted as `copy-declined-count', repainted instead of copied), so
+drive scroll steps of increasing size until one geometry snaps to
+matching sizes and the GL copy fires; fallback and failure counts must
+stay zero throughout."
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-presentation-stats))
+         ;; Not `frame-root-window': if suite residue left FRAME split,
+         ;; the root is an internal (non-live) window.
+         (window (get-largest-window frame t))
+         (previous-buffer (and window (window-buffer window)))
+         (buffer (generate-new-buffer " *pwayl-tests-scroll-copy*")))
+    (pwayl-tests--skip-unless (window-live-p window)
+                                "No live window on the test frame")
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (setq truncate-lines t)
+            (dotimes (i 3000)
+              (insert (format "%04d %s\n" i (make-string 160 ?x)))))
+          (set-window-buffer window buffer)
+          (with-selected-window window
+            (goto-char (point-min))
+            (pwayl-tests--pump-frame frame)
+            (pwayl-skia-test-presentation-stats frame t)
+            (let ((gl-count 0)
+                  (step 0))
+              (while (and (< step 8) (zerop gl-count))
+                (setq step (1+ step))
+                (scroll-up-command step)
+                (redisplay t)
+                (sit-for 0.1)
+                (pwayl-skia-test-flush-frame frame)
+                (let ((stats (pwayl-skia-test-presentation-stats frame nil)))
+                  (should (= 0 (alist-get 'copy-fallback-count stats)))
+                  (should (= 0 (alist-get 'copy-failure-count stats)))
+                  (setq gl-count (alist-get 'copy-gl-count stats))))
+              (let ((stats (pwayl-skia-test-presentation-stats frame nil)))
+                (should (> (alist-get 'copy-gl-count stats) 0))
+                (should (= 0 (alist-get 'copy-fallback-count stats)))
+                (should (= 0 (alist-get 'copy-failure-count stats)))
+                (should (> (alist-get 'present-count stats) 0))))))
+      (when (and (window-live-p window) (buffer-live-p previous-buffer))
+        (set-window-buffer window previous-buffer))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/skia-clipping-and-relief ()
+  (let ((frame (pwayl-tests--live-frame
+                'pwayl-skia-test-draw-glyph-overlap-clip
+                'pwayl-skia-test-draw-multirect-clip
+                'pwayl-skia-test-draw-relief-polarity
+                'pwayl-skia-test-framebuffer-color-counts)))
+    (dolist (hook '(pwayl-skia-test-draw-multirect-clip
+                    pwayl-skia-test-draw-glyph-overlap-clip))
+      (let ((rects (funcall hook frame)))
+        (should (proper-list-p rects))
+        (should (= (length rects) 3))
+        (dolist (rect rects)
+          (should (pwayl-tests--rect-p rect)))
+        (let ((first-red (nth 2 (pwayl-tests--color-counts frame
+                                                             (nth 0 rects))))
+              (gap-red (nth 2 (pwayl-tests--color-counts frame
+                                                           (nth 1 rects))))
+              (last-red (nth 2 (pwayl-tests--color-counts frame
+                                                            (nth 2 rects)))))
+          (should (> first-red 0))
+          (should (> last-red 0))
+          (should (< gap-red first-red)))))
+    (let ((rects (pwayl-skia-test-draw-relief-polarity frame)))
+      (should (proper-list-p rects))
+      (should (= (length rects) 4))
+      (dolist (rect rects)
+        (should (pwayl-tests--rect-p rect)))
+      (should (pwayl-tests--has-red-p frame (nth 0 rects)))
+      (should (pwayl-tests--has-green-p frame (nth 1 rects)))
+      (should (pwayl-tests--has-green-p frame (nth 2 rects)))
+      (should (pwayl-tests--has-red-p frame (nth 3 rects))))))
+
+(ert-deftest pwayl-tests/elisp-solid-fill-uniformity ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts
+                 'pwayl-skia-test-framebuffer-size))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-bg (face-attribute 'default :background frame))
+         (old-fg (face-attribute 'default :foreground frame))
+         (buffer (generate-new-buffer " *pwayl-tests-solid-fill*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (erase-buffer))
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (set-face-attribute 'default frame
+                              :background "#00ff00"
+                              :foreground "#ff0000")
+          (pwayl-tests--pump-frame frame)
+          (let* ((body (window-body-pixel-edges window))
+                 (size (pwayl-skia-test-framebuffer-size frame))
+                 (scale (nth 6 size))
+                 (rect (list (+ (nth 0 body)
+                                (/ (- (nth 2 body) (nth 0 body)) 8))
+                             (+ (nth 1 body)
+                                (/ (- (nth 3 body) (nth 1 body)) 8))
+                             (/ (- (nth 2 body) (nth 0 body)) 2)
+                             (/ (- (nth 3 body) (nth 1 body)) 2)))
+                 (counts (pwayl-tests--color-counts frame rect))
+                 (device-width (floor (+ (* (nth 2 rect) scale) 0.5)))
+                 (device-height (floor (+ (* (nth 3 rect) scale) 0.5)))
+                 (green-ratio (/ (float (nth 3 counts))
+                                 (* device-width device-height))))
+            (should (pwayl-tests--rect-p rect))
+            (should (>= green-ratio 0.98))))
+      (set-face-attribute 'default frame
+                          :background old-bg
+                          :foreground old-fg)
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/elisp-frame-export ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-cursor-state
+                 'x-export-frames))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-bg (face-attribute 'default :background frame))
+         (old-fg (face-attribute 'default :foreground frame))
+         (blink-cursor-was-on (bound-and-true-p blink-cursor-mode))
+         (buffer (generate-new-buffer " *pwayl-tests-export*")))
+    (unwind-protect
+        (progn
+          ;; blink-cursor-mode's timer fires during the `sit-for'
+          ;; pumps whenever the compositor focuses this frame; a
+          ;; blink transition would make the cursor-state reads
+          ;; below land in the cursor-off phase or disagree with
+          ;; each other.  Disabling the mode also re-shows the
+          ;; cursor (`blink-cursor-suspend' runs `blink-cursor-end').
+          (blink-cursor-mode -1)
+          (with-current-buffer buffer
+            (setq cursor-type 'bar
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (dotimes (_ 20)
+              (insert (propertize (make-string 24 ?P)
+                                  'face '(:foreground "#ff0000"))
+                      (propertize (make-string 24 ?S)
+                                  'face '(:foreground "#00ff00"))
+                      "\n")))
+          (set-face-attribute 'default frame
+                              :background "#000000"
+                              :foreground "#ffffff")
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (pwayl-tests--pump-frame frame)
+          (let* ((overlay-keys '(:overlay-visible :overlay-kind
+                                 :overlay-color :overlay-rect
+                                 :overlay-clip :overlay-cursor-width
+                                 :overlay-presented-visible
+                                 :overlay-presented-kind
+                                 :overlay-presented-color
+                                 :overlay-presented-rect
+                                 :overlay-presented-clip))
+                 (before (pwayl-skia-test-cursor-state frame))
+                 (png (pwayl-tests--export-frame frame 'png))
+                 (pdf (pwayl-tests--export-frame frame 'pdf))
+                 (default-pdf (pwayl-tests--export-frame frame nil))
+                 (svg (pwayl-tests--export-frame frame 'svg))
+                 (after (pwayl-skia-test-cursor-state frame)))
+            (should (plist-get before :overlay-visible))
+            (should (equal (pwayl-tests--plist-values before overlay-keys)
+                           (pwayl-tests--plist-values after overlay-keys)))
+            (should (equal (substring png 0
+                                      (length pwayl-tests--png-signature))
+                           pwayl-tests--png-signature))
+            (should (equal (substring pdf 0
+                                      (length pwayl-tests--pdf-signature))
+                           pwayl-tests--pdf-signature))
+            (should (equal (substring default-pdf 0
+                                      (length pwayl-tests--pdf-signature))
+                           pwayl-tests--pdf-signature))
+            (should (string-match-p "<svg" svg))
+            (should-error (x-export-frames
+                           frame 'pwayl-tests--invalid-export-format)
+                          :type 'error)))
+      (when blink-cursor-was-on
+        (blink-cursor-mode 1))
+      (set-face-attribute 'default frame
+                          :background old-bg
+                          :foreground old-fg)
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/elisp-image-glyph-readback ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-bg (face-attribute 'default :background frame))
+         (old-fg (face-attribute 'default :foreground frame))
+         (buffer (generate-new-buffer " *pwayl-tests-image*")))
+    (pwayl-tests--skip-unless (image-type-available-p 'xpm)
+                                "XPM image support is not available")
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (insert-image
+             (create-image pwayl-tests--xpm-image 'xpm t
+                           :ascent 'center))
+            (insert "\n"))
+          (set-face-attribute 'default frame
+                              :background "#000000"
+                              :foreground "#0000ff")
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (pwayl-tests--pump-frame frame)
+          (let* ((body (window-body-pixel-edges window))
+                 (rect (list (nth 0 body) (nth 1 body) 16 16)))
+            (should (pwayl-tests--rect-p rect))
+            (should (pwayl-tests--has-red-p frame rect))
+            (should (pwayl-tests--has-green-p frame rect))))
+      (set-face-attribute 'default frame
+                          :background old-bg
+                          :foreground old-fg)
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/skia-image-gpu-resource-cache ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts
+                 'pwayl-skia-test-gpu-resource-cache-state))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-bg (face-attribute 'default :background frame))
+         (old-fg (face-attribute 'default :foreground frame))
+         (buffer (generate-new-buffer " *pwayl-tests-image-cache*"))
+         image-pos)
+    (pwayl-tests--skip-unless (image-type-available-p 'xpm)
+                                "XPM image support is not available")
+    (let ((state (pwayl-skia-test-gpu-resource-cache-state frame)))
+      (pwayl-tests--skip-unless
+       (plist-get state :enabled)
+       "Display GPU resource cache is not available"))
+    (unwind-protect
+        (progn
+          (clear-image-cache frame)
+          (let ((state (pwayl-skia-test-gpu-resource-cache-state frame)))
+            (should (= (plist-get state :image-textures) 0)))
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (setq image-pos (point))
+            (insert-image
+             (create-image pwayl-tests--xpm-image 'xpm t
+                           :ascent 'center :scale 1))
+            (insert "\n"))
+          (set-face-attribute 'default frame
+                              :background "#000000"
+                              :foreground "#0000ff")
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (pwayl-tests--pump-frame frame)
+          (let ((state (pwayl-skia-test-gpu-resource-cache-state frame)))
+            (should (> (plist-get state :image-textures) 0)))
+          (let ((pos (pos-visible-in-window-p image-pos window t)))
+            (should (proper-list-p pos))
+            (let* ((body (window-body-pixel-edges window))
+                   (rect (list (+ (nth 0 body) (nth 0 pos))
+                               (+ (nth 1 body) (nth 1 pos))
+                               16 16)))
+              (should (pwayl-tests--rect-p rect))
+              (should (pwayl-tests--has-red-p frame rect))))
+          (clear-image-cache frame)
+          (let ((state (pwayl-skia-test-gpu-resource-cache-state frame)))
+            (should (= (plist-get state :image-textures) 0))))
+      (set-face-attribute 'default frame
+                          :background old-bg
+                          :foreground old-fg)
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (clear-image-cache frame)
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/skia-transparent-image-gpu-resource-cache ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts
+                 'pwayl-skia-test-gpu-resource-cache-state
+                 'pwayl-skia-test-pixel-at))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-bg (face-attribute 'default :background frame))
+         (old-fg (face-attribute 'default :foreground frame))
+         (buffer (generate-new-buffer
+                  " *pwayl-tests-transparent-image-cache*"))
+         image-pos)
+    (pwayl-tests--skip-unless (image-type-available-p 'xpm)
+                                "XPM image support is not available")
+    (let ((state (pwayl-skia-test-gpu-resource-cache-state frame)))
+      (pwayl-tests--skip-unless
+       (plist-get state :enabled)
+       "Display GPU resource cache is not available"))
+    (unwind-protect
+        (progn
+          (clear-image-cache frame)
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (setq image-pos (point))
+            (insert-image
+             (create-image (pwayl-tests--transparent-xpm-image)
+                           'xpm t :ascent 'center :scale 1))
+            (insert "\n"))
+          (set-face-attribute 'default frame
+                              :background "#000000"
+                              :foreground "#0000ff")
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (pwayl-tests--pump-frame frame)
+          (let ((state (pwayl-skia-test-gpu-resource-cache-state frame)))
+            (should (> (plist-get state :image-textures) 0)))
+          (let ((pos (pos-visible-in-window-p image-pos window t)))
+            (should (proper-list-p pos))
+            (let* ((body (window-body-pixel-edges window))
+                   (x (+ (nth 0 body) (nth 0 pos)))
+                   (y (+ (nth 1 body) (nth 1 pos))))
+              (should (pwayl-tests--has-red-p
+                       frame (list x y 8 16)))
+              (should (pwayl-tests--dark-pixel-p
+                       (pwayl-skia-test-pixel-at frame (+ x 12) (+ y 8)))))))
+      (set-face-attribute 'default frame
+                          :background old-bg
+                          :foreground old-fg)
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (clear-image-cache frame)
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/skia-scaled-image-gpu-resource-cache ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts
+                 'pwayl-skia-test-gpu-resource-cache-state))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-bg (face-attribute 'default :background frame))
+         (old-fg (face-attribute 'default :foreground frame))
+         (buffer (generate-new-buffer " *pwayl-tests-scaled-image-cache*"))
+         image-pos)
+    (pwayl-tests--skip-unless (image-type-available-p 'xpm)
+                                "XPM image support is not available")
+    (let ((state (pwayl-skia-test-gpu-resource-cache-state frame)))
+      (pwayl-tests--skip-unless
+       (plist-get state :enabled)
+       "Display GPU resource cache is not available"))
+    (unwind-protect
+        (progn
+          (clear-image-cache frame)
+          (let ((state (pwayl-skia-test-gpu-resource-cache-state frame)))
+            (should (= (plist-get state :image-textures) 0))
+            (should (= (plist-get state :image-variants) 0)))
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (setq image-pos (point))
+            (insert-image
+             (create-image pwayl-tests--xpm-image 'xpm t
+                           :ascent 'center :scale 1
+                           :width 32 :height 32))
+            (insert "\n"))
+          (set-face-attribute 'default frame
+                              :background "#000000"
+                              :foreground "#0000ff")
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (pwayl-tests--pump-frame frame)
+          (let ((state (pwayl-skia-test-gpu-resource-cache-state frame)))
+            (should (> (plist-get state :image-textures) 0))
+            (should (> (plist-get state :image-variants) 0)))
+          (let ((pos (pos-visible-in-window-p image-pos window t)))
+            (should (proper-list-p pos))
+            (let* ((body (window-body-pixel-edges window))
+                   (rect (list (+ (nth 0 body) (nth 0 pos))
+                               (+ (nth 1 body) (nth 1 pos))
+                               32 32)))
+              (should (pwayl-tests--rect-p rect))
+              (should (pwayl-tests--has-red-p frame rect))))
+          (clear-image-cache frame)
+          (let ((state (pwayl-skia-test-gpu-resource-cache-state frame)))
+            (should (= (plist-get state :image-textures) 0))
+            (should (= (plist-get state :image-variants) 0))))
+      (set-face-attribute 'default frame
+                          :background old-bg
+                          :foreground old-fg)
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (clear-image-cache frame)
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/elisp-image-glyph-replacement-readback ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts
+                 'pwayl-skia-test-pixel-at))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-bg (face-attribute 'default :background frame))
+         (old-fg (face-attribute 'default :foreground frame))
+         (red-xpm (pwayl-tests--solid-xpm-image "#ff0000"))
+         (black-xpm (pwayl-tests--solid-xpm-image "#000000"))
+         (buffer (generate-new-buffer " *pwayl-tests-image-replace*")))
+    (pwayl-tests--skip-unless (image-type-available-p 'xpm)
+                                "XPM image support is not available")
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (insert-image (create-image red-xpm 'xpm t :ascent 'center))
+            (insert "\n"))
+          (set-face-attribute 'default frame
+                              :background "#000000"
+                              :foreground "#0000ff")
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (pwayl-tests--pump-frame frame)
+          (let* ((body (window-body-pixel-edges window))
+                 (x (nth 0 body))
+                 (y (nth 1 body))
+                 (rect (list x y 16 16)))
+            (should (pwayl-tests--rect-p rect))
+            (should (pwayl-tests--has-red-p frame rect))
+            (with-current-buffer buffer
+              (let ((inhibit-read-only t))
+                (erase-buffer)
+                (insert-image
+                 (create-image black-xpm 'xpm t :ascent 'center))
+                (insert "\n")))
+            (pwayl-tests--pump-frame frame)
+            (let ((counts (pwayl-tests--color-counts frame rect)))
+              (should (= (nth 2 counts) 0))
+              (should (= (nth 3 counts) 0)))
+            (dolist (point `((,x ,y) (,(+ x 15) ,y)
+                             (,x ,(+ y 15)) (,(+ x 8) ,(+ y 8))))
+              (should (pwayl-tests--dark-pixel-p
+                       (pwayl-skia-test-pixel-at frame
+                                              (nth 0 point)
+                                              (nth 1 point)))))))
+      (set-face-attribute 'default frame
+                          :background old-bg
+                          :foreground old-fg)
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/elisp-image-glyph-fractional-replacement-readback ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts
+                 'pwayl-skia-test-framebuffer-size))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-bg (face-attribute 'default :background frame))
+         (old-fg (face-attribute 'default :foreground frame))
+         (body (window-body-pixel-edges window))
+         (scale (nth 6 (pwayl-skia-test-framebuffer-size frame)))
+         (offset (pwayl-tests--fractional-offset (nth 0 body) scale))
+         (red-xpm (pwayl-tests--solid-xpm-image "#ff0000"))
+         (black-xpm (pwayl-tests--solid-xpm-image "#000000"))
+         (buffer (generate-new-buffer
+                  " *pwayl-tests-image-fractional-replace*"))
+         image-pos red-image black-image)
+    (pwayl-tests--skip-unless (image-type-available-p 'xpm)
+                                "XPM image support is not available")
+    (pwayl-tests--skip-unless
+     offset
+     "This test needs a fractional output scale")
+    (unwind-protect
+        (progn
+          (setq red-image (create-image red-xpm 'xpm t
+                                        :ascent 'center :scale 1)
+                black-image (create-image black-xpm 'xpm t
+                                          :ascent 'center :scale 1))
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (setq image-pos
+                  (pwayl-tests--insert-offset-image offset red-image)))
+          (set-face-attribute 'default frame
+                              :background "#000000"
+                              :foreground "#0000ff")
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (pwayl-tests--pump-frame frame)
+          (let ((pos (pos-visible-in-window-p image-pos window t)))
+            (should (proper-list-p pos))
+            (let* ((body (window-body-pixel-edges window))
+                   (x (+ (nth 0 body) (nth 0 pos)))
+                   (y (+ (nth 1 body) (nth 1 pos)))
+                   (rect (list (max 0 (1- x)) y 18 16)))
+              (should (pwayl-tests--rect-p rect))
+              (should (pwayl-tests--has-red-p frame rect))
+              (with-current-buffer buffer
+                (let ((inhibit-read-only t))
+                  (erase-buffer)
+                  (setq image-pos
+                        (pwayl-tests--insert-offset-image offset
+                                                            black-image))))
+              (pwayl-tests--pump-frame frame)
+              (should (= (nth 2 (pwayl-tests--color-counts frame rect))
+                         0)))))
+      (set-face-attribute 'default frame
+                          :background old-bg
+                          :foreground old-fg)
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/elisp-face-decoration-readback ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-bg (face-attribute 'default :background frame))
+         (old-fg (face-attribute 'default :foreground frame))
+         (buffer (generate-new-buffer " *pwayl-tests-face*"))
+         (face 'pwayl-tests--decorated-face))
+    (unwind-protect
+        (progn
+          (unless (facep face)
+            (make-face face))
+          (set-face-attribute
+           face frame
+           :foreground "#0000ff"
+           :background "#00ff00"
+           :box '(:line-width 3 :color "#ff0000")
+           :underline '(:color "#ff0000" :style line)
+           :overline "#ff0000"
+           :strike-through "#ff0000")
+          (set-face-attribute 'default frame
+                              :background "#000000"
+                              :foreground "#0000ff")
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (insert (propertize (make-string 24 ?M) 'face face) "\n"))
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (pwayl-tests--pump-frame frame)
+          (let* ((body (window-body-pixel-edges window))
+                 (rect (list (nth 0 body) (nth 1 body)
+                             (min (- (nth 2 body) (nth 0 body))
+                                  (* 24 (frame-char-width frame)))
+                             (frame-char-height frame))))
+            (should (pwayl-tests--rect-p rect))
+            (should (pwayl-tests--has-red-p frame rect))
+            (should (pwayl-tests--has-green-p frame rect))))
+      (set-face-attribute 'default frame
+                          :background old-bg
+                          :foreground old-fg)
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/elisp-stipple-face-readback ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-face-at-buffer-position
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-bg (face-attribute 'default :background frame))
+         (old-fg (face-attribute 'default :foreground frame))
+         (buffer (generate-new-buffer " *pwayl-tests-stipple*"))
+         (face 'pwayl-tests--stipple-face)
+         (stipple-file (expand-file-name "src/bitmaps/gray3.xbm"
+                                          source-directory))
+         (stipple-data (list 4 4 (unibyte-string #x01 #x00 #x04 #x00))))
+    (pwayl-tests--skip-unless (file-readable-p stipple-file)
+                                "The gray3 stipple bitmap is not readable")
+    (unwind-protect
+        (progn
+          (unless (facep face)
+            (make-face face))
+          (set-face-attribute 'default frame
+                              :background "#000000"
+                              :foreground "#0000ff")
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (insert (propertize (concat (make-string 47 ?\s) "x")
+                                'face face)
+                    "\n"))
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (dolist (stipple (list stipple-file stipple-data))
+            (set-face-attribute face frame
+                                :foreground "#ff0000"
+                                :background "#00ff00"
+                                :stipple stipple)
+            (clear-face-cache)
+            (pwayl-tests--pump-frame frame)
+            (let* ((body (window-body-pixel-edges window))
+                   (rect (list (nth 0 body) (nth 1 body)
+                               (min (- (nth 2 body) (nth 0 body))
+                                    (* 48 (frame-char-width frame)))
+                               (frame-char-height frame)))
+                   (face-state
+                    (pwayl-skia-test-face-at-buffer-position 1 window))
+                   (counts (pwayl-tests--color-counts frame rect)))
+              (should (pwayl-tests--rect-p rect))
+              (pwayl-tests--plist-shape
+               face-state
+               '(:face-id :foreground :background :stipple
+                 :lface-stipple :stipple-skia-image :stipple-size :end))
+              (should (> (plist-get face-state :stipple) 0))
+              (should (plist-get face-state :stipple-skia-image))
+              (let ((red (nth 2 counts))
+                    (green (nth 3 counts)))
+                (should (> red 0))
+                (should (> green 0))
+                (should (> (+ red green) 1000))))))
+      (set-face-attribute face frame
+                          :foreground 'unspecified
+                          :background 'unspecified
+                          :stipple nil)
+      (set-face-attribute 'default frame
+                          :background old-bg
+                          :foreground old-fg)
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/elisp-fringe-bitmap-readback ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-fringes (window-fringes window))
+         (old-margins (window-margins window))
+         (buffer (generate-new-buffer " *pwayl-tests-fringe*"))
+         (bitmap 'pwayl-tests--fringe-bitmap)
+         (face 'pwayl-tests--fringe-face)
+         red-before)
+    (unwind-protect
+        (progn
+          (require 'fringe)
+          (unless (facep face)
+            (make-face face))
+          (set-face-attribute face frame
+                              :foreground "#ff0000"
+                              :background "#00ff00")
+          (define-fringe-bitmap
+            bitmap [15 15 15 15 15 15 15 15] 8 8 'center)
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t)
+            (insert (propertize
+                     "x" 'display `(left-fringe ,bitmap ,face))
+                    "\nbody\n"))
+          (set-window-buffer window buffer)
+          (set-window-fringes window 16 0 nil t)
+          (set-window-margins window 0 0)
+          (set-window-start window (point-min))
+          (pwayl-tests--pump-frame frame)
+          (let* ((edges (window-pixel-edges window))
+                 (body (window-body-pixel-edges window))
+                 (rect (list (nth 0 edges)
+                             (nth 1 body)
+                             (- (nth 0 body) (nth 0 edges))
+                             (min (frame-char-height frame)
+                                  (- (nth 3 body) (nth 1 body)))))
+                 (half-width (/ (nth 2 rect) 2))
+                 (left-rect (list (nth 0 rect)
+                                  (nth 1 rect)
+                                  half-width
+                                  (nth 3 rect)))
+                 (right-rect (list (+ (nth 0 rect) half-width)
+                                   (nth 1 rect)
+                                   (- (nth 2 rect) half-width)
+                                   (nth 3 rect)))
+                 (counts (pwayl-tests--color-counts frame rect)))
+            (should (pwayl-tests--rect-p rect))
+            (should (pwayl-tests--rect-p left-rect))
+            (should (pwayl-tests--rect-p right-rect))
+            (setq red-before (nth 2 counts))
+            (should (> red-before 0))
+            (should (> (nth 3 counts) 0))
+            (should (< (nth 2 (pwayl-tests--color-counts frame left-rect))
+                       (nth 2 (pwayl-tests--color-counts frame right-rect))))
+            (destroy-fringe-bitmap bitmap)
+            (force-window-update window)
+            (pwayl-tests--pump-frame frame)
+            (should (< (nth 2 (pwayl-tests--color-counts frame rect))
+                       red-before))))
+      (ignore-errors (destroy-fringe-bitmap bitmap))
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (set-window-fringes window
+                            (nth 0 old-fringes)
+                            (nth 1 old-fringes)
+                            (nth 2 old-fringes)
+                            (nth 3 old-fringes))
+        (set-window-margins window (car old-margins) (cdr old-margins))
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/border-color-frame-parameter ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-surface-test-state))
+         (old-color (frame-parameter frame 'border-color))
+         (old-face (face-attribute 'border :background frame))
+         (new-color "#00ff00"))
+    (unwind-protect
+        (progn
+          (modify-frame-parameters frame `((border-color . ,new-color)))
+          (pwayl-tests--pump-frame frame)
+          (should (equal (frame-parameter frame 'border-color)
+                         new-color))
+          (should (equal (face-attribute 'border :background frame)
+                         new-color))
+          (should (= (pwayl-tests--rgb24
+                      (plist-get (pwayl-surface-test-state frame)
+                                 :border-color))
+                     #x00ff00))
+          (should-error
+           (modify-frame-parameters frame '((border-color . 42)))
+           :type 'wrong-type-argument))
+      (modify-frame-parameters frame `((border-color . ,old-color)))
+      (set-face-attribute 'border frame :background old-face)
+      (pwayl-tests--pump-frame frame))))
+
+(ert-deftest pwayl-tests/toplevel-title-is-clamped ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-surface-test-state))
+         (old-title (frame-parameter frame 'title))
+         (prefix (make-string 4082 ?x))
+         (title (concat prefix (string #x20ac) "suffix")))
+    (unwind-protect
+        (progn
+          (modify-frame-parameters frame `((title . ,title)))
+          (pwayl-tests--pump-frame frame)
+          (let ((sent-title (plist-get (pwayl-surface-test-state frame)
+                                       :title)))
+            (should (stringp sent-title))
+            (should (<= (string-bytes sent-title) 4083))
+            (should (equal sent-title prefix))))
+      (modify-frame-parameters frame `((title . ,old-title)))
+      (pwayl-tests--pump-frame frame))))
+
+(ert-deftest pwayl-tests/alpha-background-readback ()
+  (let* ((frame (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts
+                 'pwayl-surface-test-state))
+         (window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (old-alpha (frame-parameter frame 'alpha-background))
+         (old-bg (face-attribute 'default :background frame))
+         (old-fg (face-attribute 'default :foreground frame))
+         (buffer (generate-new-buffer " *pwayl-tests-alpha*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t)
+            (dotimes (_ 40)
+              (insert (make-string 100 ?\s) "\n")))
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (set-face-attribute 'default frame
+                              :background "#00ff00"
+                              :foreground "#ff0000")
+          (modify-frame-parameters frame '((alpha-background . 50)))
+          (pwayl-tests--pump-frame frame)
+          (let ((state (pwayl-surface-test-state frame))
+                (body (window-body-pixel-edges window)))
+            (should (plist-get state :render-alpha))
+            (should (pwayl-tests--has-translucent-green-p
+                     frame
+                     (list (nth 0 body) (nth 1 body)
+                           (- (nth 2 body) (nth 0 body))
+                           (min 80 (- (nth 3 body) (nth 1 body)))))))
+          (modify-frame-parameters frame '((alpha-background . nil)))
+          (pwayl-tests--pump-frame frame)
+          (should-not (plist-get (pwayl-surface-test-state frame)
+                                 :render-alpha)))
+      (modify-frame-parameters frame `((alpha-background . ,old-alpha)))
+      (set-face-attribute 'default frame
+                          :background old-bg
+                          :foreground old-fg)
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (pwayl-tests--pump-frame frame))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/platform-state-hooks ()
+  (let ((frame (pwayl-tests--live-frame
+                'pwayl-selection-test-state
+                'pwayl-selection-test-dnd-frame-clear
+                'pwayl-selection-test-dnd-local-source
+                'pwayl-skia-test-cursor-state
+                'pwayl-skia-test-focus-ownership
+                'pwayl-skia-test-mouse-absolute-position
+                'pwayl-skia-test-pointer-focus-clear
+                'pwayl-skia-test-set-cursor
+                'pwayl-surface-test-state
+                'pwayl-text-input-test-state)))
+    (let ((surface (pwayl-surface-test-state frame)))
+      (pwayl-tests--plist-shape
+       surface
+       '(:surface :toplevel :scale :render-dirty :monitor-count :configured))
+      (should (plist-get surface :surface))
+      (should (numberp (plist-get surface :scale)))
+      (should (> (plist-get surface :scale) 0))
+      (should (integerp (plist-get surface :monitor-count))))
+    (let ((selection (pwayl-selection-test-state)))
+      (pwayl-tests--plist-shape
+       selection
+       '(:clipboard-device :clipboard-owner :primary-device :dnd-drop-count))
+      (should (integerp (plist-get selection :dnd-drop-count))))
+    (should (pwayl-selection-test-dnd-frame-clear frame))
+    (let ((text-input (pwayl-text-input-test-state frame)))
+      (pwayl-tests--plist-shape
+       text-input
+       '(:manager :text-input :active :focus :commit-count :done-count))
+      (should (integerp (plist-get text-input :commit-count)))
+      (should (integerp (plist-get text-input :done-count))))
+    (unwind-protect
+        (progn
+          (pwayl-tests--plist-shape
+           (pwayl-skia-test-cursor-state frame)
+           '(:current :default :hourglass-visible :pointer-invisible
+             :text-cursor-kind))
+          (should (plist-get (pwayl-skia-test-set-cursor frame 'invisible)
+                             :pointer-invisible))
+          (should-not (plist-get (pwayl-skia-test-set-cursor frame 'visible)
+                                 :pointer-invisible))
+          (should (pwayl-skia-test-focus-ownership frame))
+          (should (pwayl-skia-test-pointer-focus-clear frame))
+          (should (pwayl-selection-test-dnd-local-source frame))
+          (should (pwayl-skia-test-mouse-absolute-position frame))
+          (cl-letf (((symbol-function 'pwayl-mouse-absolute-pixel-position)
+                     (lambda () '(23 . 37))))
+            (should (equal (mouse-absolute-pixel-position) '(23 . 37)))))
+      (ignore-errors (pwayl-skia-test-set-cursor frame 'visible)))))
+
+(ert-deftest pwayl-tests/selection-write-timeout ()
+  (pwayl-tests--skip-unless
+   (fboundp 'pwayl-selection-test-write-timeout)
+   "pwayl-selection-test-write-timeout is not available")
+  (should (pwayl-selection-test-write-timeout)))
+
+(ert-deftest pwayl-tests/selection-dnd-timeouts ()
+  (pwayl-tests--skip-unless
+   (fboundp 'pwayl-selection-test-dnd-timeouts)
+   "pwayl-selection-test-dnd-timeouts is not available")
+  (should (pwayl-selection-test-dnd-timeouts)))
+
+(ert-deftest pwayl-tests/selection-media-offer ()
+  (pwayl-tests--skip-unless
+   (fboundp 'pwayl-selection-test-media-offer)
+   "pwayl-selection-test-media-offer is not available")
+  (let* ((state (pwayl-selection-test-media-offer))
+         (targets (append (plist-get state :targets) nil)))
+    (pwayl-tests--plist-shape
+     state
+     '(:targets :best-mime :deduplicated :has-image-png :missing-svg
+       :raw-bytes :raw-bytes-ok))
+    (should (memq 'image/png targets))
+    (should (memq 'text/html targets))
+    (should (memq 'text/plain\;charset=utf-8 targets))
+    (should (equal (plist-get state :best-mime)
+                   "text/plain;charset=utf-8"))
+    (should (plist-get state :deduplicated))
+    (should (plist-get state :has-image-png))
+    (should (plist-get state :missing-svg))
+    (should-not (multibyte-string-p (plist-get state :raw-bytes)))
+    (should (equal (plist-get state :raw-bytes)
+                   (unibyte-string #x89 ?P ?N ?G ?\r ?\n #x1a ?\n)))
+    (should (plist-get state :raw-bytes-ok))))
+
+(ert-deftest pwayl-tests/selection-media-source ()
+  (pwayl-tests--skip-unless
+   (fboundp 'pwayl-selection-test-media-source)
+   "pwayl-selection-test-media-source is not available")
+  (let* ((state (pwayl-selection-test-media-source))
+         (targets (append (plist-get state :targets) nil)))
+    (pwayl-tests--plist-shape
+     state
+     '(:targets :has-image-png :has-text :raw-bytes :raw-bytes-ok
+       :local-bytes-ok :text-bytes :text-bytes-ok))
+    (should (memq 'image/png targets))
+    (should (memq 'text/plain\;charset=utf-8 targets))
+    (should (plist-get state :has-image-png))
+    (should (plist-get state :has-text))
+    (should-not (multibyte-string-p (plist-get state :raw-bytes)))
+    (should (equal (plist-get state :raw-bytes)
+                   (unibyte-string #x89 ?P ?N ?G ?\r ?\n #x1a ?\n)))
+    (should (plist-get state :raw-bytes-ok))
+    (should (plist-get state :local-bytes-ok))
+    (should (equal (plist-get state :text-bytes) "abc"))
+    (should (plist-get state :text-bytes-ok))))
+
+(ert-deftest pwayl-tests/text-input-commit-events ()
+  (let ((frame (pwayl-tests--live-frame
+                'pwayl-text-input-test-commit
+                'pwayl-text-input-test-state)))
+    (let* ((before (pwayl-text-input-test-state frame))
+           (events (pwayl-text-input-test-commit "abc" frame))
+           (after (pwayl-text-input-test-state frame)))
+      (should (equal events '(97 98 99)))
+      (should (= (1+ (plist-get before :commit-count))
+                 (plist-get after :commit-count)))
+      (should (= (1+ (plist-get before :done-count))
+                 (plist-get after :done-count))))))
+
+(ert-deftest pwayl-tests/text-input-pending-target-survives-focus-change ()
+  (let ((frame (pwayl-tests--live-frame
+                'pwayl-text-input-test-pending-target)))
+    (let ((result (pwayl-text-input-test-pending-target "abc" frame)))
+      (should (equal (plist-get result :events) '(97 98 99)))
+      (should (plist-get result :all-target-frame)))))
+
+(ert-deftest pwayl-tests/text-input-surrounding-text-is-clamped ()
+  (pwayl-tests--skip-unless
+   (fboundp 'pwayl-text-input-test-encode-surrounding-text)
+   "pwayl-text-input-test-encode-surrounding-text is not available")
+  (let* ((text (make-string 5000 ?x))
+         (state (pwayl-text-input-test-encode-surrounding-text text 2500 2500))
+         (sent-text (plist-get state :text))
+         (cursor (plist-get state :cursor))
+         (anchor (plist-get state :anchor)))
+    (should (stringp sent-text))
+    (should (<= (string-bytes sent-text) 4000))
+    (should (= cursor anchor))
+    (should (<= 0 cursor))
+    (should (<= cursor (string-bytes sent-text))))
+  (should-not
+   (pwayl-text-input-test-encode-surrounding-text (make-string 5001 ?x)
+                                               0 5001))
+  (let* ((tail (string #x20ac))
+         (tail-bytes (encode-coding-string tail 'utf-8 t))
+         (text (concat (make-string 3999 ?x) tail))
+         (state (pwayl-text-input-test-encode-surrounding-text
+                 text (length text) (length text)))
+         (sent-text (plist-get state :text)))
+    (should (stringp sent-text))
+    (should (<= (string-bytes sent-text) 4000))
+    (should (string-suffix-p tail-bytes sent-text))))
+
+(ert-deftest pwayl-tests/child-frame-invisibility-unmaps-surface ()
+  (let ((parent (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-presentation-stats
+                 'pwayl-surface-test-state))
+        child)
+    (unwind-protect
+        (progn
+          (setq child
+                (make-frame
+                 `((parent-frame . ,parent)
+                   (visibility . nil)
+                   (minibuffer . nil)
+                   (width . 20)
+                   (height . 3)
+                   (left . 10)
+                   (top . 10)
+                   (undecorated . t)
+                   (no-accept-focus . t)
+                   (no-focus-on-map . t)
+                   (no-other-frame . t)
+                   (no-other-window . t))))
+          (make-frame-visible child)
+          (pwayl-tests--pump-frame child)
+          (let ((state (pwayl-surface-test-state child)))
+            (pwayl-tests--plist-shape
+             state
+             '(:surface :surface-mapped :surface-unmap-count
+               :damage-history-count :subsurface :popup))
+            (should (frame-visible-p child))
+            (should (plist-get state :surface-mapped))
+            (should (> (plist-get state :damage-history-count) 0))
+            (should (plist-get state :subsurface))
+            (should-not (plist-get state :popup)))
+          (pwayl-skia-test-presentation-stats child t)
+          (make-frame-invisible child t)
+          (redisplay t)
+          (let ((state (pwayl-surface-test-state child)))
+            (should-not (frame-visible-p child))
+            (should-not (plist-get state :surface-mapped))
+            (should (= 1 (plist-get state :surface-unmap-count)))
+            (should (= 0 (plist-get state :damage-history-count)))
+            (should (plist-get state :render-dirty)))
+          (make-frame-visible child)
+          (pwayl-tests--pump-frame child)
+          (let ((stats (pwayl-skia-test-presentation-stats child nil)))
+            (should (> (alist-get 'draw-full-clip-count stats) 0))))
+      (when (and (framep child) (frame-live-p child))
+        (delete-frame child t)))))
+
+(ert-deftest pwayl-tests/toplevel-frame-first-present-uses-final-size ()
+  (let ((_parent (pwayl-tests--live-frame
+                  'pwayl-skia-test-egl-surface-size
+                  'pwayl-skia-test-flush-frame
+                  'pwayl-skia-test-framebuffer-size
+                  'pwayl-surface-test-state))
+        frame)
+    (unwind-protect
+        (progn
+          (setq frame
+                (make-frame
+                 '((visibility . nil)
+                   (minibuffer . nil)
+                   (width . 48)
+                   (height . 12)
+                   (undecorated . t))))
+          (make-frame-visible frame)
+          (pwayl-tests--pump-frame frame)
+          (let ((state (pwayl-surface-test-state frame))
+                (size (pwayl-skia-test-framebuffer-size frame))
+                (egl-size (pwayl-skia-test-egl-surface-size frame)))
+            (should (plist-get state :surface-mapped))
+            (should (plist-get state :toplevel))
+            (should (eq 'toplevel (plist-get state :role)))
+            (should (pwayl-tests--framebuffer-size-p size))
+            (should (proper-list-p egl-size))
+            (should (= 4 (length egl-size)))
+            (should (= (nth 0 size) (nth 0 egl-size)))
+            (should (= (nth 1 size) (nth 1 egl-size)))
+            (should (= (nth 0 size) (nth 2 egl-size)))
+            (should (= (nth 1 size) (nth 3 egl-size)))))
+      (when (and (framep frame) (frame-live-p frame))
+        (delete-frame frame t)))))
+
+(ert-deftest pwayl-tests/popup-child-frame-hidden-resize-remaps-buffer ()
+  (let ((parent (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-size
+                 'pwayl-surface-test-state))
+        child)
+    (unwind-protect
+        (progn
+          (setq child
+                (make-frame
+                 `((parent-frame . ,parent)
+                   (override-redirect . t)
+                   (visibility . nil)
+                   (minibuffer . nil)
+                   (width . 20)
+                   (height . 3)
+                   (left . 72)
+                   (top . 80)
+                   (undecorated . t)
+                   (no-accept-focus . t)
+                   (no-focus-on-map . t)
+                   (no-other-frame . t)
+                   (no-other-window . t))))
+          (make-frame-visible child)
+          (pwayl-tests--pump-frame child)
+          (let ((state (pwayl-surface-test-state child)))
+            (should (plist-get state :surface-mapped))
+            (should (plist-get state :popup))
+            (should-not (plist-get state :subsurface))
+            (should (eq 'popup (plist-get state :role)))
+            (should (= (frame-pixel-width child)
+                       (plist-get state :requested-width)))
+            (should (= (frame-pixel-height child)
+                       (plist-get state :requested-height)))
+            (should (= (frame-pixel-width child)
+                       (plist-get state :applied-width)))
+            (should (= (frame-pixel-height child)
+                       (plist-get state :applied-height)))
+            (should (= 0 (plist-get state :configured-width)))
+            (should (= 0 (plist-get state :configured-height))))
+          (let ((initial-width (frame-pixel-width child))
+                (initial-height (frame-pixel-height child)))
+            (make-frame-invisible child t)
+            (redisplay t)
+            (let ((state (pwayl-surface-test-state child)))
+              (should-not (plist-get state :surface-mapped))
+              (should-not (plist-get state :popup))
+              (should (eq 'popup (plist-get state :role)))
+              (should (= 0 (plist-get state :configured-width)))
+              (should (= 0 (plist-get state :configured-height)))
+              (should (= initial-width (plist-get state :requested-width)))
+              (should (= initial-height (plist-get state :requested-height))))
+            (set-frame-size child 400 120 t)
+            (redisplay t)
+            (should (> (frame-pixel-width child) initial-width))
+            (should (> (frame-pixel-height child) initial-height)))
+          (make-frame-visible child)
+          (pwayl-tests--pump-frame child)
+          (let* ((state (pwayl-surface-test-state child))
+                 (size (pwayl-skia-test-framebuffer-size child))
+                 (logical-width (frame-pixel-width child))
+                 (logical-height (frame-pixel-height child))
+                 (scale (nth 6 size))
+                 (physical-width (floor (+ 0.5 (* logical-width scale))))
+                 (physical-height (floor (+ 0.5 (* logical-height scale)))))
+            (should (plist-get state :surface-mapped))
+            (should (plist-get state :popup))
+            (should (eq 'popup (plist-get state :role)))
+            (should (= logical-width (plist-get state :requested-width)))
+            (should (= logical-height (plist-get state :requested-height)))
+            (should (= logical-width (plist-get state :applied-width)))
+            (should (= logical-height (plist-get state :applied-height)))
+            (should (= 0 (plist-get state :configured-width)))
+            (should (= 0 (plist-get state :configured-height)))
+            (should (= logical-width (plist-get state :popup-width)))
+            (should (= logical-height (plist-get state :popup-height)))
+            (should (= physical-width (nth 0 size)))
+            (should (= physical-height (nth 1 size)))))
+      (when (and (framep child) (frame-live-p child))
+        (delete-frame child t)))))
+
+(ert-deftest pwayl-tests/popup-child-frame-visible-resize-keeps-requested-size ()
+  (let ((parent (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-size
+                 'pwayl-surface-test-state))
+        child)
+    (unwind-protect
+        (progn
+          (setq child
+                (make-frame
+                 `((parent-frame . ,parent)
+                   (override-redirect . t)
+                   (visibility . nil)
+                   (minibuffer . nil)
+                   (width . 20)
+                   (height . 3)
+                   (left . 48)
+                   (top . 72)
+                   (undecorated . t)
+                   (no-accept-focus . t)
+                   (no-focus-on-map . t)
+                   (no-other-frame . t)
+                   (no-other-window . t))))
+          (make-frame-visible child)
+          (pwayl-tests--pump-frame child)
+          (set-frame-size child 360 96 t)
+          (pwayl-tests--pump-frame child)
+          (pwayl-tests--pump-frame child)
+          (let* ((state (pwayl-surface-test-state child))
+                 (size (pwayl-skia-test-framebuffer-size child))
+                 (logical-width (frame-pixel-width child))
+                 (logical-height (frame-pixel-height child))
+                 (scale (nth 6 size))
+                 (physical-width (floor (+ 0.5 (* logical-width scale))))
+                 (physical-height (floor (+ 0.5 (* logical-height scale)))))
+            (should (plist-get state :surface-mapped))
+            (should (plist-get state :popup))
+            (should (eq 'popup (plist-get state :role)))
+            (should (= logical-width (plist-get state :requested-width)))
+            (should (= logical-height (plist-get state :requested-height)))
+            (should (= logical-width (plist-get state :applied-width)))
+            (should (= logical-height (plist-get state :applied-height)))
+            (should (= 0 (plist-get state :configured-width)))
+            (should (= 0 (plist-get state :configured-height)))
+            (should (= physical-width (nth 0 size)))
+            (should (= physical-height (nth 1 size)))))
+      (when (and (framep child) (frame-live-p child))
+        (delete-frame child t)))))
+
+(ert-deftest pwayl-tests/popup-child-frame-first-present-uses-final-size ()
+  (let ((parent (pwayl-tests--live-frame
+                 'pwayl-skia-test-egl-surface-size
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-size
+                 'pwayl-surface-test-state))
+        child)
+    (unwind-protect
+        (progn
+          (setq child
+                (make-frame
+                 `((parent-frame . ,parent)
+                   (override-redirect . t)
+                   (visibility . nil)
+                   (minibuffer . nil)
+                   (width . 20)
+                   (height . 3)
+                   (left . 48)
+                   (top . 72)
+                   (undecorated . t)
+                   (no-accept-focus . t)
+                   (no-focus-on-map . t)
+                   (no-other-frame . t)
+                   (no-other-window . t))))
+          (make-frame-visible child)
+          (set-frame-size child 360 96 t)
+          (pwayl-tests--pump-frame child)
+          (let* ((state (pwayl-surface-test-state child))
+                 (size (pwayl-skia-test-framebuffer-size child))
+                 (egl-size (pwayl-skia-test-egl-surface-size child))
+                 (logical-width (frame-pixel-width child))
+                 (logical-height (frame-pixel-height child))
+                 (scale (nth 6 size))
+                 (physical-width (floor (+ 0.5 (* logical-width scale))))
+                 (physical-height (floor (+ 0.5 (* logical-height scale)))))
+            (should (plist-get state :surface-mapped))
+            (should (plist-get state :popup))
+            (should (eq 'popup (plist-get state :role)))
+            (should (= logical-width (plist-get state :requested-width)))
+            (should (= logical-height (plist-get state :requested-height)))
+            (should (= logical-width (plist-get state :applied-width)))
+            (should (= logical-height (plist-get state :applied-height)))
+            (should (= logical-width (plist-get state :popup-width)))
+            (should (= logical-height (plist-get state :popup-height)))
+            (should (= physical-width (nth 0 size)))
+            (should (= physical-height (nth 1 size)))
+            (should (proper-list-p egl-size))
+            (should (= 4 (length egl-size)))
+            (should (= physical-width (nth 0 egl-size)))
+            (should (= physical-height (nth 1 egl-size)))
+            (should (= physical-width (nth 2 egl-size)))
+            (should (= physical-height (nth 3 egl-size)))))
+      (when (and (framep child) (frame-live-p child))
+        (delete-frame child t)))))
+
+(ert-deftest pwayl-tests/popup-child-frame-visible-resize-presents-buffer ()
+  (let ((parent (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-size
+                 'pwayl-skia-test-presentation-stats
+                 'pwayl-surface-test-state))
+        child)
+    (unwind-protect
+        (progn
+          (setq child
+                (make-frame
+                 `((parent-frame . ,parent)
+                   (override-redirect . t)
+                   (visibility . nil)
+                   (minibuffer . nil)
+                   (width . 20)
+                   (height . 3)
+                   (left . 48)
+                   (top . 72)
+                   (undecorated . t)
+                   (no-accept-focus . t)
+                   (no-focus-on-map . t)
+                   (no-other-frame . t)
+                   (no-other-window . t))))
+          (make-frame-visible child)
+          (pwayl-tests--pump-frame child)
+          (pwayl-skia-test-presentation-stats child t)
+          (set-frame-size child 360 96 t)
+          (let* ((stats (pwayl-skia-test-presentation-stats child nil))
+                 (state (pwayl-surface-test-state child))
+                 (size (pwayl-skia-test-framebuffer-size child))
+                 (present-rect (alist-get 'present-last-rect stats)))
+            (should (plist-get state :surface-mapped))
+            (should (plist-get state :popup))
+            (should (= (plist-get state :applied-width)
+                       (plist-get state :requested-width)))
+            (should (= (plist-get state :applied-height)
+                       (plist-get state :requested-height)))
+            (should (> (alist-get 'present-count stats) 0))
+            (should (> (alist-get 'draw-full-clip-count stats) 0))
+            (should (equal present-rect
+                           (list 0 0 (nth 0 size) (nth 1 size))))))
+      (when (and (framep child) (frame-live-p child))
+        (delete-frame child t)))))
+
+(ert-deftest pwayl-tests/popup-child-frame-visible-resize-preserves-contents ()
+  (let ((parent (pwayl-tests--live-frame
+                 'pwayl-skia-test-flush-frame
+                 'pwayl-skia-test-framebuffer-color-counts
+                 'pwayl-skia-test-presentation-stats
+                 'pwayl-surface-test-state))
+        child
+        (buffer (generate-new-buffer
+                 " *pwayl-tests-popup-resize-preserve*"))
+        image-pos
+        image-rect)
+    (pwayl-tests--skip-unless (image-type-available-p 'xpm)
+                                "XPM image support is not available")
+    (unwind-protect
+        (progn
+          (setq child
+                (make-frame
+                 `((parent-frame . ,parent)
+                   (override-redirect . t)
+                   (visibility . nil)
+                   (minibuffer . nil)
+                   (width . 20)
+                   (height . 3)
+                   (left . 48)
+                   (top . 72)
+                   (undecorated . t)
+                   (no-accept-focus . t)
+                   (no-focus-on-map . t)
+                   (no-other-frame . t)
+                   (no-other-window . t))))
+          (set-face-attribute 'default child
+                              :background "#000000"
+                              :foreground "#0000ff")
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (setq image-pos (point))
+            (insert-image
+             (create-image pwayl-tests--xpm-image 'xpm t
+                           :ascent 'center :scale 1))
+            (insert "\n"))
+          (set-window-buffer (frame-root-window child) buffer)
+          (make-frame-visible child)
+          (pwayl-tests--pump-frame child)
+          (let* ((window (frame-root-window child))
+                 (pos (pos-visible-in-window-p image-pos window t))
+                 (body (window-body-pixel-edges window)))
+            (should (proper-list-p pos))
+            (setq image-rect
+                  (list (+ (nth 0 body) (nth 0 pos))
+                        (+ (nth 1 body) (nth 1 pos))
+                        16 16))
+            (should (pwayl-tests--rect-p image-rect))
+            (should (pwayl-tests--has-red-p child image-rect)))
+          (pwayl-skia-test-presentation-stats child t)
+          (set-frame-size child 360 96 t)
+          (let ((stats (pwayl-skia-test-presentation-stats child nil))
+                (state (pwayl-surface-test-state child)))
+            (should (plist-get state :surface-mapped))
+            (should (plist-get state :popup))
+            (should (> (alist-get 'present-count stats) 0))
+            (should (pwayl-tests--has-red-p child image-rect))))
+      (when (and (framep child) (frame-live-p child))
+        (delete-frame child t))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pwayl-tests/menu-c-model-roundtrip ()
+  "The C menu bridge emits :indent, plain button symbols and enable
+states, and resolves the selected id against its pre-Lisp snapshot."
+  (let ((frame (pwayl-tests--live-frame))
+        (map (make-sparse-keymap "Test menu"))
+        (sub (make-sparse-keymap "Sub"))
+        captured selection)
+    (define-key sub [child] '(menu-item "Child" ignore))
+    (define-key map [toggle-item]
+                '(menu-item "Toggle" ignore :button (:toggle . t)))
+    (define-key map [disabled-sub]
+                (list 'menu-item "Disabled sub" sub :enable nil))
+    (define-key map [enabled-sub] (list 'menu-item "Enabled sub" sub))
+    (define-key map [plain] '(menu-item "Plain" ignore))
+    (cl-letf (((symbol-function 'pwayl--menu-show)
+               (lambda (_frame _x _y _title model _for-click _kbd)
+                 (setq captured model)
+                 ;; Select the "Toggle" entry by its model id.
+                 (cl-loop for entry in model
+                          when (equal (plist-get entry :label) "Toggle")
+                          return (plist-get entry :id)))))
+      (setq selection
+            (x-popup-menu (list '(20 20) (frame-selected-window frame))
+                          map)))
+    ;; The id resolves through the snapshot taken before Lisp ran.
+    (should (equal selection '(toggle-item)))
+    (should (consp captured))
+    (cl-flet ((entry (label)
+                (cl-find-if (lambda (e)
+                              (equal (plist-get e :label) label))
+                            captured)))
+      (let ((plain (entry "Plain"))
+            (enabled-sub (entry "Enabled sub"))
+            (disabled-sub (entry "Disabled sub"))
+            (child (entry "Child"))
+            (toggle (entry "Toggle")))
+        ;; :indent reflects submenu nesting depth.
+        (should (eq (plist-get plain :indent) 0))
+        (should (eq (plist-get enabled-sub :indent) 0))
+        (should (eq (plist-get child :indent) 1))
+        ;; Buttons arrive as the plain symbols the renderer matches.
+        (should (eq (plist-get toggle :button) 'toggle))
+        (should (plist-get toggle :selected))
+        ;; Submenu parents keep their real enable state; menu.c does
+        ;; not descend into disabled submenus at all.
+        (should (plist-get enabled-sub :enabled))
+        (should-not (plist-get disabled-sub :enabled))))))
+
+(ert-deftest pwayl-tests/visible-bell-recovery ()
+  (let ((frame (pwayl-tests--live-frame
+                'pwayl-skia-test-flush-frame
+                'pwayl-skia-test-recover-visible-bell
+                'pwayl-skia-test-visible-bell-active-p)))
+    (let ((visible-bell t)
+          (ring-bell-function nil))
+      (ding)
+      (pwayl-tests--skip-unless
+       (pwayl-skia-test-visible-bell-active-p frame)
+       "Visible bell did not arm before the recovery check")
+      (should (pwayl-skia-test-recover-visible-bell frame))
+      (pwayl-tests--pump-frame frame)
+      (should-not (pwayl-skia-test-visible-bell-active-p frame)))))
+
+
+(provide 'pwayl-integration-tests)
+;;; pwayl-integration-tests.el ends here

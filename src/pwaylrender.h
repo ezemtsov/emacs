@@ -286,6 +286,31 @@ pwayl_copy_surface_area_device_rects (struct pwayl_frame_output *out,
 				   struct pwayl_damage_rect *src_rect,
 				   struct pwayl_damage_rect *dst_rect);
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+/* Seam crossings that exist only for the dev-only test hooks
+   (pwaylterm-tests.inc / pwaylskia-tests.inc).  */
+
+/* Implemented by pwaylskia.c / pwaylskia-tests.inc.  */
+extern bool pwayl_skia_test_make_current (struct frame *f);
+extern void pwayl_defsubr_pwaylskia_tests (void);
+
+/* Implemented by pwaylterm.c / pwaylterm-tests.inc.  */
+extern void pwayl_clear_frame_area (struct frame *f, int x, int y,
+				 int width, int height);
+extern void pwayl_update_window_begin (struct window *w);
+extern void pwayl_update_window_end (struct window *w, bool cursor_on_p,
+				  bool mouse_face_overwritten_p);
+extern void pwayl_damage_region_bounds (struct pwayl_frame_output *out,
+				     const struct pwayl_damage_region *region,
+				     struct pwayl_damage_rect *bounds);
+extern Lisp_Object pwayl_skia_test_rect (int x, int y, int width, int height);
+extern void pwayl_skia_test_fill_rect (struct frame *f, unsigned long color,
+				    int x, int y, int width, int height,
+				    bool respect_alpha_background);
+extern void pwayl_skia_test_present_surface (struct frame *f);
+extern void pwayl_skia_test_flush_surface (struct frame *f);
+#endif /* PWAYL_SKIA_TEST_HOOKS */
+
 #endif /* USE_SKIA */
 
 #endif /* WLRENDER_H */

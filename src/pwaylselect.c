@@ -2110,6 +2110,10 @@ behaviors.  */)
   return unbind_to (count, result);
 }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+#include "pwaylselect-tests.inc"
+#endif /* PWAYL_SKIA_TEST_HOOKS */
+
 void
 syms_of_pwaylselect (void)
 {
@@ -2121,4 +2125,7 @@ syms_of_pwaylselect (void)
   defsubr (&Swl_selection_owner_p);
   defsubr (&Swl_selection_exists_p);
   defsubr (&Swayland_begin_drag);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  pwayl_defsubr_pwaylselect_tests ();
+#endif
 }
