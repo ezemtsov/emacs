@@ -175,6 +175,41 @@
               (push key out))))))
     out))
 
+(ert-deftest image-cache-size-displayed-image ()
+  "Count memory used by displayed images."
+  (skip-unless (display-graphic-p))
+  (skip-unless (image-type-available-p 'xpm))
+  (let* ((window (selected-window))
+         (old-buffer (window-buffer window))
+         (old-start (window-start window))
+         (buffer (generate-new-buffer " *image-cache-size-test*"))
+         (file (image-tests--temp-xpm-file
+                "emacs-image-cache-size-" "#ff0000"))
+         (before (image-cache-size)))
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (setq cursor-type nil
+                  truncate-lines t
+                  mode-line-format nil
+                  header-line-format nil)
+            (insert-image (create-image file 'xpm nil :ascent 'center))
+            (insert "\n"))
+          (set-window-buffer window buffer)
+          (set-window-start window (point-min))
+          (force-window-update)
+          (redisplay t)
+          (should (> (image-cache-size) before)))
+      (when (window-live-p window)
+        (set-window-buffer window old-buffer)
+        (set-window-start window old-start)
+        (force-window-update)
+        (redisplay t))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer))
+      (ignore-errors (clear-image-cache file))
+      (ignore-errors (delete-file file)))))
+
 (ert-deftest image-flush-mutated-spec ()
   "Flush cached images even if their Lisp image spec was mutated."
   (skip-unless (display-graphic-p))
