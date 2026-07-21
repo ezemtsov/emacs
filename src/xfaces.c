@@ -611,6 +611,24 @@ x_free_gc (struct frame *f, Emacs_GC *gc)
 }
 #endif  /* HAVE_NS */
 
+#ifdef HAVE_PWAYL
+/* Wayland emulation of GCs.  */
+
+static Emacs_GC *
+x_create_gc (struct frame *f, unsigned long mask, Emacs_GC *xgcv)
+{
+  Emacs_GC *gc = xmalloc (sizeof *gc);
+  *gc = *xgcv;
+  return gc;
+}
+
+static void
+x_free_gc (struct frame *f, Emacs_GC *gc)
+{
+  xfree (gc);
+}
+#endif  /* HAVE_PWAYL */
+
 #ifdef HAVE_ANDROID
 
 /* Android real GCs.  */

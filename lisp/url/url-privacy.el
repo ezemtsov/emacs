@@ -56,6 +56,7 @@
 	    ('x "X11")
 	    ('ns "OpenStep")
             ('pgtk "PureGTK")
+            ('pwayl "Wayland")
 	    ('tty "TTY")
 	    (_ nil)))))
 

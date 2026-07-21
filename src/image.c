@@ -159,6 +159,10 @@ typedef struct ns_bitmap_record Bitmap_Record;
 typedef struct pgtk_bitmap_record Bitmap_Record;
 #endif /* HAVE_PGTK */
 
+#ifdef HAVE_PWAYL
+typedef struct pwayl_bitmap_record Bitmap_Record;
+#endif /* HAVE_PWAYL */
+
 #if (defined HAVE_X_WINDOWS                       \
      && !(defined HAVE_NTGUI || defined USE_CAIRO \
 	  || defined HAVE_NS))
@@ -768,6 +772,15 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
   pattern = image_bitmap_to_cr_pattern (bits, width, height);
 #endif /* HAVE_PGTK && USE_CAIRO */
 
+#if (defined HAVE_PGTK || defined HAVE_PWAYL) && defined USE_SKIA
+  emacs_skia_image_t *skia_image
+    = emacs_skia_image_create_from_bitmap ((unsigned char *) bits,
+					   width, height,
+					   (width + 7) / 8);
+  if (!skia_image)
+    return -1;
+#endif
+
 #ifdef HAVE_HAIKU
   void *bitmap, *stipple;
   int bytes_per_line, x, y;
@@ -798,10 +811,10 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
   dpyinfo->bitmaps[id - 1].depth = 1;
 #endif
 
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK || defined HAVE_PWAYL
   dpyinfo->bitmaps[id - 1].depth = 1;
 # ifdef USE_SKIA
-  dpyinfo->bitmaps[id - 1].skia_image = NULL; /* Created on demand */
+  dpyinfo->bitmaps[id - 1].skia_image = skia_image;
 # else
   dpyinfo->bitmaps[id - 1].pattern = pattern;
 # endif
@@ -854,7 +867,7 @@ typedef int image_fd;
 #endif /* defined HAVE_ANDROID && !defined ANDROID_STUBIFY */
 
 #if defined HAVE_HAIKU || defined HAVE_NS || defined HAVE_PGTK \
-  || defined HAVE_ANDROID || defined HAVE_NTGUI
+  || defined HAVE_ANDROID || defined HAVE_NTGUI || defined HAVE_PWAYL
 static char *slurp_file (image_fd, ptrdiff_t *);
 static Lisp_Object image_find_image_fd (Lisp_Object, image_fd *);
 static bool xbm_read_bitmap_data (struct frame *, char *, char *,
@@ -960,10 +973,13 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   return id;
 #endif
 
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK || defined HAVE_PWAYL
   ptrdiff_t id, size;
   int fd, width, height, rc;
   char *contents, *data;
+# ifdef USE_SKIA
+  emacs_skia_image_t *skia_image;
+# endif
 
   if (!STRINGP (image_find_image_fd (file, &fd)))
     return -1;
@@ -982,6 +998,19 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
       return -1;
     }
 
+# ifdef USE_SKIA
+  skia_image
+    = emacs_skia_image_create_from_bitmap ((unsigned char *) data,
+					   width, height,
+					   (width + 7) / 8);
+  if (!skia_image)
+    {
+      xfree (contents);
+      xfree (data);
+      return -1;
+    }
+# endif
+
   id = image_allocate_bitmap_record (f);
 
   dpyinfo->bitmaps[id - 1].refcount = 1;
@@ -989,10 +1018,7 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   dpyinfo->bitmaps[id - 1].height = height;
   dpyinfo->bitmaps[id - 1].width = width;
 # ifdef USE_SKIA
-  dpyinfo->bitmaps[id - 1].skia_image
-    = emacs_skia_image_create_from_bitmap ((unsigned char *) data,
-					   width, height,
-					   (width + 7) / 8);
+  dpyinfo->bitmaps[id - 1].skia_image = skia_image;
 # else
   dpyinfo->bitmaps[id - 1].pattern
     = image_bitmap_to_cr_pattern (data, width, height);
@@ -1248,7 +1274,7 @@ free_bitmap_record (Display_Info *dpyinfo, Bitmap_Record *bm)
   ns_release_object (bm->img);
 #endif
 
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK || defined HAVE_PWAYL
 # ifdef USE_SKIA
   if (bm->skia_image != NULL)
     emacs_skia_image_destroy (bm->skia_image);
@@ -1486,7 +1512,7 @@ struct image_type
 #if defined HAVE_RSVG || defined HAVE_PNG || defined HAVE_GIF   \
   || defined HAVE_TIFF || defined HAVE_JPEG || defined HAVE_XPM \
   || defined HAVE_NS || defined HAVE_HAIKU || defined HAVE_PGTK \
-  || defined HAVE_WEBP || defined HAVE_ANDROID
+  || defined HAVE_WEBP || defined HAVE_ANDROID || defined HAVE_PWAYL
 # ifdef WINDOWSNT
 #  define IMAGE_TYPE_INIT(f) f
 # else
@@ -2319,6 +2345,8 @@ image_clear_image_1 (struct frame *f, struct image *img, int flags)
 #ifdef USE_SKIA
   if (img->skia_data)
     {
+      if (FRAME_TERMINAL (f)->clear_image_resources_hook)
+	FRAME_TERMINAL (f)->clear_image_resources_hook (f, img);
       emacs_skia_image_destroy (img->skia_data);
       img->skia_data = NULL;
     }
@@ -5696,7 +5724,7 @@ xbm_load (struct frame *f, struct image *img)
   ***********************************************************************/
 
 #if defined(HAVE_XPM) || defined(HAVE_NS) || defined(HAVE_PGTK) \
-  || defined(HAVE_ANDROID)
+  || defined(HAVE_ANDROID) || defined(HAVE_PWAYL)
 
 static bool xpm_image_p (Lisp_Object object);
 static bool xpm_load (struct frame *f, struct image *img);
@@ -5749,7 +5777,7 @@ enum xpm_keyword_index
 };
 
 # if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU \
-   || defined HAVE_PGTK || defined HAVE_ANDROID
+   || defined HAVE_PGTK || defined HAVE_ANDROID || defined HAVE_PWAYL
 /* Vector of image_keyword structures describing the format
    of valid XPM image specifications.  */
 
@@ -5989,7 +6017,7 @@ init_xpm_functions (void)
 # endif /* WINDOWSNT */
 
 # if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU \
-   || defined HAVE_PGTK || defined HAVE_ANDROID
+   || defined HAVE_PGTK || defined HAVE_ANDROID || defined HAVE_PWAYL
 /* Value is true if COLOR_SYMBOLS is a valid color symbols list
    for XPM images.  Such a list must consist of conses whose car and
    cdr are strings.  */
@@ -6412,7 +6440,8 @@ xpm_load (struct frame *f, struct image *img)
   || (defined HAVE_NS && !defined HAVE_XPM)    \
   || (defined HAVE_HAIKU && !defined HAVE_XPM) \
   || (defined HAVE_PGTK && !defined HAVE_XPM)  \
-  || (defined HAVE_ANDROID && !defined HAVE_XPM)
+  || (defined HAVE_ANDROID && !defined HAVE_XPM) \
+  || (defined HAVE_PWAYL && !defined HAVE_XPM)
 
 /* XPM support functions for NS, Haiku and Android where libxpm is not
    available, and for Cairo.  Only XPM version 3 (without any
@@ -13367,7 +13396,7 @@ static struct image_type const image_types[] = {
     IMAGE_TYPE_INIT (init_jpeg_functions) },
 #endif
 #if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU \
-  || defined HAVE_PGTK || defined HAVE_ANDROID
+  || defined HAVE_PGTK || defined HAVE_ANDROID || defined HAVE_PWAYL
   { SYMBOL_INDEX (Qxpm), xpm_image_p, xpm_load, image_clear_image,
     IMAGE_TYPE_INIT (init_xpm_functions) },
 #endif
@@ -13533,7 +13562,7 @@ non-numeric, there is no explicit limit on the size of images.  */);
   add_image_type (Qxbm);
 
 #if defined(HAVE_XPM) || defined(HAVE_NS) || defined(HAVE_HAIKU) \
-  || defined(HAVE_PGTK) || defined(HAVE_ANDROID)
+  || defined(HAVE_PGTK) || defined(HAVE_ANDROID) || defined(HAVE_PWAYL)
   DEFSYM (Qxpm, "xpm");
   add_image_type (Qxpm);
 #endif

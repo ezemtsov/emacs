@@ -659,13 +659,40 @@ skiafont_text_extents (struct font *font, const unsigned int *code,
 }
 
 /* The Skia glyph-drawing body is shared between the GTK-free backends
-   (pgtk and wayland are mutually exclusive); each provides the small
+   (pgtk and pwayl are mutually exclusive); each provides the small
    clip/paint seam below.  */
 #if defined (HAVE_PGTK)
 # define SKIA_BEGIN_CLIP(f)		pgtk_begin_skia_clip (f)
 # define SKIA_END_CLIP(f)		pgtk_end_skia_clip (f)
 # define SKIA_SET_PAINT_COLOR(f, c, a)	pgtk_skia_set_paint_color (f, c, a)
 # define SKIA_SET_GLYPH_CLIP(s, cv)	pgtk_skia_set_glyph_string_clipping (s, cv)
+#elif defined (HAVE_PWAYL)
+# define SKIA_BEGIN_CLIP(f)		pwayl_begin_skia_clip (f)
+# define SKIA_END_CLIP(f)		pwayl_end_skia_clip (f)
+# define SKIA_SET_PAINT_COLOR(f, c, a)	pwayl_skia_set_paint_color (f, c, a)
+# define SKIA_SET_GLYPH_CLIP(s, cv)	pwayl_skia_set_glyph_string_clipping (s, cv)
+#endif
+
+#if defined (HAVE_PWAYL)
+static emacs_skia_rect_t
+skiafont_snap_rect_to_device_pixels (struct frame *f, emacs_skia_rect_t rect)
+{
+  double scale = pwayl_frame_scale_factor (f);
+
+  if (scale <= 0.0)
+    return rect;
+
+  /* Snap in double with round (), bit-identical to pwayl_skia_snap_rect
+     (pwaylterm.c), which snaps the clip applied around this very fill:
+     float math can round an exactly half-integer device edge to the
+     neighboring pixel, leaving a one-device-pixel stale seam inside the
+     clip at fractional scales.  */
+  rect.left = round ((double) rect.left * scale) / scale;
+  rect.top = round ((double) rect.top * scale) / scale;
+  rect.right = round ((double) rect.right * scale) / scale;
+  rect.bottom = round ((double) rect.bottom * scale) / scale;
+  return rect;
+}
 #endif
 
 static int
@@ -704,6 +731,9 @@ skiafont_draw (struct glyph_string *s, int from, int to, int x, int y,
       emacs_skia_rect_t rect
 	= { x, y - FONT_BASE (s->font), x + s->width,
 	    y - FONT_BASE (s->font) + FONT_HEIGHT (s->font) };
+#if defined (HAVE_PWAYL)
+      rect = skiafont_snap_rect_to_device_pixels (f, rect);
+#endif
       emacs_skia_canvas_draw_rect (canvas, &rect, paint);
     }
 

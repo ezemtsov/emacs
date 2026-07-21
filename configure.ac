@@ -573,6 +573,7 @@ AC_ARG_WITH([ns],[AS_HELP_STRING([--with-ns],
 On by default on macOS.])],[],[with_ns=maybe])
 OPTION_DEFAULT_OFF([w32], [use native MS Windows GUI in a Cygwin build])
 OPTION_DEFAULT_OFF([pgtk], [use GTK to support window systems other than X])
+OPTION_DEFAULT_OFF([pwayl], [use a native Wayland backend with Skia (no GTK/X); requires --with-skia])
 
 OPTION_DEFAULT_ON([gpm],[don't use -lgpm for mouse support on a GNU/Linux console])
 OPTION_DEFAULT_IFAVAILABLE([dbus],[compile with D-Bus support])
@@ -2710,7 +2711,15 @@ if test "${with_pgtk}" = "yes"; then
   window_system=pgtk
 fi
 
-if test "${ANDROID}" != "yes"; then
+if test "${with_pwayl}" = "yes"; then
+  if test "${with_pgtk}" = "yes"; then
+    AC_MSG_ERROR([--with-pwayl and --with-pgtk are mutually exclusive.])
+  fi
+  window_system=pwayl
+  no_x=yes
+fi
+
+if test "${ANDROID}" != "yes" && test "${with_pwayl}" != "yes"; then
   AC_PATH_X
   if test "$no_x" != yes && test "${with_pgtk}" != "yes"; then
     window_system=x11
@@ -3170,6 +3179,7 @@ HAVE_X_WINDOWS=no
 HAVE_X11=no
 USE_X_TOOLKIT=none
 HAVE_PGTK=no
+HAVE_PWAYL=no
 
 case "${window_system}" in
   x11 )
@@ -3215,9 +3225,17 @@ dnl use the toolkit if we have gtk, or X11R5 or newer.
   android )
     term_header=androidterm.h
   ;;
+  pwayl )
+    term_header=pwaylterm.h
+    USE_X_TOOLKIT=none
+    HAVE_PWAYL=yes
+    AC_DEFINE([HAVE_PWAYL], [1],
+      [Define to 1 for the native Wayland (no GTK/X) backend.])
+  ;;
 esac
 
 AC_SUBST([HAVE_PGTK])
+AC_SUBST([HAVE_PWAYL])
 
 if test "$window_system" = none && test "X$with_x" != "Xno"; then
    AC_CHECK_PROG([HAVE_XSERVER], [X], [true], [false])
@@ -3574,6 +3592,7 @@ HAVE_RSVG=no
 if test "${HAVE_X11}" = "yes" || test "${HAVE_NS}" = "yes" \
    || test "${opsys}" = "mingw32" || test "${HAVE_BE_APP}" = "yes" \
    || test "${window_system}" = "pgtk" \
+   || test "${window_system}" = "pwayl" \
    || test "${REALLY_ANDROID}" = "yes"; then
   if test "${with_rsvg}" != "no"; then
     RSVG_REQUIRED=2.14.0
@@ -3602,6 +3621,7 @@ if test "${with_webp}" != "no"; then
    if test "${HAVE_X11}" = "yes" || test "${opsys}" = "mingw32" \
    || test "${HAVE_W32}" = "yes" || test "${HAVE_NS}" = "yes" \
    || test "${HAVE_BE_APP}" = "yes" || test "${HAVE_PGTK}" = "yes" \
+   || test "${HAVE_PWAYL}" = "yes" \
    || test "${REALLY_ANDROID}" = "yes"; then
       WEBP_REQUIRED=0.6.0
       # Definitions from webp/decode.h are in libwebp, and those from
@@ -4387,7 +4407,8 @@ if test "${with_toolkit_scroll_bars}" != "no"; then
     AC_DEFINE([USE_TOOLKIT_SCROLL_BARS])
     USE_TOOLKIT_SCROLL_BARS=yes
   fi
-elif test "${window_system}" != "x11" && test "${window_system}" != "none"; then
+elif test "${window_system}" != "x11" && test "${window_system}" != "none" \
+     && test "${window_system}" != "pwayl"; then
   AC_MSG_ERROR([Non-toolkit scroll bars are not implemented for your system])
 fi
 
@@ -4427,8 +4448,7 @@ fi
 
 HAVE_CAIRO=no
 if test "${HAVE_X11}" = "yes"; then
-  dnl Skip Cairo check if Skia is explicitly enabled (Skia replaces Cairo)
-  if test "${with_cairo}" != "no" && test "${with_skia}" != "yes"; then
+  if test "${with_cairo}" != "no"; then
     CAIRO_REQUIRED=1.8.0
     CAIRO_MODULE="cairo >= $CAIRO_REQUIRED"
     EMACS_CHECK_MODULES([CAIRO], [$CAIRO_MODULE])
@@ -4467,8 +4487,7 @@ if test "$with_xwidgets" != "no"; then
     fi
     HAVE_XWIDGETS=$HAVE_WEBKIT
     XWIDGETS_OBJ="xwidget.o"
-    dnl xwidgets on X11 requires cairo-xlib for compositing, even when using Skia
-    if test "$HAVE_X_WINDOWS" = "yes" && test "$HAVE_CAIRO" != "yes"; then
+    if test "$HAVE_X_WINDOWS" = "yes" && test "${with_cairo}" = "no"; then
       CAIRO_XLIB_MODULES="cairo >= 1.8.0 cairo-xlib >= 1.8.0"
       EMACS_CHECK_MODULES([CAIRO_XLIB], [$CAIRO_XLIB_MODULES])
       if test $HAVE_CAIRO_XLIB = "yes"; then
@@ -4514,12 +4533,18 @@ AC_SUBST([XWIDGETS_OBJ])
 dnl Skia support (experimental, for PGTK)
 HAVE_SKIA=no
 if test "${with_skia}" = "yes"; then
+  dnl Skia drives the PGTK and the native Wayland backends.
+  if test "${window_system}" != "pgtk" && test "${window_system}" != "pwayl"; then
+    AC_MSG_ERROR([--with-skia requires the PGTK or Wayland build (use --with-pgtk or --with-pwayl).])
+  fi
+
   dnl Check for Skia library
   AC_MSG_CHECKING([for Skia])
 
   dnl Allow user to specify paths via environment variables
   AC_ARG_VAR([SKIA_DIR], [Path to Skia source/installation])
   AC_ARG_VAR([SKIA_CFLAGS], [C compiler flags for Skia])
+  AC_ARG_VAR([SKIA_CXXFLAGS], [C++ compiler flags for the Skia wrapper])
   AC_ARG_VAR([SKIA_LIBS], [linker flags for Skia])
 
   dnl First check if SKIA_CFLAGS and SKIA_LIBS are already set (e.g., from Nix)
@@ -4545,12 +4570,9 @@ if test "${with_skia}" = "yes"; then
         elif test -f "$SKIA_DIR/include/core/SkCanvas.h"; then
           HAVE_SKIA=yes
           SKIA_CFLAGS="-I$SKIA_DIR"
-          if test -f "$SKIA_DIR/out/Release/libskia.a"; then
-            SKIA_LIBS="-L$SKIA_DIR/out/Release -lskia"
-          elif test -f "$SKIA_DIR/out/Release/libskia.so"; then
-            SKIA_LIBS="-L$SKIA_DIR/out/Release -lskia"
-          else
-            SKIA_LIBS="-L$SKIA_DIR/out/Release -lskia"
+          SKIA_LIBS="-L$SKIA_DIR/out/Release -lskia"
+          if test ! -f "$SKIA_DIR/out/Release/libskia.a" \
+             && test ! -f "$SKIA_DIR/out/Release/libskia.so"; then
             AC_MSG_WARN([Skia library not found at $SKIA_DIR/out/Release - you need to build Skia first])
           fi
         else
@@ -4558,13 +4580,11 @@ if test "${with_skia}" = "yes"; then
         fi
       else
         dnl Try system paths
-        save_CPPFLAGS="$CPPFLAGS"
         AC_CHECK_HEADER([skia/core/SkCanvas.h], [
           HAVE_SKIA=yes
           SKIA_CFLAGS=""
           SKIA_LIBS="-lskia"
         ], [HAVE_SKIA=no])
-        CPPFLAGS="$save_CPPFLAGS"
       fi
     ])
   fi
@@ -4753,6 +4773,40 @@ return canvas ? 0 : 1;
 fi
 AC_SUBST([HAVE_SKIA])
 
+dnl Native Wayland backend (no GTK/X).  Renders with Skia, so it requires
+dnl --with-skia.  EGL is provided through libepoxy (pulled in by the Skia
+dnl block above); here we only add the Wayland client libraries and xkbcommon.
+PWAYL_OBJ=
+PWAYL_PROTOCOL_OBJ=
+if test "$window_system" = "pwayl"; then
+  if test "$HAVE_SKIA" != "yes"; then
+    AC_MSG_ERROR([--with-pwayl requires --with-skia.])
+  fi
+  EMACS_CHECK_MODULES([PWAYL],
+    [wayland-client >= 1.20 wayland-egl wayland-cursor xkbcommon])
+  if test "$HAVE_PWAYL_LIBS" = "no" || test "$HAVE_PWAYL" = "no"; then
+    AC_MSG_ERROR([--with-pwayl requires wayland-client, wayland-egl, wayland-cursor and xkbcommon.])
+  fi
+  AC_CHECK_PROG([WAYLAND_SCANNER], [wayland-scanner], [wayland-scanner])
+  if test -z "$WAYLAND_SCANNER"; then
+    AC_MSG_ERROR([--with-pwayl requires wayland-scanner.])
+  fi
+  WAYLAND_PROTOCOLS_DIR=`$PKG_CONFIG --variable=pkgdatadir wayland-protocols`
+  if test -z "$WAYLAND_PROTOCOLS_DIR"; then
+    AC_MSG_ERROR([--with-pwayl requires wayland-protocols.])
+  fi
+  HAVE_PWAYL=yes
+  PWAYL_OBJ="pwaylterm.o pwaylskia.o pwaylfns.o pwaylselect.o pwaylmenu.o"
+  PWAYL_PROTOCOL_OBJ="xdg-shell-protocol.o viewporter-protocol.o fractional-scale-v1-protocol.o primary-selection-unstable-v1-protocol.o text-input-unstable-v3-protocol.o xdg-decoration-unstable-v1-protocol.o xdg-output-unstable-v1-protocol.o presentation-time-protocol.o xdg-activation-v1-protocol.o"
+  CFLAGS="$CFLAGS $PWAYL_CFLAGS"
+fi
+AC_SUBST([PWAYL_OBJ])
+AC_SUBST([PWAYL_PROTOCOL_OBJ])
+AC_SUBST([PWAYL_LIBS])
+AC_SUBST([PWAYL_CFLAGS])
+AC_SUBST([WAYLAND_SCANNER])
+AC_SUBST([WAYLAND_PROTOCOLS_DIR])
+
 dnl Skia C++ objects (must come after HAVE_SKIA is set)
 SKIA_CXX_OBJ=
 if test "$HAVE_SKIA" = "yes"; then
@@ -4807,27 +4861,19 @@ fi
 ### Start of font-backend (under X11) section.
 is_xft_version_outdated=no
 if test "${HAVE_X11}" = "yes"; then
-  if test "$HAVE_SKIA" = "yes" || test "$HAVE_CAIRO" = "yes"; then
-    dnl Skia and Cairo both use ftfont, which requires freetype/fontconfig.
+  if test $HAVE_CAIRO = yes; then
     dnl Strict linkers fail with
     dnl ftfont.o: undefined reference to symbol 'FT_New_Face'
     dnl if -lfreetype is not specified.
     dnl The following is needed to set FREETYPE_LIBS.
     EMACS_CHECK_MODULES([FREETYPE], [freetype2])
 
-    if test "$HAVE_SKIA" = "yes"; then
-      test "$HAVE_FREETYPE" = "no" && AC_MSG_ERROR([skia requires libfreetype])
-    else
-      test "$HAVE_FREETYPE" = "no" && AC_MSG_ERROR([cairo requires libfreetype])
-    fi
+    test "$HAVE_FREETYPE" = "no" && AC_MSG_ERROR([cairo requires libfreetype])
 
     EMACS_CHECK_MODULES([FONTCONFIG], [fontconfig >= 2.2.0])
 
-    if test "$HAVE_SKIA" = "yes"; then
-      test "$HAVE_FONTCONFIG" = "no" && AC_MSG_ERROR([skia requires libfontconfig])
-    else
-      test "$HAVE_FONTCONFIG" = "no" && AC_MSG_ERROR([cairo requires libfontconfig])
-    fi
+    test "$HAVE_FONTCONFIG" = "no" &&
+      AC_MSG_ERROR([cairo requires libfontconfig])
     dnl For the "Does Emacs use" message at the end.
     HAVE_XFT=no
   else
@@ -4949,7 +4995,7 @@ if test "${HAVE_X11}" = "yes"; then
     fi
   fi
 else # "${HAVE_X11}" != "yes"
-  if test $window_system = pgtk; then
+  if test $window_system = pgtk || test $window_system = pwayl; then
     EMACS_CHECK_MODULES([FONTCONFIG], [fontconfig >= 2.2.0])
     EMACS_CHECK_MODULES([FREETYPE], [freetype2])
     if test "$HAVE_FONTCONFIG" != yes -o "$HAVE_FREETYPE" != yes; then
@@ -4991,6 +5037,7 @@ else
 fi
 if test "${HAVE_X11}" = "yes" && test "${HAVE_FREETYPE}" = "yes" \
         || test "$window_system" = "pgtk" \
+        || test "$window_system" = "pwayl" \
         || test "${HAVE_W32}" = "yes" \
 	|| test "$REALLY_ANDROID" = "yes"; then
   if test "${with_harfbuzz}" != "no"; then
@@ -5194,6 +5241,7 @@ JPEG_CFLAGS=
 if test "${HAVE_X11}" = "yes" || test "${HAVE_W32}" = "yes" \
    || test "${HAVE_NS}" = "yes" || test "${HAVE_BE_APP}" = "yes" \
    || test "$window_system" = "pgtk" \
+   || test "$window_system" = "pwayl" \
    || test "${REALLY_ANDROID}" = "yes"; then
   if test "${with_jpeg}" != "no"; then
     if test "${REALLY_ANDROID}" = "yes"; then
@@ -5614,6 +5662,7 @@ if test "${with_png}" != no; then
   elif test "${HAVE_X11}" = "yes" || test "${HAVE_W32}" = "yes" \
        || test "${HAVE_NS}" = "yes" || test "${HAVE_BE_APP}" = "yes" \
        || test "$window_system" = "pgtk" \
+       || test "$window_system" = "pwayl" \
        || test "${REALLY_ANDROID}" = "yes"; then
     EMACS_CHECK_MODULES([PNG], [libpng >= 1.0.0])
     if test $HAVE_PNG = yes; then
@@ -5693,6 +5742,7 @@ if test "${opsys}" = "mingw32"; then
 elif test "${HAVE_X11}" = "yes" || test "${HAVE_W32}" = "yes" \
      || test "${HAVE_NS}" = "yes" || test "${HAVE_BE_APP}" = "yes" \
      || test "$window_system" = "pgtk" \
+     || test "$window_system" = "pwayl" \
      || test "${REALLY_ANDROID}" = "yes"; then
   if test "${with_tiff}" != "no"; then
     if test "${REALLY_ANDROID}" != "yes"; then
@@ -5740,6 +5790,7 @@ if test "${opsys}" = "mingw32"; then
 elif test "${HAVE_X11}" = "yes" && test "${with_gif}" != "no" \
         || test "${HAVE_W32}" = "yes" || test "${HAVE_NS}" = "yes" \
 	|| test "${HAVE_BE_APP}" = "yes" || test "$window_system" = "pgtk" \
+	|| test "$window_system" = "pwayl" \
 	|| test "${REALLY_ANDROID}" = "yes" \
 	&& test "${with_gif}" != "no"; then
   AC_CHECK_HEADER([gif_lib.h],
@@ -7500,9 +7551,7 @@ if test "${HAVE_X_WINDOWS}" = "yes" ; then
   XMENU_OBJ=xmenu.o
   XOBJ="xterm.o xfns.o xselect.o xrdb.o xsmfns.o xsettings.o"
   FONT_OBJ=xfont.o
-  if test "$HAVE_SKIA" = "yes"; then
-    FONT_OBJ="$FONT_OBJ ftfont.o skiafont.o"
-  elif test "$HAVE_CAIRO" = "yes"; then
+  if test "$HAVE_CAIRO" = "yes"; then
     FONT_OBJ="$FONT_OBJ ftfont.o ftcrfont.o"
   elif test "$HAVE_XFT" = "yes"; then
     FONT_OBJ="$FONT_OBJ ftfont.o xftfont.o"
@@ -7517,6 +7566,10 @@ if test "${window_system}" = "pgtk"; then
    else
      FONT_OBJ="ftfont.o ftcrfont.o"
    fi
+fi
+
+if test "${window_system}" = "pwayl"; then
+   FONT_OBJ="ftfont.o skiafont.o"
 fi
 
 if test "${HAVE_BE_APP}" = "yes" ; then
@@ -7829,7 +7882,8 @@ if test "$window_system" != "none"; then
     [Define if you poll periodically to detect C-g.])
   WINDOW_SYSTEM_OBJ="fontset.o fringe.o image.o"
 
-  if test "$window_system" = "x11" || test "$REALLY_ANDROID" = "yes"; then
+  if test "$window_system" = "x11" || test "$window_system" = "pwayl" \
+     || test "$REALLY_ANDROID" = "yes"; then
     AC_DEFINE([HAVE_TEXT_CONVERSION], [1],
       [Define if the window system has text conversion support.])
     WINDOW_SYSTEM_OBJ="$WINDOW_SYSTEM_OBJ textconv.o"
@@ -7917,7 +7971,7 @@ optsep=
 emacs_config_features=
 for opt in ACL BE_APP CAIRO DBUS FREETYPE GCONF GIF GLIB GMP GNUTLS GPM GSETTINGS \
  HARFBUZZ IMAGEMAGICK JPEG LCMS2 LIBOTF LIBSELINUX LIBSYSTEMD LIBXML2 \
- M17N_FLT MODULES NATIVE_COMP NOTIFY NS OLDXMENU PDUMPER PGTK PNG RSVG SECCOMP \
+ M17N_FLT MODULES NATIVE_COMP NOTIFY NS OLDXMENU PDUMPER PGTK PNG PWAYL RSVG SECCOMP \
  SKIA SOUND SQLITE3 THREADS TIFF TOOLKIT_SCROLL_BARS TREE_SITTER \
  UNEXEC WEBP X11 XAW3D XDBE XFT XIM XINERAMA XINPUT2 XPM XRANDR XWIDGETS \
  X_TOOLKIT ZLIB; do

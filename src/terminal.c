@@ -474,6 +474,10 @@ return values.  */)
       return Qhaiku;
     case output_android:
       return Qandroid;
+#ifdef HAVE_PWAYL
+    case output_pwayl:
+      return Qpwayl;
+#endif
     default:
       emacs_abort ();
     }

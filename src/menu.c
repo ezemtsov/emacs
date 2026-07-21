@@ -47,8 +47,9 @@ extern AppendMenuW_Proc unicode_append_menu;
 static bool
 have_boxes (void)
 {
-#if defined (USE_X_TOOLKIT) || defined (USE_GTK) || defined (HAVE_NTGUI) || defined (HAVE_NS) \
-  || defined (HAVE_HAIKU) || defined (HAVE_ANDROID)
+#if defined (USE_X_TOOLKIT) || defined (USE_GTK) || defined (HAVE_NTGUI) \
+  || defined (HAVE_NS) || defined (HAVE_HAIKU) || defined (HAVE_ANDROID) \
+  || defined (HAVE_PWAYL)
   if (FRAME_WINDOW_P (XFRAME (Vmenu_updating_frame)))
     return 1;
 #endif
@@ -167,7 +168,7 @@ ensure_menu_items (int items)
     }
 }
 
-#if defined HAVE_EXT_MENU_BAR || defined HAVE_ANDROID
+#if defined HAVE_EXT_MENU_BAR || defined HAVE_ANDROID || defined HAVE_PWAYL
 
 /* Begin a submenu.  */
 
@@ -191,7 +192,7 @@ push_submenu_end (void)
   menu_items_submenu_depth--;
 }
 
-#endif /* HAVE_EXT_MENU_BAR || HAVE_ANDROID */
+#endif /* HAVE_EXT_MENU_BAR || HAVE_ANDROID || HAVE_PWAYL */
 
 /* Indicate boundary between left and right.  */
 
@@ -421,8 +422,8 @@ single_menu_item (Lisp_Object key, Lisp_Object item, Lisp_Object dummy, void *sk
 
 #if defined (USE_X_TOOLKIT) || defined (USE_GTK) || defined (HAVE_NS)	\
   || defined (HAVE_NTGUI) || defined (HAVE_HAIKU) || defined (HAVE_PGTK) \
-  || defined (HAVE_ANDROID)
-  /* Display a submenu using the toolkit.  */
+  || defined (HAVE_ANDROID) || defined (HAVE_PWAYL)
+  /* Display a submenu using the window-system menu renderer.  */
   if (FRAME_WINDOW_P (XFRAME (Vmenu_updating_frame))
       && ! (NILP (map) || NILP (enabled)))
     {

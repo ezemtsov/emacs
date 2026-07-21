@@ -13677,11 +13677,11 @@ clear_garbaged_frames (void)
 	  if (frame_redisplay_p (f) && FRAME_GARBAGED_P (f))
 	    {
 	      if ((f->resized_p
-		  /* Skia keeps an offscreen surface alive across redisplay.
-		     When a pgtk frame is garbaged without being resized,
-		     partial redraw can leave stale pixels from the old frame
-		     contents visible.  Force a full redraw so the surface is
-		     cleared before repainting.  */
+		  /* PGTK uses an offscreen surface which will accumulate old
+		     frame contents between redisplays when a frame is garbaged
+		     without being resized, so partial redraw can leave stale
+		     pixels from the old frame contents visible.  Force a full
+		     redraw so the surface is cleared before repainting.  */
 #if defined HAVE_PGTK && defined USE_SKIA
 		  || FRAME_PGTK_P (f)
 #endif
@@ -27729,7 +27729,8 @@ display_menu_bar (struct window *w)
   init_iterator (&it, w, -1, -1, f->desired_matrix->rows, MENU_FACE_ID);
   it.first_visible_x = 0;
   it.last_visible_x = FRAME_PIXEL_WIDTH (f);
-#elif defined (HAVE_X_WINDOWS) || defined (HAVE_ANDROID)
+#elif defined (HAVE_X_WINDOWS) || defined (HAVE_ANDROID) \
+  || defined (HAVE_PWAYL)
   struct window *menu_window = NULL;
   struct face *face = FACE_FROM_ID (f, MENU_FACE_ID);
 

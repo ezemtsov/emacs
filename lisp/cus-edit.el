@@ -2318,11 +2318,11 @@ and `face'."
 ;;; The `custom' Widget.
 
 (defface custom-button
-  '((((type x w32 ns haiku pgtk android) (class color)
+  '((((type x w32 ns haiku pgtk android pwayl) (class color)
       (min-colors 88))	; Like default mode line
      :box (:line-width 2 :style released-button)
      :background "lightgrey" :foreground "black")
-    (((type x w32 ns haiku pgtk android))
+    (((type x w32 ns haiku pgtk android pwayl))
      :box (:line-width 2 :style released-button)
      :background "white" :foreground "black"))
   "Face for custom buffer buttons if `custom-raised-buttons' is non-nil."
@@ -2330,11 +2330,11 @@ and `face'."
   :group 'custom-faces)
 
 (defface custom-button-mouse
-  '((((type x w32 ns haiku pgtk android) (class color)
+  '((((type x w32 ns haiku pgtk android pwayl) (class color)
       (min-colors 88))
      :box (:line-width 2 :style released-button)
      :background "grey90" :foreground "black")
-    (((type x w32 ns haiku pgtk android))
+    (((type x w32 ns haiku pgtk android pwayl))
      :box (:line-width 2 :style released-button)
      ;; Either light gray or a stipple pattern.
      :background "gray20" :foreground "black")
@@ -2360,10 +2360,10 @@ and `face'."
       (if custom-raised-buttons 'custom-button-mouse 'highlight))
 
 (defface custom-button-pressed
-  '((((type x w32 ns haiku pgtk android) (class color grayscale))
+  '((((type x w32 ns haiku pgtk android pwayl) (class color grayscale))
      :box (:line-width 2 :style pressed-button)
      :background "lightgrey" :foreground "black")
-    (((type x w32 ns haiku pgtk android))
+    (((type x w32 ns haiku pgtk android pwayl))
      :box (:line-width 2 :style pressed-button)
      ;; Either light gray or a stipple pattern.
      :background "gray20" :foreground "black")
@@ -3704,6 +3704,10 @@ GNUstep or Macintosh OS Cocoa interface.")
 					   :sibling-args (:help-echo "\
 Pure-GTK interface.")
 					   pgtk)
+                                    (const :format "Wayland "
+					   :sibling-args (:help-echo "\
+Wayland interface.")
+					   pwayl)
                                     (const :format "Haiku "
 					   :sibling-args (:help-echo "\
 Haiku interface.")

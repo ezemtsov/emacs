@@ -1423,14 +1423,16 @@ If BITMAP overrides a standard fringe bitmap, the original bitmap is restored.  
    from short to char array if width is <= 8 bits.
 
    The Android port tries to follow X as closely as possible, so do
-   that there too.
+   that there too.  PGTK and Wayland also need this because their bitmap
+   caches consume XBM-style, low-bit-left data.
 
    On MAC with big-endian CPU, we need to byte-swap each short.
 
    On W32 and MAC (little endian), there's no need to do this.
 */
 
-#if defined (HAVE_X_WINDOWS) || defined (HAVE_PGTK) || defined (HAVE_ANDROID)
+#if (defined (HAVE_X_WINDOWS) || defined (HAVE_PGTK) \
+     || defined (HAVE_ANDROID) || defined (HAVE_PWAYL))
 static const unsigned char swap_nibble[16] =
   {
     0x0, 0x8, 0x4, 0xc,           /* 0000 1000 0100 1100 */
@@ -1495,7 +1497,8 @@ init_fringe_bitmap (int which, struct fringe_bitmap *fb, int once_p)
 #endif /* not USE_CAIRO */
 #endif /* HAVE_X_WINDOWS || HAVE_ANDROID */
 
-#if !defined(HAVE_X_WINDOWS) && defined (HAVE_PGTK)
+#if (!defined (HAVE_X_WINDOWS) \
+     && (defined (HAVE_PGTK) || defined (HAVE_PWAYL)))
       unsigned short *bits = fb->bits;
       int j;
 
@@ -1512,7 +1515,7 @@ init_fringe_bitmap (int which, struct fringe_bitmap *fb, int once_p)
 	  *bits++ = (b >> (16 - fb->width));
 #endif
 	}
-#endif /* !HAVE_X_WINDOWS && HAVE_PGTK */
+#endif /* !HAVE_X_WINDOWS && (HAVE_PGTK || HAVE_PWAYL) */
 
 #ifdef HAVE_NTGUI
       unsigned short *bits = fb->bits;

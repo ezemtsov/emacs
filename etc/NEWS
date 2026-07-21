@@ -52,6 +52,27 @@ systemd is installed; default is '${prefix}/usr/lib/systemd/user'.
 ** New configure option '--with-skia'.
 This builds PGTK Emacs with Skia drawing instead of Cairo.
 
+---
+** Emacs has been ported to Wayland as a native client.
+The new configure option '--with-pwayl' builds Emacs as a native
+Wayland client that talks to the compositor directly, without GTK or
+any other toolkit.  Frames are rendered with Skia over EGL/OpenGL, so
+this port currently requires '--with-skia'.  It supports fractional
+scaling, server-side decorations, child frames, popup and
+tooltip frames, input methods via the text-input-v3 protocol,
+clipboard, primary selection and drag-and-drop, precision touchpad
+and mouse-wheel scrolling, and presentation-time based frame
+scheduling.  The window-system value of such frames is 'pwayl'.
+
+Wayland positions windows itself, so functions that read or set
+frame positions on the screen (e.g. 'frame-position' and
+'set-frame-position') are inert on this port, like on other pure
+Wayland clients.
+
+The new variable 'pwayl-partial-present' (default nil) restricts
+buffer swaps to the regions that actually changed when the EGL
+implementation supports it; it is experimental.
+
 
 * Startup Changes in Emacs 31.1
 
