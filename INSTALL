@@ -270,6 +270,16 @@ to force GTK+ to run under Broadway, start Emacs like this:
 
 (where '...' denotes any further options you may want to pass to Emacs).
 
+Alternatively, Emacs can be built as a native Wayland client that
+talks to the compositor directly, without GTK+ or any other toolkit:
+
+	./configure --with-pwayl
+
+This port draws with Skia over EGL, so it needs the Skia, libepoxy,
+wayland-client, wayland-egl, wayland-cursor and xkbcommon libraries,
+the wayland-protocols files (version 1.45 or later) and the
+wayland-scanner program.
+
 The GNUstep build also supports the Wayland window system.  If that is
 what you want, see nextstep/INSTALL.
 
