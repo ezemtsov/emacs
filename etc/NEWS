@@ -24,6 +24,25 @@ applies, and please also update docstrings as needed.
 
 * Installation Changes in Emacs 32.1
 
++++
+** Emacs can now run as a native Wayland client.
+The new configure option '--with-pwayl' builds Emacs for Wayland
+compositors without GTK or any other toolkit.  It draws with Skia
+over EGL and needs Skia, libepoxy, wayland-client, wayland-cursor,
+wayland-egl, xkbcommon and wayland-protocols 1.45 or later.  The
+'window-system' of its frames is 'pwayl'.
+
+The compositor places windows, so on this port 'set-frame-position'
+has no effect and 'frame-position' does not report the position of a
+frame on the screen.
+
+Frames lay out in device pixels at one scale for the whole display,
+the largest scale among its outputs, and the compositor scales a
+frame down on an output with a smaller scale.  'frame-scale-factor'
+returns 1, and pixel sizes such as those of fonts, fringes and images
+count device pixels.  When adding or removing an output changes the
+display scale, Emacs reopens the fonts of every frame.
+
 ** Changed startup options for 'emacsclient' in "emacsclient.desktop".
 The '--display=$DISPLAY' command-line option is replaced with
 '--reuse-frame' in the 'emacsclient' command-line options, to make

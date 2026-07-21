@@ -72,6 +72,8 @@ The frame is displayed using the Haiku Application Kit.
 The frame is displayed using pure GTK facilities.
 @item android
 The frame is displayed on an Android device.
+@item pwayl
+The frame is displayed by a native Wayland client.
 @end table
 @end defun
 
