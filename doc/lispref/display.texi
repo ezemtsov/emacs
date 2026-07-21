@@ -9420,6 +9420,8 @@ Emacs is displaying the frame using the Application Kit on Haiku.
 Emacs is displaying the frame using pure GTK facilities.
 @item android
 Emacs is displaying the frame on Android.
+@item pwayl
+Emacs is displaying the frame as a native Wayland client.
 @item nil
 Emacs is displaying the frame on a character-based terminal.
 @end table
