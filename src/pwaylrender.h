@@ -20,6 +20,8 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #ifndef WLRENDER_H
 #define WLRENDER_H
 
+#include <math.h>
+
 /* This header separates the Wayland backend's renderer-neutral core
    (event loop, input, surfaces, selections, menus -- pwaylterm.c and
    friends) from the renderer that draws frame contents and presents
@@ -38,6 +40,17 @@ struct pwayl_display_info;
 struct pwayl_frame_output;
 struct wl_callback;
 struct pwayl_presentation_feedback_record;
+
+/* Whether V is a whole number of device pixels.  The single tolerance
+   behind the backend's integral-scale and integral-translation
+   decisions; keep such call sites on this predicate so they cannot
+   drift apart.  */
+
+static inline bool
+pwayl_double_integral_p (double v)
+{
+  return fabs (v - round (v)) < 1e-6;
+}
 
 /* Damage tracking types.  Shared vocabulary of the seam: the neutral
    core accumulates damage, the renderer consumes it to repair and

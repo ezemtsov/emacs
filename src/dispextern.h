@@ -830,7 +830,9 @@ struct glyph_matrix
 
   /* Flag indicating that scrolling should not be tried in
      update_window.  This flag is set by functions like try_window_id
-     which do their own scrolling.  */
+     which do their own scrolling.  A backend's update_window_begin
+     hook may also set it, as a per-update veto when it cannot move
+     the pixels faithfully (it is reset in clear_glyph_matrix).  */
   bool_bf no_scrolling_p : 1;
 
   /* True means window displayed in this matrix has a tab line.  */
