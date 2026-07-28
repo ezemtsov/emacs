@@ -1185,6 +1185,31 @@ emacs_skia_font_render_params_from_fc_pattern (
       params->matrix_xy = matrix->xy;
       params->matrix_yx = matrix->yx;
       params->matrix_yy = matrix->yy;
+
+#ifndef FC_PIXEL_SIZE_FIXUP_FACTOR
+      /* Fontconfig defines this object only internally (fcobjs.h); the
+	 prepared pattern still carries it under this property name.  */
+# define FC_PIXEL_SIZE_FIXUP_FACTOR "pixelsizefixupfactor"
+#endif
+      /* FcFontRenderPrepare prepares fonts whose glyphs only exist as
+	 bitmap strikes (e.g. CBDT color emoji) by rewriting
+	 FC_PIXEL_SIZE to the strike size and folding the
+	 strike-to-requested scale into FC_MATRIX, recording that scale
+	 in FC_PIXEL_SIZE_FIXUP_FACTOR.  That rewrite targets consumers
+	 that load the face at the pattern's pixel size (Xft); the
+	 SkFont is created at the requested logical size and Skia
+	 scales the strike itself, so divide the fixup back out and
+	 keep only user-configured matrices and synthetic oblique.  */
+      double fixup;
+      if (FcPatternGetDouble (pattern, FC_PIXEL_SIZE_FIXUP_FACTOR, 0,
+			      &fixup)
+	  == FcResultMatch && fixup > 0)
+	{
+	  params->matrix_xx /= fixup;
+	  params->matrix_xy /= fixup;
+	  params->matrix_yx /= fixup;
+	  params->matrix_yy /= fixup;
+	}
     }
 
   if (FcPatternGetInteger (pattern, FC_HINT_STYLE, 0, &int_value)
