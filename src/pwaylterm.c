@@ -8326,6 +8326,19 @@ pwayl_copy_surface_area_device_rects (struct pwayl_frame_output *out,
      exactly as drawing does (pwayl_skia_snap_rect): the moved band must
      land on the rows and columns subsequent draws will abut.  */
   scale = out->scale > 0.0 ? out->scale : 1.0;
+
+  /* A blit can only translate pixels by whole device pixels.  If the
+     logical translation maps to a fractional device distance, any
+     integer copy places the band up to half a device pixel away from
+     where redisplay will draw and abut rows; repeated scrolls re-snap
+     from logical coordinates, so the placement error compounds into
+     visibly displaced and overlapping lines (pixel-precision scroll at
+     fractional scales).  Decline and let the caller redraw instead.
+     (At integer scales every translation is integral.)  */
+  if (!pwayl_double_integral_p ((dst_x - src_x) * scale)
+      || !pwayl_double_integral_p ((dst_y - src_y) * scale))
+    return false;
+
   src_left = (int) round (src_x * scale);
   src_top = (int) round (src_y * scale);
   src_right = (int) round ((src_x + width) * scale);
@@ -8340,11 +8353,12 @@ pwayl_copy_surface_area_device_rects (struct pwayl_frame_output *out,
   if (copy_width <= 0 || copy_height <= 0)
     return false;
 
-  /* At fractional scales the independently snapped source and
-     destination rects can differ in size by one device pixel; copying
-     such a mismatched band would leave a one-pixel stale seam at an
-     edge redisplay believes it has moved.  Decline and let the caller
-     redraw instead.  (At integer scales the sizes always agree.)  */
+  /* Even when the translation is integral, the independently snapped
+     edges can still disagree by one device pixel: the floating-point
+     products can land on opposite sides of a rounding tie (e.g. at
+     scale 0.7, widths 393 at x 2432 and 2572 snap to 275 and 276).
+     Copying such a mismatched band would leave a one-pixel stale seam
+     at an edge redisplay believes it has moved, so decline those too.  */
   if (dst_right - dst_left != copy_width
       || dst_bottom - dst_top != copy_height)
     return false;
@@ -8408,10 +8422,13 @@ pwayl_scroll_run (struct window *w, struct run *run)
   gui_clear_cursor (w);
   if (!pwayl_copy_surface_area (f, x, from_y, x, to_y, width, height))
     {
-      /* The renderer declined to move the pixels (e.g. mismatched
-	 device snapping at a fractional scale, or a GL failure).  The
-	 current matrices already assume the rows moved, so repaint the
-	 frame from them instead of leaving stale rows on screen.  */
+      /* The renderer could not move the pixels: a GL failure, or a
+	 snapping decline.  The latter still happens routinely at
+	 non-integral scales because try_window_reusing_current_matrix
+	 and try_window_id call this hook directly, bypassing the
+	 no_scrolling_p veto pwayl_update_window_begin sets for
+	 dispnew's scrolling_window.  The current matrices already
+	 assume the rows moved, so repaint the frame from scratch.  */
       SET_FRAME_GARBAGED (f);
       pwayl_note_full_damage (f);
     }
@@ -8479,8 +8496,21 @@ void
 pwayl_update_window_begin (struct window *w)
 {
   struct frame *f = XFRAME (w->frame);
+  struct pwayl_frame_output *out = FRAME_WL_OUTPUT (f);
 
-  pwayl_begin_copy_batch (FRAME_WL_OUTPUT (f));
+  /* A framebuffer blit moves pixels by whole device pixels, so at a
+     non-integral scale scroll runs almost never translate to an exact
+     device distance and pwayl_copy_surface_area_device_rects declines
+     them.  Veto the scrolling optimization in update_window for this
+     update instead: every changed row then goes through the regular
+     drawing path, rather than declined copies leaving stale pixels
+     behind.  (GTK's gdk_window_scroll and Qt's Wayland backing store
+     likewise repaint instead of blitting.  xdisp's direct scroll_run
+     calls bypass this flag; see the fallback in pwayl_scroll_run.)  */
+  if (out && !pwayl_double_integral_p (out->scale))
+    w->desired_matrix->no_scrolling_p = true;
+
+  pwayl_begin_copy_batch (out);
 }
 
 void

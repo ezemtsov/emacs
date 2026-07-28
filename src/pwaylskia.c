@@ -97,7 +97,7 @@ pwayl_skia_pixel_geometry_from_output (int subpixel, int transform, bool *known)
 static bool
 pwayl_skia_scale_integral_p (double scale)
 {
-  return scale > 0.0 && fabs (scale - round (scale)) < 1e-6;
+  return scale > 0.0 && pwayl_double_integral_p (scale);
 }
 
 static struct pwayl_skia_render_target_desc

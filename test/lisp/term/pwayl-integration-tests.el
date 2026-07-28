@@ -373,15 +373,19 @@ static char *pwayl_tests_xpm[] = {
        (< (nth 2 pixel) 32)
        (> (nth 3 pixel) 200)))
 
+(defun pwayl-tests--integral-p (v)
+  "Whether V is a whole number of device pixels.
+Mirrors `pwayl_double_integral_p' in pwaylrender.h, tolerance and all."
+  (< (abs (- v (round v))) 1e-6))
+
 (defun pwayl-tests--fractional-offset (origin scale)
   "Return a small logical offset from ORIGIN that maps fractionally.
 SCALE is the Wayland output scale.  Return nil if no such offset is
 found."
   (catch 'offset
     (dotimes (i 16)
-      (let* ((offset (1+ i))
-             (device (* (+ origin offset) scale)))
-        (when (> (abs (- device (round device))) 1e-6)
+      (let ((offset (1+ i)))
+        (unless (pwayl-tests--integral-p (* (+ origin offset) scale))
           (throw 'offset offset))))))
 
 (defun pwayl-tests--insert-offset-image (offset image)
@@ -637,10 +641,23 @@ Return the buffer position of IMAGE."
   ;; device size, so the copy is allowed.
   (should (equal (pwayl-skia-test-copy-device-rects 0 0 2 0 2 2 1.5)
                  '((0 0 3 3) (3 0 3 3))))
-  ;; Mismatched snapping at a fractional scale (the source snaps to 2x2
-  ;; device pixels, the destination to 1x2): the copy is declined so the
-  ;; caller redraws instead of leaving a one-pixel stale seam.
-  (should-not (pwayl-skia-test-copy-device-rects 0 0 1 0 1 1 1.5)))
+  ;; A fractional device translation (1 logical pixel = 1.5 device
+  ;; pixels at scale 1.5): an integer blit cannot represent it, so the
+  ;; copy is declined and the caller redraws.
+  (should-not (pwayl-skia-test-copy-device-rects 0 0 1 0 1 1 1.5))
+  ;; Equal snapped sizes but a fractional device translation (3 logical
+  ;; pixels = 3.75 device pixels at scale 1.25): declined by the
+  ;; translation guard alone.
+  (should-not (pwayl-skia-test-copy-device-rects 0 0 0 3 4 4 1.25))
+  ;; An integral device translation (140 logical = 98 device pixels at
+  ;; scale 0.7) whose independently snapped edges still land on
+  ;; opposite sides of a rounding tie: the widths snap to 275 vs 276,
+  ;; so the size check declines the copy.
+  (should-not (pwayl-skia-test-copy-device-rects 2432 0 2572 0 393 2 0.7))
+  ;; The same band moved across an integral device distance (4 logical
+  ;; pixels = 5 device pixels) copies exactly and stays allowed.
+  (should (equal (pwayl-skia-test-copy-device-rects 0 0 0 4 4 4 1.25)
+                 '((0 0 5 5) (0 5 5 5)))))
 
 (ert-deftest pwayl-tests/skia-clear-area-readback ()
   (let* ((frame (pwayl-tests--live-frame
@@ -709,15 +726,16 @@ Return the buffer position of IMAGE."
 
 (ert-deftest pwayl-tests/skia-scroll-run-uses-gpu-copy ()
   "Scroll runs take the GPU copy path with no fallbacks or failures.
-At a fractional scale an individual scroll may be declined cleanly
-when the per-edge-snapped source and destination device sizes disagree
-\(counted as `copy-declined-count', repainted instead of copied), so
-drive scroll steps of increasing size until one geometry snaps to
-matching sizes and the GL copy fires; fallback and failure counts must
-stay zero throughout."
+At a non-integral scale the backend vetoes the scrolling optimization
+altogether (`no_scrolling_p' in `pwayl_update_window_begin'): a blit
+moves whole device pixels, so scroll runs almost never translate to an
+exact device distance there.  No scroll run can fire a GL copy in that
+configuration, so the test only runs at integral scales; the copy-bits
+tests cover the copy machinery itself at any scale."
   (let* ((frame (pwayl-tests--live-frame
                  'pwayl-skia-test-flush-frame
                  'pwayl-skia-test-presentation-stats))
+         (scale (frame-scale-factor frame))
          ;; Not `frame-root-window': if suite residue left FRAME split,
          ;; the root is an internal (non-live) window.
          (window (get-largest-window frame t))
@@ -725,6 +743,8 @@ stay zero throughout."
          (buffer (generate-new-buffer " *pwayl-tests-scroll-copy*")))
     (pwayl-tests--skip-unless (window-live-p window)
                                 "No live window on the test frame")
+    (pwayl-tests--skip-unless (pwayl-tests--integral-p scale)
+                                "Scroll copies are vetoed at non-integral scales")
     (unwind-protect
         (progn
           (with-current-buffer buffer

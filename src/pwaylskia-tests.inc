@@ -811,7 +811,10 @@ DEFUN ("pwayl-skia-test-copy-bits-snapshot-fallback",
   struct frame *f = decode_window_system_frame (frame);
   struct pwayl_frame_output *out = FRAME_WL_OUTPUT (f);
   int x = 32, y = 32, w = 80, h = 50;
-  int dst_x = x + 110;
+  /* 120 logical pixels are a whole number of device pixels at any
+     wp-fractional-scale-v1 scale (all are multiples of 1/120), so the
+     copy is never declined for a fractional translation.  */
+  int dst_x = x + 120;
   unsigned int saved_render_fbo;
 
   block_input ();
