@@ -475,6 +475,17 @@ struct pwayl_frame_output
   double applied_alpha_background;
   struct pwayl_damage_region damage;
   struct pwayl_damage_region damage_history[PWAYL_DAMAGE_HISTORY_SIZE];
+  /* Force the next present to publish full buffer damage (and a full
+     back-buffer repair).  Set whenever presented state is invalidated
+     -- a resize or EGL/render-target recreation -- which discards the
+     buffer-age history and last-presented cursor overlay that the
+     partial swap-with-damage path relies on.  Without this the first
+     partial-damage present after such a discontinuity (e.g. a cursor
+     blink after a lock/unlock reconfigure) would tell the compositor
+     only the new cursor changed, stranding overlays it still holds
+     from before the discontinuity.  Cleared once such a present
+     commits.  */
+  bool present_needs_full_damage;
 
 #ifdef PWAYL_SKIA_TEST_HOOKS
   /* Development/test presentation counters.  Queue/present rectangles are

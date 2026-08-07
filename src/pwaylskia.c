@@ -1635,6 +1635,15 @@ pwayl_back_buffer_repair_damage (struct frame *f,
 #ifdef PWAYL_SKIA_TEST_HOOKS
   out->present_last_buffer_age = -1;
 #endif
+  /* A resize or surface recreation discarded the buffer-age history this
+     path reads, and left the freshly allocated back buffers undefined;
+     repair the whole buffer from the persistent FBO until the next
+     present rebuilds the history.  */
+  if (out->present_needs_full_damage)
+    {
+      pwayl_damage_region_set_full (repair_damage);
+      return false;
+    }
   /* Partial present is opt-in.  The persistent render FBO remains the
      source of truth either way; the default path favors robust full-buffer
      publication over EGL buffer-age/damage-swap edge cases.  */

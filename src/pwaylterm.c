@@ -777,6 +777,7 @@ pwayl_invalidate_presented_state (struct pwayl_frame_output *out)
 
   pwayl_damage_history_clear (out);
   out->cursor_overlay_presented_visible = false;
+  out->present_needs_full_damage = true;
 }
 
 static bool
@@ -1313,6 +1314,7 @@ pwayl_present_transaction_prepare_commit (struct pwayl_present_transaction *tx)
     = ((out->display_info->skia.egl_swap_buffers_with_damage_ext
 	|| out->display_info->skia.egl_swap_buffers_with_damage_khr)
        && out->surface_mapped
+       && !out->present_needs_full_damage
        && !pwayl_damage_region_is_full (&tx->swap_damage)
        && tx->swap_damage.nrects > 0);
   if (!tx->use_swap_damage)
@@ -1352,6 +1354,11 @@ pwayl_present_transaction_commit (struct pwayl_present_transaction *tx)
 
   tx->feedback = NULL;
   out->surface_mapped = true;
+  /* This present published full buffer damage when the flag was set (see
+     pwayl_present_transaction_prepare_commit), so the compositor's
+     retained composite is fully refreshed; the per-frame damage chain is
+     continuous again.  */
+  out->present_needs_full_damage = false;
   pwayl_note_present_swap (out, &tx->swap_damage);
   pwayl_display_info_flush (out->display_info);
 
