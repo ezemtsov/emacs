@@ -1493,6 +1493,13 @@ pwayl_present_or_defer_frame (struct frame *f)
   if (!out)
     return false;
 
+  /* A present is a display update; honor inhibit-redisplay.  */
+  if (!NILP (Vinhibit_redisplay))
+    {
+      out->pending_present = true;
+      return false;
+    }
+
   /* Compositors may withhold frame callbacks indefinitely, e.g. for
      occluded surfaces.  Presenting must not wedge behind such a
      callback: once it has been pending for longer than a few output
