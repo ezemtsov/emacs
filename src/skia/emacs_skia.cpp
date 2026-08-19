@@ -563,7 +563,12 @@ emacs_skia_surface_create_gl (emacs_skia_gl_context_t *ctx, int width,
     = GrBackendRenderTargets::MakeGL (width, height,
 				      GL_SURFACE_MSAA_SAMPLES,
 				      GL_SURFACE_STENCIL_BITS, fbInfo);
-  SkSurfaceProps surface_props (0, to_sk_pixel_geometry (pixel_geometry));
+  /* Maximize glyph-mask contrast (font smoothing): with grayscale AA and
+     light hinting, thin strokes otherwise read faint and blurry from a
+     distance.  This darkens and sharpens them while keeping the smooth,
+     non-grid-fitted letterforms.  */
+  SkSurfaceProps surface_props (0, to_sk_pixel_geometry (pixel_geometry),
+				1.0f, SkSurfaceProps ().textGamma ());
 
   auto surface = SkSurfaces::
     WrapBackendRenderTarget (ctx->context.get (), backendRT,
