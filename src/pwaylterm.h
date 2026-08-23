@@ -651,6 +651,7 @@ extern void pwayl_invalidate_presented_state (struct pwayl_frame_output *out);
 extern bool pwayl_create_xdg_popup (struct frame *f, int width, int height);
 extern bool pwayl_create_xdg_toplevel (struct frame *f);
 extern bool pwayl_commit_surface_wait_for_configure (struct pwayl_frame_output *out);
+extern void pwayl_commit_surface_elicit_configure (struct pwayl_frame_output *out);
 extern void pwayl_update_opaque_region (struct pwayl_frame_output *out,
 				     int width, int height);
 extern void pwayl_make_frame_visible (struct frame *f);

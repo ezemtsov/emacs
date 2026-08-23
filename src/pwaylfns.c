@@ -992,6 +992,10 @@ pwayl_xdg_surface_configure (void *data, struct xdg_surface *xdg_surface,
     return;
 
   xdg_surface_ack_configure (xdg_surface, serial);
+  /* First configure: force a redraw so the toplevel maps and presents;
+     the present path deferred every commit while unconfigured.  */
+  if (!out->configured && out->surface_role == PWAYL_SURFACE_ROLE_TOPLEVEL)
+    SET_FRAME_GARBAGED (f);
   out->configured = true;
 
   /* Adopt compositor-driven size only for toplevels.  Popup configure data
@@ -1437,10 +1441,10 @@ pwayl_make_surface (struct frame *f, int width, int height)
 				f);
       if (!pwayl_create_xdg_toplevel (f))
 	return false;
-      /* Commit without a buffer to elicit the initial configure, then block
-	 until it arrives so the surface is acked before the first present.  */
-      if (!pwayl_commit_surface_wait_for_configure (out))
-	return false;
+      /* Elicit the initial configure without blocking: river withholds
+	 it until its WM manages the toplevel, which Emacs starts later
+	 itself.  */
+      pwayl_commit_surface_elicit_configure (out);
     }
 
   /* WIDTH x HEIGHT arrive logical; a tiling compositor may instead dictate
@@ -1805,9 +1809,9 @@ Return an Emacs frame object.  PARMS is an alist of frame parameters.  */)
   adjust_frame_size (f, FRAME_TEXT_WIDTH (f), FRAME_TEXT_HEIGHT (f),
 		     0, true, Qx_create_frame_2);
 
-  /* pwayl_make_surface sized the buffer to the compositor's size; grow the
-     frame's char grid to match.  Must run after the Qx_create_frame_2
-     adjust_frame_size above, which clears f->new_size_p.  */
+  /* Grow the char grid to the surface's logical size (requested until
+     the initial configure arrives).  Must run after the Qx_create_frame_2
+     above.  */
   pwayl_apply_configured_toplevel_size (f, true, false);
 
   gui_default_parameter (f, parms, Qfullscreen, Qnil,
@@ -1952,6 +1956,26 @@ pwayl_monitor_attr_height (struct pwayl_monitor *monitor)
 	  : monitor->height);
 }
 
+/* Physical size in mm; fall back to the display DPI when the compositor
+   reports none (0), so callers dividing by it can't overflow.  */
+static int
+pwayl_monitor_attr_mm_width (struct pwayl_monitor *monitor,
+			     struct pwayl_display_info *dpyinfo)
+{
+  return (monitor->mm_width > 0 ? monitor->mm_width
+	  : (int) (pwayl_monitor_attr_width (monitor) * 25.4 / dpyinfo->resx
+		   + 0.5));
+}
+
+static int
+pwayl_monitor_attr_mm_height (struct pwayl_monitor *monitor,
+			      struct pwayl_display_info *dpyinfo)
+{
+  return (monitor->mm_height > 0 ? monitor->mm_height
+	  : (int) (pwayl_monitor_attr_height (monitor) * 25.4 / dpyinfo->resy
+		   + 0.5));
+}
+
 static int
 pwayl_monitor_index (struct pwayl_monitor **monitors, int n_monitors,
 		  struct pwayl_monitor *monitor)
@@ -2016,8 +2040,8 @@ Internal use only, use `display-monitor-attributes-list' instead.  */)
       mi->geom.width = width;
       mi->geom.height = height;
       mi->work = mi->geom;
-      mi->mm_width = monitor->mm_width;
-      mi->mm_height = monitor->mm_height;
+      mi->mm_width = pwayl_monitor_attr_mm_width (monitor, dpyinfo);
+      mi->mm_height = pwayl_monitor_attr_mm_height (monitor, dpyinfo);
       mi->scale_factor = monitor->scale > 0 ? monitor->scale : 1.0;
       mi->name = xstrdup (pwayl_monitor_name (monitor));
     }

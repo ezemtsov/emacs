@@ -1391,8 +1391,7 @@ pwayl_commit_surface_wait_for_configure (struct pwayl_frame_output *out)
   struct timespec deadline
     = timespec_add (monotonic_coarse_timespec (), make_timespec (5, 0));
 
-  out->configured = false;
-  wl_surface_commit (out->surface);
+  pwayl_commit_surface_elicit_configure (out);
 
   while (!out->configured)
     {
@@ -1414,6 +1413,18 @@ pwayl_commit_surface_wait_for_configure (struct pwayl_frame_output *out)
     }
 
   return true;
+}
+
+/* Commit OUT's surface without a buffer to elicit the initial xdg configure,
+   without blocking; the present path defers until ->configured is set.  */
+void
+pwayl_commit_surface_elicit_configure (struct pwayl_frame_output *out)
+{
+  if (!out || !out->xdg_surface || !out->surface || !out->display_info
+      || pwayl_display_failed_p (out->display_info))
+    return;
+  out->configured = false;
+  wl_surface_commit (out->surface);
 }
 
 static bool
@@ -1456,7 +1467,7 @@ pwayl_present_frame (struct frame *f)
   /* Per xdg-shell, attaching a buffer before the initial configure of
      the current mapping is acked is a fatal protocol error.  An
      unmapped toplevel stays unconfigured until make-frame-visible's
-     remap re-creates the role and waits for a fresh configure, so
+     remap re-creates the role and elicits a fresh configure, so
      nothing may be presented in this state -- and nothing is lost, as
      the remap garbages the frame.  */
   if (out->xdg_surface && !out->configured)
@@ -5303,14 +5314,17 @@ pwayl_remap_xdg_surface_if_needed (struct frame *f)
       && !out->xdg_popup)
     return true;
 
+  /* Popups keep the synchronous path (created at present time).  */
+  if (out->surface_role != PWAYL_SURFACE_ROLE_TOPLEVEL)
+    return pwayl_commit_surface_wait_for_configure (out);
+
   /* Unmapping destroyed the toplevel role object; re-create it so the
      compositor starts a fresh initial-configure cycle.  */
-  if (out->surface_role == PWAYL_SURFACE_ROLE_TOPLEVEL
-      && !out->xdg_toplevel
-      && !pwayl_create_xdg_toplevel (f))
+  if (!out->xdg_toplevel && !pwayl_create_xdg_toplevel (f))
     return false;
-
-  return pwayl_commit_surface_wait_for_configure (out);
+  /* Re-elicit without blocking; present defers until reconfigured.  */
+  pwayl_commit_surface_elicit_configure (out);
+  return true;
 }
 
 static void
