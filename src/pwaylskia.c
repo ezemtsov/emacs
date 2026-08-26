@@ -2783,6 +2783,9 @@ pwayl_render_destroy_frame_target (struct frame *f)
 
   if (out->skia.surface)
     emacs_skia_surface_destroy (out->skia.surface);
+  /* The canvas is owned by the surface just destroyed.  */
+  out->skia.surface = NULL;
+  out->skia.canvas = NULL;
   if (have_current || share_current)
     {
       pwayl_destroy_alpha_blit (out);
@@ -2791,18 +2794,23 @@ pwayl_render_destroy_frame_target (struct frame *f)
     }
   if (out->skia.gl_context)
     emacs_skia_gl_context_destroy (out->skia.gl_context);
+  out->skia.gl_context = NULL;
   if (out->skia.paint)
     emacs_skia_paint_destroy (out->skia.paint);
+  out->skia.paint = NULL;
   if (have_current || share_current)
     eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE,
 		    EGL_NO_CONTEXT);
 
   if (out->skia.egl_surface)
     eglDestroySurface (dpyinfo->skia.egl_dpy, out->skia.egl_surface);
+  out->skia.egl_surface = EGL_NO_SURFACE;
   if (out->skia.egl_context)
     eglDestroyContext (dpyinfo->skia.egl_dpy, out->skia.egl_context);
+  out->skia.egl_context = EGL_NO_CONTEXT;
   if (out->skia.egl_window)
     wl_egl_window_destroy (out->skia.egl_window);
+  out->skia.egl_window = NULL;
 }
 
 struct pwayl_skia_input_block_state

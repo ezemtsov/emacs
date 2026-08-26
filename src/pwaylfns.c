@@ -507,10 +507,11 @@ pwayl_set_parent_frame (struct frame *f, Lisp_Object new_value,
       error ("Invalid specification of `parent-frame'");
     }
 
-  if (p != FRAME_PARENT_FRAME (f))
+  if (p != FRAME_PARENT_FRAME (f)
+      && !pwayl_reparent_frame (f, new_value))
     {
       store_frame_param (f, Qparent_frame, old_value);
-      error ("Cannot change `parent-frame' of a Wayland frame after creation");
+      error ("Failed to reparent Wayland frame");
     }
 }
 
@@ -1364,7 +1365,7 @@ pwayl_create_xdg_popup (struct frame *f, int width, int height)
 /* Create the Wayland surface stack, EGL surface and Skia surface for F
    at WIDTH x HEIGHT logical pixels (the buffer is sized at logical *
    scale).  Returns false on failure.  */
-static bool
+bool
 pwayl_make_surface (struct frame *f, int width, int height)
 {
   struct pwayl_frame_output *out = FRAME_WL_OUTPUT (f);

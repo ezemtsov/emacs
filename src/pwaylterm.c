@@ -5419,6 +5419,107 @@ pwayl_iconify_frame (struct frame *f)
   unblock_input ();
 }
 
+/* Destroy F's render target and entire Wayland surface stack, nulling each
+   handle, then commit the old parent so a subsurface removal takes effect.
+   Shared by pwayl_reparent_frame (which rebuilds against a new parent) and
+   pwayl_destroy_window (which frees OUT next, so its nulls are moot but
+   harmless).  A wl_surface's role -- and a wl_subsurface's parent -- are
+   fixed for life, hence the whole stack must go, not just be mutated.  */
+static void
+pwayl_teardown_surface (struct frame *f)
+{
+  struct pwayl_frame_output *out = FRAME_WL_OUTPUT (f);
+  struct frame *parent = FRAME_PARENT_FRAME (f);
+  struct wl_surface *parent_surface
+    = (out->subsurface && parent && FRAME_LIVE_P (parent)
+       ? FRAME_WL_SURFACE (parent) : NULL);
+
+  pwayl_render_destroy_frame_target (f);
+  if (out->subsurface)
+    { wl_subsurface_destroy (out->subsurface); out->subsurface = NULL; }
+  if (out->xdg_popup)
+    { xdg_popup_destroy (out->xdg_popup); out->xdg_popup = NULL; }
+  if (out->toplevel_decoration)
+    { zxdg_toplevel_decoration_v1_destroy (out->toplevel_decoration);
+      out->toplevel_decoration = NULL; }
+  if (out->xdg_toplevel)
+    { xdg_toplevel_destroy (out->xdg_toplevel); out->xdg_toplevel = NULL; }
+  if (out->xdg_surface)
+    { xdg_surface_destroy (out->xdg_surface); out->xdg_surface = NULL; }
+  if (out->fractional_scale)
+    { wp_fractional_scale_v1_destroy (out->fractional_scale);
+      out->fractional_scale = NULL; }
+  if (out->viewport)
+    { wp_viewport_destroy (out->viewport); out->viewport = NULL; }
+  if (out->surface)
+    { wl_surface_destroy (out->surface); out->surface = NULL; }
+  /* Commit the parent so the removal takes effect; a flush suffices (no
+     reply needed, and a roundtrip here would stall redisplay).  */
+  if (parent_surface)
+    {
+      wl_surface_commit (parent_surface);
+      pwayl_display_info_flush (out->display_info);
+    }
+}
+
+/* Reparent F to NEW_VALUE -- a live Wayland frame, or nil to detach F into a
+   toplevel -- by tearing its surface stack down and rebuilding it against the
+   new parent (see pwayl_teardown_surface), like pgtk_set_parent_frame rebuilds
+   the GTK hierarchy.  FRAME_PARENT_FRAME is retargeted regardless; returns
+   false only if the surface could not be recreated, leaving F surfaceless.  */
+bool
+pwayl_reparent_frame (struct frame *f, Lisp_Object new_value)
+{
+  struct pwayl_frame_output *out = FRAME_WL_OUTPUT (f);
+  bool was_visible = FRAME_VISIBLE_P (f);
+  int width = max (FRAME_PIXEL_WIDTH (f), 1);
+  int height = max (FRAME_PIXEL_HEIGHT (f), 1);
+  bool ok;
+
+  block_input ();
+  if (out->display_info->highlight_frame == f)
+    out->display_info->highlight_frame = NULL;
+  pwayl_destroy_frame_callback (out);
+  pwayl_destroy_presentation_feedbacks (out);
+  pwayl_teardown_surface (f);
+
+  /* Clear the per-generation surface state pwayl_make_surface expects fresh.
+     It re-derives sizes, scale and role itself; only the mapping/config gates
+     -- which would otherwise ack a stale compositor serial or skip the
+     mandatory initial configure -- need clearing here.  */
+  out->surface_role = PWAYL_SURFACE_ROLE_NONE;
+  out->surface_mapped = false;
+  out->surface_unmap_count++;
+  out->pending_present = false;
+  out->configured = false;
+  out->configured_width = out->configured_height = 0;
+  out->toplevel_configure_seen = false;
+  out->popup_configure_seen = false;
+  out->popup_grabbed = out->popup_grab_requested = out->popup_done = false;
+  out->toplevel_size_dictated = false;
+  out->decoration_mode = out->decoration_requested_mode = 0;
+  out->decoration_configure_count = 0;
+  pwayl_invalidate_presented_state (out);
+  pwayl_note_full_damage (f);
+
+  /* pwayl_make_surface reads FRAME_PARENT_FRAME to pick subsurface vs.
+     toplevel and to locate the parent surface, so retarget first.  */
+  fset_parent_frame (f, new_value);
+  ok = pwayl_make_surface (f, width, height);
+  unblock_input ();
+
+  /* The rebuilt surface starts bufferless; a visible frame needs a present to
+     remap (a hidden child frame stays hidden until it is shown).  */
+  if (ok && was_visible)
+    {
+      SET_FRAME_GARBAGED (f);
+      block_input ();
+      pwayl_present_or_defer_frame (f);
+      unblock_input ();
+    }
+  return ok;
+}
+
 void
 pwayl_destroy_window (struct frame *f)
 {
@@ -5428,10 +5529,6 @@ pwayl_destroy_window (struct frame *f)
   if (out)
     {
       struct pwayl_display_info *dpyinfo = out->display_info;
-      struct frame *parent = FRAME_PARENT_FRAME (f);
-      struct wl_surface *parent_surface
-	= (out->subsurface && parent && FRAME_LIVE_P (parent)
-	   ? FRAME_WL_SURFACE (parent) : NULL);
 
       /* Free the realized faces (and their fonts/GCs) while the
 	 backend output data they reference is still alive, as
@@ -5497,32 +5594,7 @@ pwayl_destroy_window (struct frame *f)
 	}
       pwayl_destroy_visible_bell_image (f);
 
-      pwayl_render_destroy_frame_target (f);
-      if (out->subsurface)
-	wl_subsurface_destroy (out->subsurface);
-      if (out->xdg_popup)
-	xdg_popup_destroy (out->xdg_popup);
-      if (out->toplevel_decoration)
-	zxdg_toplevel_decoration_v1_destroy (out->toplevel_decoration);
-      if (out->xdg_toplevel)
-	xdg_toplevel_destroy (out->xdg_toplevel);
-      if (out->xdg_surface)
-	xdg_surface_destroy (out->xdg_surface);
-      if (out->fractional_scale)
-	wp_fractional_scale_v1_destroy (out->fractional_scale);
-      if (out->viewport)
-	wp_viewport_destroy (out->viewport);
-      if (out->surface)
-	wl_surface_destroy (out->surface);
-      if (parent_surface)
-	{
-	  /* Commit the parent so the subsurface unmap takes effect;
-	     flushing is enough -- no reply is needed, and a roundtrip
-	     here would stall redisplay (GDK never roundtrips on
-	     destroy).  */
-	  wl_surface_commit (parent_surface);
-	  pwayl_display_info_flush (dpyinfo);
-	}
+      pwayl_teardown_surface (f);
       xfree (out->toplevel_title);
       pwayl_free_frame_cursors (out);
       xfree (out);

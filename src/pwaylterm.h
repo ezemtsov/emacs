@@ -648,10 +648,14 @@ extern bool pwayl_present_frame (struct frame *f);
 extern double pwayl_frame_alpha (struct frame *f);
 extern bool pwayl_frame_needs_buffer_alpha (struct frame *f);
 extern void pwayl_invalidate_presented_state (struct pwayl_frame_output *out);
+extern bool pwayl_make_surface (struct frame *f, int width, int height);
+extern bool pwayl_reparent_frame (struct frame *f, Lisp_Object new_value);
 extern bool pwayl_create_xdg_popup (struct frame *f, int width, int height);
 extern bool pwayl_create_xdg_toplevel (struct frame *f);
-extern bool pwayl_commit_surface_wait_for_configure (struct pwayl_frame_output *out);
-extern void pwayl_commit_surface_elicit_configure (struct pwayl_frame_output *out);
+extern bool
+pwayl_commit_surface_wait_for_configure (struct pwayl_frame_output *out);
+extern void
+pwayl_commit_surface_elicit_configure (struct pwayl_frame_output *out);
 extern void pwayl_update_opaque_region (struct pwayl_frame_output *out,
 				     int width, int height);
 extern void pwayl_make_frame_visible (struct frame *f);
