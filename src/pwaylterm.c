@@ -3616,7 +3616,7 @@ pwayl_text_input_update_cursor_rectangle (struct frame *f)
   struct pwayl_frame_output *out;
   int x = 0, y = 0, width = 1, height = 1;
 
-  if (!f || !FRAME_LIVE_P (f) || !FRAME_WL_OUTPUT (f))
+  if (!f || !FRAME_LIVE_P (f) || !FRAME_WAYLAND_P (f) || !FRAME_WL_OUTPUT (f))
     return;
 
   dpyinfo = FRAME_DISPLAY_INFO (f);
@@ -3899,7 +3899,7 @@ pwayl_text_input_update_surrounding_text (struct frame *f)
   ptrdiff_t window_pt = -1, mark_pos = -1;
   bool have_state = false;
 
-  if (!f || !FRAME_LIVE_P (f) || !FRAME_WL_OUTPUT (f))
+  if (!f || !FRAME_LIVE_P (f) || !FRAME_WAYLAND_P (f) || !FRAME_WL_OUTPUT (f))
     return;
 
   dpyinfo = FRAME_DISPLAY_INFO (f);
@@ -4098,7 +4098,7 @@ pwayl_text_input_reset_conversion (struct frame *f)
 {
   struct pwayl_display_info *dpyinfo;
 
-  if (!f || !FRAME_LIVE_P (f) || !FRAME_WL_OUTPUT (f))
+  if (!f || !FRAME_LIVE_P (f) || !FRAME_WAYLAND_P (f) || !FRAME_WL_OUTPUT (f))
     return;
 
   dpyinfo = FRAME_DISPLAY_INFO (f);
@@ -9123,9 +9123,6 @@ pwayl_term_init (Lisp_Object display_name)
   /* Bind the data device to the seat for CLIPBOARD support.  */
   pwayl_selection_setup (dpyinfo);
   pwayl_text_input_setup (dpyinfo);
-#ifdef HAVE_TEXT_CONVERSION
-  register_textconv_interface (&pwayl_text_conversion_interface);
-#endif
 
   /* Wake Emacs when the compositor sends us events, and when a held key's
      repeat timer fires.  */
@@ -9136,6 +9133,18 @@ pwayl_term_init (Lisp_Object display_name)
 
   unblock_input ();
   return dpyinfo;
+}
+
+/* Process-wide setup that does not depend on a Wayland display.  Core
+   code dereferences the text conversion interface on every key sequence,
+   so it must be registered even in sessions that never open one.  */
+
+void
+init_pwaylterm (void)
+{
+#ifdef HAVE_TEXT_CONVERSION
+  register_textconv_interface (&pwayl_text_conversion_interface);
+#endif
 }
 
 struct pwayl_display_info *

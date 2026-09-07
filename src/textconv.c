@@ -2460,7 +2460,7 @@ check_postponed_buffers (void)
   buffer = postponed_buffers;
   postponed_buffers = Qnil;
 
-  if (!text_interface->reset)
+  if (!text_interface || !text_interface->reset)
     return;
 
   FOR_EACH_TAIL (buffer)

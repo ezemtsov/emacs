@@ -2551,6 +2551,10 @@ Using an Emacs configured with --with-x-toolkit=lucid does not have this problem
      add_keyboard_wait_descriptor, which init_display uses.  */
   init_process_emacs (sockfd);
 
+#ifdef HAVE_PWAYL
+  init_pwaylterm ();
+#endif
+
   init_keyboard ();	/* This too must precede init_sys_modes.  */
   init_display ();	/* Determine terminal type.  Calls init_sys_modes.  */
 #if HAVE_W32NOTIFY

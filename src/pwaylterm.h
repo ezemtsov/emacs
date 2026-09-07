@@ -686,6 +686,7 @@ extern void pwayl_skia_set_paint_color (struct frame *f, unsigned long color,
 				     bool respects_alpha_background);
 extern void pwayl_skia_set_glyph_string_clipping (struct glyph_string *s,
 					       emacs_skia_canvas_t *canvas);
+extern void init_pwaylterm (void);
 extern void syms_of_pwaylterm (void);
 extern void mark_pwaylterm (void);
 
