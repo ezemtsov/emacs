@@ -591,8 +591,8 @@ x_free_gc (struct frame *f, Emacs_GC *gc)
 }
 #endif  /* HAVE_NS */
 
-#ifdef HAVE_PGTK
-/* PGTK emulation of GCs */
+#if defined HAVE_PGTK || defined HAVE_PWAYL
+/* PGTK and Wayland emulation of GCs */
 
 static Emacs_GC *
 x_create_gc (struct frame *f,
