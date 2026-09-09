@@ -115,6 +115,9 @@ extern "C"
      Capability Queries
      ============================================================ */
 
+  /* Return the Skia milestone (release number) Emacs was built against.  */
+  int skia_milestone (void);
+
   /* Query whether specific Skia features are available.
      These functions return true if the feature was compiled in.  */
   bool skia_has_pdf_support (void);
