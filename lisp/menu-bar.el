@@ -2675,6 +2675,8 @@ See `menu-bar-mode' for more information."
 (declare-function x-menu-bar-open "term/x-win" (&optional frame))
 (declare-function w32-menu-bar-open "term/w32-win" (&optional frame))
 (declare-function pgtk-menu-bar-open "term/pgtk-win" (&optional frame))
+(declare-function pwayl-menu-bar-open "term/pwayl-win"
+                  (&optional frame initial-x))
 (declare-function haiku-menu-bar-open "haikumenu.c" (&optional frame))
 
 (defun lookup-key-ignore-too-long (map key)
@@ -2832,9 +2834,9 @@ this is the numeric argument to the command.
 This function decides which method to use to access the menu
 depending on FRAME's terminal device.  On X displays, it calls
 `x-menu-bar-open'; on Windows, `w32-menu-bar-open'; on Haiku,
-`haiku-menu-bar-open'; otherwise it calls either `popup-menu'
-or `tmm-menubar' depending on whether `tty-menu-open-use-tmm'
-is nil or not.
+`haiku-menu-bar-open'; on PGTK, `pgtk-menu-bar-open'; on Wayland,
+`pwayl-menu-bar-open'; otherwise it calls either `popup-menu' or
+`tmm-menubar' depending on whether `tty-menu-open-use-tmm' is nil or not.
 
 If FRAME is nil or not given, use the selected frame."
   (interactive
@@ -2858,6 +2860,7 @@ If FRAME is nil or not given, use the selected frame."
      ((eq type 'w32) (w32-menu-bar-open frame))
      ((eq type 'haiku) (haiku-menu-bar-open frame))
      ((eq type 'pgtk) (pgtk-menu-bar-open frame))
+     ((eq type 'pwayl) (pwayl-menu-bar-open frame initial-x))
      ((and (null tty-menu-open-use-tmm)
 	   (not (zerop (or (frame-parameter frame 'menu-bar-lines) 0))))
       ;; Make sure the menu bar is up to date.  One situation where

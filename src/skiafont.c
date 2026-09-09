@@ -655,6 +655,25 @@ skiafont_text_extents (struct font *font, const unsigned int *code,
   unblock_input ();
 }
 
+static emacs_skia_rect_t
+skiafont_snap_rect_to_device_pixels (struct frame *f, emacs_skia_rect_t rect)
+{
+  double scale = pwayl_frame_scale_factor (f);
+
+  if (scale <= 0.0)
+    return rect;
+
+  /* Snap in double with round (), bit-identical to pwayl_skia_snap_rect
+     (pwaylterm.c), which snaps the clip applied around this very fill:
+     float math can round an exactly half-integer device edge to the
+     neighboring pixel, leaving a one-device-pixel stale seam inside the
+     clip at fractional scales.  */
+  rect.left = round ((double) rect.left * scale) / scale;
+  rect.top = round ((double) rect.top * scale) / scale;
+  rect.right = round ((double) rect.right * scale) / scale;
+  rect.bottom = round ((double) rect.bottom * scale) / scale;
+  return rect;
+}
 
 static int
 skiafont_draw (struct glyph_string *s, int from, int to, int x, int y,
@@ -693,6 +712,7 @@ skiafont_draw (struct glyph_string *s, int from, int to, int x, int y,
       emacs_skia_rect_t rect
 	= { x, y - FONT_BASE (s->font), x + s->width,
 	    y - FONT_BASE (s->font) + FONT_HEIGHT (s->font) };
+      rect = skiafont_snap_rect_to_device_pixels (f, rect);
       emacs_skia_canvas_draw_rect (canvas, &rect, paint);
     }
 

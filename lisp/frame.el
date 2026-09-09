@@ -2157,6 +2157,7 @@ live frame and defaults to the selected one."
 (declare-function w32-frame-geometry "w32fns.c" (&optional frame))
 (declare-function ns-frame-geometry "nsfns.m" (&optional frame))
 (declare-function pgtk-frame-geometry "pgtkfns.c" (&optional frame))
+(declare-function pwayl-frame-geometry "pwaylfns.c" (&optional frame))
 (declare-function haiku-frame-geometry "haikufns.c" (&optional frame))
 (declare-function android-frame-geometry "androidfns.c" (&optional frame))
 (declare-function tty-frame-geometry "term.c" (&optional frame))
@@ -2211,6 +2212,8 @@ and width values are in pixels.
       (ns-frame-geometry frame))
      ((eq frame-type 'pgtk)
       (pgtk-frame-geometry frame))
+     ((eq frame-type 'pwayl)
+      (pwayl-frame-geometry frame))
      ((eq frame-type 'haiku)
       (haiku-frame-geometry frame))
      ((eq frame-type 'android)
@@ -2323,6 +2326,7 @@ of frames like calls to map a frame or change its visibility."
 (declare-function w32-frame-edges "w32fns.c" (&optional frame type))
 (declare-function ns-frame-edges "nsfns.m" (&optional frame type))
 (declare-function pgtk-frame-edges "pgtkfns.c" (&optional frame type))
+(declare-function pwayl-frame-edges "pwaylfns.c" (&optional frame type))
 (declare-function haiku-frame-edges "haikufns.c" (&optional frame type))
 (declare-function android-frame-edges "androidfns.c" (&optional frame type))
 (declare-function tty-frame-edges "term.c" (&optional frame type))
@@ -2351,6 +2355,8 @@ FRAME."
       (ns-frame-edges frame type))
      ((eq frame-type 'pgtk)
       (pgtk-frame-edges frame type))
+     ((eq frame-type 'pwayl)
+      (pwayl-frame-edges frame type))
      ((eq frame-type 'haiku)
       (haiku-frame-edges frame type))
      ((eq frame-type 'android)
@@ -2362,6 +2368,7 @@ FRAME."
 (declare-function x-mouse-absolute-pixel-position "xfns.c")
 (declare-function ns-mouse-absolute-pixel-position "nsfns.m")
 (declare-function pgtk-mouse-absolute-pixel-position "pgtkfns.c")
+(declare-function pwayl-mouse-absolute-pixel-position "pwaylfns.c")
 (declare-function haiku-mouse-absolute-pixel-position "haikufns.c")
 (declare-function android-mouse-absolute-pixel-position "androidfns.c")
 
@@ -2380,6 +2387,8 @@ position (0, 0) of the selected frame's terminal."
       (ns-mouse-absolute-pixel-position))
      ((eq frame-type 'pgtk)
       (pgtk-mouse-absolute-pixel-position))
+     ((eq frame-type 'pwayl)
+      (pwayl-mouse-absolute-pixel-position))
      ((eq frame-type 'haiku)
       (haiku-mouse-absolute-pixel-position))
      ((eq frame-type 'android)
@@ -2534,6 +2543,9 @@ Return nil if DISPLAY contains no Emacs frame."
       ;; This is currently not supported on PGTK.
       ;; (pgtk-frame-list-z-order display)
       nil)
+     ((eq frame-type 'pwayl)
+      ;; Wayland does not expose the stacking order to clients.
+      nil)
      ((eq frame-type 'haiku)
       (haiku-frame-list-z-order display))
      ((eq frame-type 'android)
@@ -2583,6 +2595,9 @@ Some window managers may refuse to restack windows."
           (haiku-frame-restack frame1 frame2 above))
          ((eq frame-type 'pgtk)
           (pgtk-frame-restack frame1 frame2 above))
+         ((eq frame-type 'pwayl)
+          ;; Wayland does not let clients restack toplevel windows.
+          (error "Frame restacking is not supported on Wayland"))
          ((eq frame-type 'android)
           (android-frame-restack frame1 frame2 above))
          (t
@@ -2706,8 +2721,8 @@ frame's display)."
      ((eq frame-type 'w32)
       (with-no-warnings
        (> w32-num-mouse-buttons 0)))
-     ((memq frame-type '(x ns haiku pgtk))
-      t)    ;; We assume X, NeXTstep, GTK, and Haiku *always* have a pointing device
+     ((memq frame-type '(x ns haiku pgtk pwayl))
+      t)    ;; We assume these window systems always have a pointing device.
      ((eq frame-type 'android)
       (android-detect-mouse))
      (t
@@ -2740,7 +2755,7 @@ that use a window system such as X, and false for text-only terminals.
 DISPLAY can be a display name, a frame, or nil (meaning the selected
 frame's display)."
   (not (null (memq (framep-on-display display) '(x w32 ns pgtk haiku
-                                                   android)))))
+                                                   android pwayl)))))
 
 (defun display-images-p (&optional display)
   "Return non-nil if DISPLAY can display images.
@@ -2779,7 +2794,7 @@ frame's display)."
       ;; a Windows DOS Box.
       (with-no-warnings
        (not (null dos-windows-version))))
-     ((memq frame-type '(x w32 ns pgtk))
+     ((memq frame-type '(x w32 ns pgtk pwayl))
       t)
      ((and tty-select-active-regions
            (terminal-parameter nil 'xterm--set-selection))
@@ -2792,7 +2807,7 @@ frame's display)."
 This means that, for example, DISPLAY can differentiate between
 the keybinding RET and [return]."
   (let ((frame-type (framep-on-display display)))
-    (or (memq frame-type '(x w32 ns pc pgtk haiku android))
+    (or (memq frame-type '(x w32 ns pc pgtk haiku android pwayl))
         ;; MS-DOS and MS-Windows terminals have built-in support for
         ;; function (symbol) keys
         (memq system-type '(ms-dos windows-nt)))))
@@ -2805,7 +2820,7 @@ DISPLAY should be either a frame or a display name (a string).
 If DISPLAY is omitted or nil, it defaults to the selected frame's display."
   (let ((frame-type (framep-on-display display)))
     (cond
-     ((memq frame-type '(x w32 ns haiku pgtk android))
+     ((memq frame-type '(x w32 ns haiku pgtk android pwayl))
       (x-display-screens display))
      (t
       1))))
@@ -2826,7 +2841,7 @@ with DISPLAY.  To get information for each physical monitor, use
 `display-monitor-attributes-list'."
   (let ((frame-type (framep-on-display display)))
     (cond
-     ((memq frame-type '(x w32 ns haiku pgtk android))
+     ((memq frame-type '(x w32 ns haiku pgtk android pwayl))
       (x-display-pixel-height display))
      (t
       (tty-display-pixel-height display)))))
@@ -2847,7 +2862,7 @@ with DISPLAY.  To get information for each physical monitor, use
 `display-monitor-attributes-list'."
   (let ((frame-type (framep-on-display display)))
     (cond
-     ((memq frame-type '(x w32 ns haiku pgtk android))
+     ((memq frame-type '(x w32 ns haiku pgtk android pwayl))
       (x-display-pixel-width display))
      (t
       (tty-display-pixel-width display)))))
@@ -2885,7 +2900,7 @@ For graphical terminals, note that on \"multi-monitor\" setups this
 refers to the height in millimeters for all physical monitors
 associated with DISPLAY.  To get information for each physical
 monitor, use `display-monitor-attributes-list'."
-  (and (memq (framep-on-display display) '(x w32 ns haiku pgtk android))
+  (and (memq (framep-on-display display) '(x w32 ns haiku pgtk android pwayl))
        (or (cddr (assoc (or display (frame-parameter nil 'display))
 			display-mm-dimensions-alist))
 	   (cddr (assoc t display-mm-dimensions-alist))
@@ -2906,7 +2921,7 @@ For graphical terminals, note that on \"multi-monitor\" setups this
 refers to the width in millimeters for all physical monitors
 associated with DISPLAY.  To get information for each physical
 monitor, use `display-monitor-attributes-list'."
-  (and (memq (framep-on-display display) '(x w32 ns haiku pgtk android))
+  (and (memq (framep-on-display display) '(x w32 ns haiku pgtk android pwayl))
        (or (cadr (assoc (or display (frame-parameter nil 'display))
 			display-mm-dimensions-alist))
 	   (cadr (assoc t display-mm-dimensions-alist))
@@ -2924,7 +2939,7 @@ DISPLAY can be a display name or a frame.
 If DISPLAY is omitted or nil, it defaults to the selected frame's display."
   (let ((frame-type (framep-on-display display)))
     (cond
-     ((memq frame-type '(x w32 ns haiku pgtk android))
+     ((memq frame-type '(x w32 ns haiku pgtk android pwayl))
       (x-display-backing-store display))
      (t
       'not-useful))))
@@ -2937,7 +2952,7 @@ DISPLAY can be a display name or a frame.
 If DISPLAY is omitted or nil, it defaults to the selected frame's display."
   (let ((frame-type (framep-on-display display)))
     (cond
-     ((memq frame-type '(x w32 ns haiku pgtk android))
+     ((memq frame-type '(x w32 ns haiku pgtk android pwayl))
       (x-display-save-under display))
      (t
       'not-useful))))
@@ -2950,7 +2965,7 @@ DISPLAY can be a display name or a frame.
 If DISPLAY is omitted or nil, it defaults to the selected frame's display."
   (let ((frame-type (framep-on-display display)))
     (cond
-     ((memq frame-type '(x w32 ns haiku pgtk android))
+     ((memq frame-type '(x w32 ns haiku pgtk android pwayl))
       (x-display-planes display))
      ((eq frame-type 'pc)
       4)
@@ -2965,7 +2980,7 @@ DISPLAY can be a display name or a frame.
 If DISPLAY is omitted or nil, it defaults to the selected frame's display."
   (let ((frame-type (framep-on-display display)))
     (cond
-     ((memq frame-type '(x w32 ns haiku pgtk android))
+     ((memq frame-type '(x w32 ns haiku pgtk android pwayl))
       (x-display-color-cells display))
      ((eq frame-type 'pc)
       16)
@@ -2982,7 +2997,7 @@ DISPLAY can be a display name or a frame.
 If DISPLAY is omitted or nil, it defaults to the selected frame's display."
   (let ((frame-type (framep-on-display display)))
     (cond
-     ((memq frame-type '(x w32 ns haiku pgtk android))
+     ((memq frame-type '(x w32 ns haiku pgtk android pwayl))
       (x-display-visual-class display))
      ((and (memq frame-type '(pc t))
 	   (tty-display-color-p display))
@@ -2997,6 +3012,8 @@ If DISPLAY is omitted or nil, it defaults to the selected frame's display."
 (declare-function ns-display-monitor-attributes-list "nsfns.m"
 		  (&optional terminal))
 (declare-function pgtk-display-monitor-attributes-list "pgtkfns.c"
+		  (&optional terminal))
+(declare-function pwayl-display-monitor-attributes-list "pwaylfns.c"
 		  (&optional terminal))
 (declare-function haiku-display-monitor-attributes-list "haikufns.c"
 		  (&optional terminal))
@@ -3057,6 +3074,8 @@ monitors."
       (ns-display-monitor-attributes-list display))
      ((eq frame-type 'pgtk)
       (pgtk-display-monitor-attributes-list display))
+     ((eq frame-type 'pwayl)
+      (pwayl-display-monitor-attributes-list display))
      ((eq frame-type 'haiku)
       (haiku-display-monitor-attributes-list display))
      ((eq frame-type 'android)

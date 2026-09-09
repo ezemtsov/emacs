@@ -659,6 +659,7 @@ struct frame
     struct pgtk_output *pgtk;		/* From pgtkterm.h. */
     struct haiku_output *haiku;		/* From haikuterm.h. */
     struct android_output *android;	/* From androidterm.h.  */
+    struct pwayl_frame_output *wl;		/* From pwaylterm.h.  */
   }
   output_data;
 
@@ -962,6 +963,11 @@ default_pixels_per_inch_y (void)
 #else
 #define FRAME_ANDROID_P(f) ((f)->output_method == output_android)
 #endif
+#ifndef HAVE_PWAYL
+#define FRAME_WAYLAND_P(f) false
+#else
+#define FRAME_WAYLAND_P(f) ((f)->output_method == output_pwayl)
+#endif
 
 /* FRAME_WINDOW_P tests whether the frame is a graphical window system
    frame.  */
@@ -982,6 +988,9 @@ default_pixels_per_inch_y (void)
 #endif
 #ifdef HAVE_ANDROID
 #define FRAME_WINDOW_P(f) FRAME_ANDROID_P (f)
+#endif
+#ifdef HAVE_PWAYL
+#define FRAME_WINDOW_P(f) FRAME_WAYLAND_P (f)
 #endif
 #ifndef FRAME_WINDOW_P
 #define FRAME_WINDOW_P(f) ((void) (f), false)
@@ -1057,6 +1066,8 @@ default_pixels_per_inch_y (void)
 # define FRAME_SCALE_FACTOR(f) (FRAME_NS_P (f) ? ns_frame_scale_factor (f) : 1)
 #elif defined HAVE_PGTK
 # define FRAME_SCALE_FACTOR(f) (FRAME_PGTK_P (f) ? pgtk_frame_scale_factor (f) : 1)
+#elif defined HAVE_PWAYL
+# define FRAME_SCALE_FACTOR(f) (FRAME_WAYLAND_P (f) ? pwayl_frame_scale_factor (f) : 1)
 #else
 # define FRAME_SCALE_FACTOR(f) 1
 #endif
@@ -1929,7 +1940,7 @@ struct MonitorInfo {
   Emacs_Rectangle geom, work;
   int mm_width, mm_height;
   char *name;
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK || defined HAVE_PWAYL
   double scale_factor;
 #endif
 };
