@@ -659,6 +659,7 @@ struct frame
     struct pgtk_output *pgtk;		/* From pgtkterm.h. */
     struct haiku_output *haiku;		/* From haikuterm.h. */
     struct android_output *android;	/* From androidterm.h.  */
+    struct pwayl_frame_output *pwayl;	/* From pwaylterm.h.  */
   }
   output_data;
 
@@ -962,6 +963,11 @@ default_pixels_per_inch_y (void)
 #else
 #define FRAME_ANDROID_P(f) ((f)->output_method == output_android)
 #endif
+#ifndef HAVE_PWAYL
+#define FRAME_PWAYL_P(f) false
+#else
+#define FRAME_PWAYL_P(f) ((f)->output_method == output_pwayl)
+#endif
 
 /* FRAME_WINDOW_P tests whether the frame is a graphical window system
    frame.  */
@@ -983,8 +989,21 @@ default_pixels_per_inch_y (void)
 #ifdef HAVE_ANDROID
 #define FRAME_WINDOW_P(f) FRAME_ANDROID_P (f)
 #endif
+#ifdef HAVE_PWAYL
+#define FRAME_WINDOW_P(f) FRAME_PWAYL_P (f)
+#endif
 #ifndef FRAME_WINDOW_P
 #define FRAME_WINDOW_P(f) ((void) (f), false)
+#endif
+
+/* Default width of frame F's fringes in pixels.  Wayland frames lay
+   out in device pixels, so theirs scales with the output.  */
+
+#ifdef HAVE_PWAYL
+extern int pwayl_default_fringe_width (struct frame *);
+# define FRAME_DEFAULT_FRINGE_WIDTH(f) pwayl_default_fringe_width (f)
+#else
+# define FRAME_DEFAULT_FRINGE_WIDTH(f) 8
 #endif
 
 /* Dots per inch of the screen the frame F is on.  */
@@ -1929,7 +1948,7 @@ struct MonitorInfo {
   Emacs_Rectangle geom, work;
   int mm_width, mm_height;
   char *name;
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK || defined HAVE_PWAYL
   double scale_factor;
 #endif
 };

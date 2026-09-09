@@ -126,7 +126,7 @@ extern int textconv_query (struct frame *, struct textconv_callback_struct *,
 			   int);
 extern bool detect_conversion_events (void);
 extern void handle_pending_conversion_events (void);
-#ifdef HAVE_ANDROID
+#if defined HAVE_ANDROID || defined HAVE_PWAYL
 extern void start_batch_edit (struct frame *, unsigned long);
 extern void end_batch_edit (struct frame *, unsigned long);
 extern void commit_text (struct frame *, Lisp_Object, ptrdiff_t,
