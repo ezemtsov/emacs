@@ -2397,6 +2397,10 @@ syms_of_pwaylfns (void)
 	       doc: /* SKIP: real doc in xfns.c.  */);
   Vx_cursor_fore_pixel = Qnil;
 
+  DEFVAR_LISP ("wayland-version-string", Vwayland_version_string,
+	       doc: /* Version info for the Wayland client library.  */);
+  Vwayland_version_string = build_string (WAYLAND_VERSION);
+
   defsubr (&Sx_create_frame);
   defsubr (&Spwayl_frame_geometry);
   defsubr (&Spwayl_frame_edges);
