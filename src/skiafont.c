@@ -796,6 +796,12 @@ syms_of_skiafont (void)
   Fput (Qskia, Qfont_driver_superseded_by, Qskiahb);
 # endif
   pdumper_do_now_and_after_load (syms_of_skiafont_for_pdumper);
+
+  Fprovide (Qskia, Qnil);
+
+  DEFVAR_LISP ("skia-version-string", Vskia_version_string,
+	       doc: /* Version info for Skia, as its milestone number.  */);
+  Vskia_version_string = make_formatted_string ("%d", skia_milestone ());
 }
 
 static void
