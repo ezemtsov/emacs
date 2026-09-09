@@ -27,6 +27,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>. */
 #include "core/SkFontMetrics.h"
 #include "core/SkFontMgr.h"
 #include "core/SkImage.h"
+#include "core/SkMilestone.h"
 #include "core/SkPaint.h"
 #include "core/SkPath.h"
 #include "core/SkPathBuilder.h"
@@ -211,6 +212,12 @@ get_font_mgr (void)
 
 
 /* Capability Queries.  */
+
+int
+skia_milestone (void)
+{
+  return SK_MILESTONE;
+}
 
 bool
 skia_has_pdf_support (void)
