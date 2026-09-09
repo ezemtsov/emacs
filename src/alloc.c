@@ -5783,6 +5783,10 @@ garbage_collect (void)
   mark_pgtkterm ();
 #endif
 
+#ifdef HAVE_PWAYL
+  mark_pwaylterm ();
+#endif
+
 #ifdef USE_GTK
   xg_mark_data ();
 #endif
