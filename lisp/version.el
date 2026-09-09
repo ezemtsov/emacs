@@ -93,6 +93,8 @@ developing Emacs.")
 (defvar gtk-version-string)
 (defvar ns-version-string)
 (defvar cairo-version-string)
+(defvar wayland-version-string)
+(defvar skia-version-string)
 
 (declare-function haiku-get-version-string "haikufns.c")
 
@@ -108,7 +110,7 @@ Don't use this function in programs to choose actions according
 to the system configuration; look at `system-configuration' instead."
   (interactive "P")
   (let ((version-string
-         (format "GNU Emacs %s (build %s, %s%s%s%s)%s"
+         (format "GNU Emacs %s (build %s, %s%s%s%s%s)%s"
                  emacs-version
                  emacs-build-number
 		 system-configuration
@@ -121,9 +123,14 @@ to the system configuration; look at `system-configuration' instead."
 			(format ", NS %s" ns-version-string))
                        ((featurep 'haiku)
                         (format ", Haiku %s" (haiku-get-version-string)))
+		       ((featurep 'pwayl)
+			(format ", Wayland version %s" wayland-version-string))
 		       (t ""))
 		 (if (featurep 'cairo)
 		     (format ", cairo version %s" cairo-version-string)
+		   "")
+		 (if (featurep 'skia)
+		     (format ", Skia version %s" skia-version-string)
 		   "")
 		 (if (and (boundp 'x-toolkit-scroll-bars)
 			  (memq x-toolkit-scroll-bars '(xaw xaw3d)))
