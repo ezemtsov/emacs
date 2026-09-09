@@ -98,6 +98,9 @@ typedef size_t (*skia_write_fn) (void *ctx, const void *data, size_t size);
 
 /* Capability Queries.  */
 
+/* Return the Skia milestone (release number) Emacs was built against.  */
+extern int skia_milestone (void);
+
 /* Return true if the feature was compiled in.  */
 extern bool skia_has_pdf_support (void);
 extern bool skia_has_svg_support (void);
