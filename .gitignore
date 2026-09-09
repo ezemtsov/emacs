@@ -260,6 +260,8 @@ src/sfnt
 src/Emacs
 src/temacs
 src/dmpstruct.h
+src/*-protocol.c
+src/*-client-protocol.h
 src/*.pdmp
 
 # Character-set info.

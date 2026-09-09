@@ -189,7 +189,8 @@ bool inhibit_window_system;
    data on the first attempt to change it inside asynchronous code.  */
 bool running_asynch_code;
 
-#if defined (HAVE_X_WINDOWS) || defined (HAVE_PGTK) || defined (HAVE_NS)
+#if defined (HAVE_X_WINDOWS) || defined (HAVE_PGTK) || defined (HAVE_NS) \
+  || defined (HAVE_PWAYL)
 /* If true, -d was specified, meaning we're using some window system.  */
 bool display_arg;
 #endif
@@ -2075,7 +2076,7 @@ android_emacs_init (int argc, char **argv, char *dump_file)
   {
     int count_before = skip_args;
 
-#if defined (HAVE_X_WINDOWS) || defined (HAVE_PGTK)
+#if defined (HAVE_X_WINDOWS) || defined (HAVE_PGTK) || defined (HAVE_PWAYL)
     char *displayname = 0;
 
     /* Skip any number of -d options, but only use the last one.  */
@@ -2426,6 +2427,14 @@ android_emacs_init (int argc, char **argv, char *dump_file)
       syms_of_fontset ();
       syms_of_xsettings ();
 #endif /* HAVE_PGTK */
+
+#ifdef HAVE_PWAYL
+      syms_of_pwaylterm ();
+      syms_of_pwaylfns ();
+      syms_of_pwaylselect ();
+      syms_of_pwaylmenu ();
+      syms_of_fontset ();
+#endif /* HAVE_PWAYL */
 #ifdef HAVE_HAIKU
       syms_of_haikuterm ();
       syms_of_haikufns ();
@@ -2526,6 +2535,10 @@ android_emacs_init (int argc, char **argv, char *dump_file)
 
 #ifdef HAVE_X_WINDOWS
   init_xterm ();
+#endif
+
+#ifdef HAVE_PWAYL
+  init_pwaylterm ();
 #endif
 
   /* This can create a thread that may call getenv, so it must follow
