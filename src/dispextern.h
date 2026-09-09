@@ -170,6 +170,13 @@ typedef struct android_image *Emacs_Pix_Container;
 typedef struct android_image *Emacs_Pix_Context;
 #endif
 
+#ifdef HAVE_PWAYL
+#include "pwaylgui.h"
+typedef struct pwayl_display_info Display_Info;
+typedef Emacs_Pixmap XImagePtr;
+typedef XImagePtr XImagePtr_or_DC;
+#endif
+
 #ifdef HAVE_WINDOW_SYSTEM
 # include <time.h>
 # include "fontset.h"
@@ -1458,7 +1465,7 @@ struct glyph_string
   Emacs_GC *gc;
   HDC hdc;
 #endif
-#if defined (HAVE_PGTK)
+#if defined (HAVE_PGTK) || defined (HAVE_PWAYL)
   Emacs_GC xgcv;
 #endif
 
