@@ -60,9 +60,15 @@ struct skia_font_info
 
   /* Skia font object (typeface + size).  */
   emacs_skia_font_t *skia_font;
+
+  /* Unicode BMP high-byte blocks to glyph codes.  Each opened font gets
+     its own cache, matching the font-driver boundary of encode_char.  */
+  unsigned int **glyphs;
 };
 
 # define METRICS_NCOLS_PER_ROW (128)
+# define SKIAFONT_GLYPH_CACHE_BLOCKS 0x100
+# define SKIAFONT_GLYPH_CACHE_BLOCK_SIZE 0x100
 
 enum metrics_status
 {
@@ -223,14 +229,24 @@ skiafont_open (struct frame *f, Lisp_Object entity, int pixel_size)
   /* Get font index from the match.  */
   FcPatternGetInteger (match, FC_INDEX, 0, &font_index);
 
+  /* Build the font object with the entity's type (skia or skiahb) and
+     assign the matching driver, like ftcrfont_open: the skiahb driver
+     reuses this open hook, and a font opened through it must carry
+     &skiahbfont_driver or HarfBuzz shaping would never run.  */
   font_object = font_build_object (VECSIZE (struct skia_font_info),
-				   Qskia, entity, size);
+				   AREF (entity, FONT_TYPE_INDEX),
+				   entity, size);
   skiafont_info
     = (struct skia_font_info *) XFONT_OBJECT (font_object);
 
   font = &skiafont_info->base.font;
   font->pixel_size = size;
-  font->driver = &skiafont_driver;
+# ifdef HAVE_HARFBUZZ
+  if (EQ (AREF (font_object, FONT_TYPE_INDEX), Qskiahb))
+    font->driver = &skiahbfont_driver;
+  else
+# endif
+    font->driver = &skiafont_driver;
   font->encoding_charset = -1;
   font->repertory_charset = -1;
   font->default_ascent = 0;
@@ -243,6 +259,8 @@ skiafont_open (struct frame *f, Lisp_Object entity, int pixel_size)
   skiafont_info->base.bitmap_position_unit = 0;
   skiafont_info->base.ft_face = NULL;
   skiafont_info->base.ft_size = NULL;
+  skiafont_info->glyphs = xzalloc (SKIAFONT_GLYPH_CACHE_BLOCKS
+				   * sizeof *skiafont_info->glyphs);
 
   /* Initialize FT matrix from fontconfig pattern.  */
   {
@@ -278,8 +296,20 @@ skiafont_open (struct frame *f, Lisp_Object entity, int pixel_size)
   skiafont_info->skia_typeface
     = emacs_skia_typeface_create_from_fc_pattern (match);
   if (skiafont_info->skia_typeface)
-    skiafont_info->skia_font
-      = emacs_skia_font_create (skiafont_info->skia_typeface, size);
+    {
+      emacs_skia_font_render_params_t render_params;
+
+      emacs_skia_font_render_params_from_fc_pattern
+	(match, &render_params);
+      /* LCD/color subpixel antialiasing depends on the destination target
+	 and is not part of this shared font object.  Keep it suppressed
+	 while honoring Fontconfig grayscale antialiasing, hinting, autohint,
+	 and embedded-bitmap settings.  */
+      render_params.allow_subpixel_antialiasing = false;
+      skiafont_info->skia_font
+	= emacs_skia_font_create_with_render_params
+	    (skiafont_info->skia_typeface, size, &render_params);
+    }
   else
     skiafont_info->skia_font = NULL;
 
@@ -313,28 +343,41 @@ skiafont_open (struct frame *f, Lisp_Object entity, int pixel_size)
 	 fonts and causes issues with image scaling.  */
       {
 	int total_width = 0, n = 0, min_w = 0, max_w = 0, space_w = 0;
+	enum { FIRST_CHAR = 32, LAST_CHAR = 127 };
+	emacs_skia_glyph_t glyphs[LAST_CHAR - FIRST_CHAR];
+	emacs_skia_glyph_extents_t glyph_exts[LAST_CHAR - FIRST_CHAR];
+	int chars[LAST_CHAR - FIRST_CHAR];
+	int nglyphs = 0;
 
-	for (int c = 32; c < 127; c++)
+	for (int c = FIRST_CHAR; c < LAST_CHAR; c++)
 	  {
 	    emacs_skia_glyph_t glyph
 	      = emacs_skia_font_char_to_glyph (skiafont_info->skia_font, c);
 	    if (glyph != 0)
 	      {
-		emacs_skia_glyph_extents_t glyph_ext;
-		emacs_skia_font_get_glyph_extents (skiafont_info->skia_font,
-						   &glyph, 1, &glyph_ext);
-		int w = lround (glyph_ext.x_advance);
-		if (w > 0)
-		  {
-		    total_width += w;
-		    n++;
-		    if (min_w == 0 || w < min_w)
-		      min_w = w;
-		    if (w > max_w)
-		      max_w = w;
-		    if (c == 32)
-		      space_w = w;
-		  }
+		glyphs[nglyphs] = glyph;
+		chars[nglyphs] = c;
+		nglyphs++;
+	      }
+	  }
+
+	if (nglyphs > 0)
+	  emacs_skia_font_get_glyph_extents (skiafont_info->skia_font,
+					     glyphs, nglyphs, glyph_exts);
+
+	for (int i = 0; i < nglyphs; i++)
+	  {
+	    int w = lround (glyph_exts[i].x_advance);
+	    if (w > 0)
+	      {
+		total_width += w;
+		n++;
+		if (min_w == 0 || w < min_w)
+		  min_w = w;
+		if (w > max_w)
+		  max_w = w;
+		if (chars[i] == ' ')
+		  space_w = w;
 	      }
 	  }
 
@@ -348,9 +391,13 @@ skiafont_open (struct frame *f, Lisp_Object entity, int pixel_size)
 	  }
 	else
 	  {
-	    /* Fallback to max_x_advance if we couldn't measure characters.  */
+	    /* Fallback to max_x_advance if we couldn't measure
+	       characters (e.g. a font without printable-ASCII cmap
+	       entries).  max_width must be set too: font.c poisons it
+	       under --enable-checking, and font-info asserts on the
+	       poison value.  */
 	    font->min_width = font->average_width = font->space_width
-	      = lround (extents.max_x_advance);
+	      = font->max_width = lround (extents.max_x_advance);
 	  }
       }
     }
@@ -387,19 +434,16 @@ skiafont_open (struct frame *f, Lisp_Object entity, int pixel_size)
       skiafont_info->base.ft_face = ft_face;
       skiafont_info->base.ft_size = ft_face->size;
 
-      /* Compute bitmap_position_unit for bitmap fonts (Bug#73752).  */
-      if (ft_face->units_per_EM)
-	skiafont_info->base.bitmap_position_unit = 0;
-      else if (skiafont_info->skia_font && ft_face->size
-	       && ft_face->size->metrics.height > 0)
+      /* Compute bitmap_position_unit for bitmap fonts (Bug#73752).
+	 The field was already zeroed above for scalable fonts.  */
+      if (!ft_face->units_per_EM && skiafont_info->skia_font
+	  && ft_face->size && ft_face->size->metrics.height > 0)
 	{
 	  emacs_skia_font_extents_t ext;
 	  emacs_skia_font_get_extents (skiafont_info->skia_font, &ext);
 	  skiafont_info->base.bitmap_position_unit
 	    = ext.height / ft_face->size->metrics.height;
 	}
-      else
-	skiafont_info->base.bitmap_position_unit = 0;
 
 # ifdef HAVE_LIBOTF
       skiafont_info->base.maybe_otf
@@ -480,6 +524,14 @@ skiafont_close (struct font *font)
       skiafont_info->base.metrics = NULL;
     }
 
+  if (skiafont_info->glyphs)
+    {
+      for (i = 0; i < SKIAFONT_GLYPH_CACHE_BLOCKS; i++)
+	xfree (skiafont_info->glyphs[i]);
+      xfree (skiafont_info->glyphs);
+      skiafont_info->glyphs = NULL;
+    }
+
   unblock_input ();
 }
 
@@ -508,12 +560,44 @@ skiafont_encode_char (struct font *font, int c)
 {
   struct skia_font_info *skiafont_info
     = (struct skia_font_info *) font;
+  unsigned glyph = 0;
+
+  if (c >= 0 && c <= 0xFFFF && skiafont_info->glyphs)
+    {
+      unsigned int block = (unsigned int) c >> 8;
+      unsigned int low = (unsigned int) c & 0xFF;
+
+      if (skiafont_info->glyphs[block] == NULL)
+	{
+	  unsigned int *glyphs
+	    = xmalloc (SKIAFONT_GLYPH_CACHE_BLOCK_SIZE * sizeof *glyphs);
+	  int i;
+
+	  for (i = 0; i < SKIAFONT_GLYPH_CACHE_BLOCK_SIZE; i++)
+	    {
+	      int ch = (block << 8) | i;
+
+	      if (skiafont_info->skia_font)
+		glyph = emacs_skia_font_char_to_glyph
+			  (skiafont_info->skia_font, ch);
+	      else if (skiafont_info->base.ft_face)
+		glyph = FT_Get_Char_Index (skiafont_info->base.ft_face, ch);
+	      else
+		glyph = 0;
+
+	      glyphs[i] = glyph ? glyph : FONT_INVALID_CODE;
+	    }
+
+	  skiafont_info->glyphs[block] = glyphs;
+	}
+
+      return skiafont_info->glyphs[block][low];
+    }
 
   /* Use Skia if available.  */
   if (skiafont_info->skia_font)
     {
-      unsigned glyph
-	= emacs_skia_font_char_to_glyph (skiafont_info->skia_font, c);
+      glyph = emacs_skia_font_char_to_glyph (skiafont_info->skia_font, c);
       /* Glyph index 0 means the character is not in the font.
 	 Return FONT_INVALID_CODE so Emacs will look for a fallback font.  */
       if (glyph)
@@ -571,6 +655,7 @@ skiafont_text_extents (struct font *font, const unsigned int *code,
   unblock_input ();
 }
 
+
 static int
 skiafont_draw (struct glyph_string *s, int from, int to, int x, int y,
 	       bool with_background)
@@ -614,8 +699,7 @@ skiafont_draw (struct glyph_string *s, int from, int to, int x, int y,
   /* Set foreground color for text.  */
   pwayl_skia_set_paint_color (f, s->xgcv.foreground, false);
 
-  /* Draw glyphs using Skia if we have a Skia font, otherwise fall
-     back to Cairo-style rendering via the raster surface.  */
+  /* Draw glyphs using Skia if we have a Skia font.  */
   if (skiafont_info->skia_font)
     {
       /* Allocate glyph and position arrays.  */
@@ -630,10 +714,12 @@ skiafont_draw (struct glyph_string *s, int from, int to, int x, int y,
 	  glyphs[i] = s->char2b[from + i];
 	  positions[i].x = current_x;
 	  positions[i].y = 0;
-	  current_x += (s->padding_p
-			  ? 1
-			  : skiafont_glyph_extents (s->font,
-						    glyphs[i], NULL));
+	  if (s->padding_p)
+	    current_x += 1;
+	  else if (s->cmp == NULL && s->first_glyph->type == CHAR_GLYPH)
+	    current_x += s->first_glyph[from + i].pixel_width;
+	  else
+	    current_x += skiafont_glyph_extents (s->font, glyphs[i], NULL);
 	}
 
       emacs_skia_point_t origin = { x, y };
