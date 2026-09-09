@@ -28,6 +28,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "systime.h" /* for Time */
 
 struct glyph;
+struct image;
 
 INLINE_HEADER_BEGIN
 
@@ -65,6 +66,7 @@ enum output_method
   output_pgtk,
   output_haiku,
   output_android,
+  output_pwayl,
 };
 
 /* Input queue declarations and hooks.  */
@@ -539,6 +541,7 @@ struct terminal
     struct pgtk_display_info *pgtk;		/* pgtkterm.h */
     struct haiku_display_info *haiku;		/* haikuterm.h */
     struct android_display_info *android;	/* androidterm.h */
+    struct pwayl_display_info *pwayl;		/* pwaylterm.h */
   } display_info;
 
 
@@ -613,7 +616,7 @@ struct terminal
   void (*query_frame_background_color) (struct frame *f, Emacs_Color *bgcolor);
 
 #if defined (HAVE_X_WINDOWS) || defined (HAVE_NTGUI) || defined (HAVE_PGTK) \
-  || defined (HAVE_ANDROID)
+  || defined (HAVE_ANDROID) || defined (HAVE_PWAYL)
   /* On frame F, translate pixel colors to RGB values for the NCOLORS
      colors in COLORS.  Use cached information, if available.  */
 
@@ -850,6 +853,10 @@ struct terminal
   /* Free the pixmap PIXMAP on F.  */
   void (*free_pixmap) (struct frame *f, Emacs_Pixmap pixmap);
 
+  /* Forget terminal-private resources derived from IMG before the
+     generic image data is destroyed.  May be NULL.  */
+  void (*clear_image_resources_hook) (struct frame *f, struct image *img);
+
 #endif
 
   /* Deletion hooks */
@@ -956,6 +963,9 @@ extern struct terminal *terminal_list;
 #elif defined (HAVE_ANDROID)
 #define TERMINAL_FONT_CACHE(t)						\
   (t->type == output_android ? t->display_info.android->name_list_element : Qnil)
+#elif defined (HAVE_PWAYL)
+#define TERMINAL_FONT_CACHE(t)						\
+  (t->type == output_pwayl ? t->display_info.pwayl->name_list_element : Qnil)
 #endif
 
 extern struct terminal *decode_live_terminal (Lisp_Object);
