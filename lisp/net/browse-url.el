@@ -947,6 +947,9 @@ function like this so that it works the same as the various
           ;; which interferes with any X server the user may have
           ;; expressly set.
           nil)
+         ((featurep 'pwayl)
+          ;; The name of a Wayland display is not a value for DISPLAY.
+          nil)
          (t
           (setenv "DISPLAY" dpy)))))
     (if (functionp function)
@@ -1077,9 +1080,10 @@ non-nil, or the same display as Emacs if different from the current
 environment, otherwise just use the current environment."
   (let ((display (or browse-url-browser-display (browse-url-emacs-display))))
     (if display
-	(cons (concat (if (and (eq window-system 'pgtk)
-                               (equal (pgtk-backend-display-class)
-                                      "GdkWaylandDisplay"))
+	(cons (concat (if (or (eq window-system 'pwayl)
+                              (and (eq window-system 'pgtk)
+                                   (equal (pgtk-backend-display-class)
+                                          "GdkWaylandDisplay")))
                           "WAYLAND_DISPLAY="
                         "DISPLAY=")
                       display)

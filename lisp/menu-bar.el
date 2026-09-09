@@ -2821,15 +2821,15 @@ This is meant to be used only for debugging TTY menus.")
 (defun menu-bar-open (&optional frame initial-x)
   "Start key navigation of the menu bar in FRAME.
 
-Optional argument INITIAL-X gives the X coordinate of the
-first TTY menu-bar menu to be dropped down.  Interactively,
-this is the numeric argument to the command.
+Optional argument INITIAL-X gives the X coordinate, in columns,
+of the first menu-bar menu to be dropped down on a TTY or on
+Wayland.  Interactively, this is the numeric argument to the command.
 This function decides which method to use to access the menu
 depending on FRAME's terminal device.  On X displays, it calls
 `x-menu-bar-open'; on Windows, `w32-menu-bar-open'; on Haiku,
-`haiku-menu-bar-open'; otherwise it calls either `popup-menu'
-or `tmm-menubar' depending on whether `tty-menu-open-use-tmm'
-is nil or not.
+`haiku-menu-bar-open'; on Wayland, `popup-menu'; otherwise it calls
+either `popup-menu' or `tmm-menubar' depending on whether
+`tty-menu-open-use-tmm' is nil or not.
 
 If FRAME is nil or not given, use the selected frame."
   (interactive
@@ -2853,7 +2853,13 @@ If FRAME is nil or not given, use the selected frame."
      ((eq type 'w32) (w32-menu-bar-open frame))
      ((eq type 'haiku) (haiku-menu-bar-open frame))
      ((eq type 'pgtk) (pgtk-menu-bar-open frame))
-     ((and (null tty-menu-open-use-tmm)
+     ((and (eq type 'pwayl) frame (not (eq frame (selected-frame))))
+      (with-selected-frame frame
+	(menu-bar-open nil initial-x)))
+     ((and (eq type 'pwayl)
+	   (zerop (or (frame-parameter frame 'menu-bar-lines) 0)))
+      (popup-menu (mouse-menu-bar-map) last-nonmenu-event))
+     ((and (or (eq type 'pwayl) (null tty-menu-open-use-tmm))
 	   (not (zerop (or (frame-parameter frame 'menu-bar-lines) 0))))
       ;; Make sure the menu bar is up to date.  One situation where
       ;; this is important is when this function is invoked by name
@@ -2861,7 +2867,10 @@ If FRAME is nil or not given, use the selected frame."
       ;; menu item that should be removed when we exit the minibuffer.
       (force-mode-line-update)
       (redisplay)
-      (let* ((x (max initial-x tty-menu--initial-menu-x))
+      (let* ((x (if (eq type 'pwayl)
+		    ;; Wayland frames count X in pixels.
+		    (* (max 0 (or initial-x 0)) (frame-char-width frame))
+		  (max initial-x tty-menu--initial-menu-x)))
 	     (menu (menu-bar-menu-at-x-y x 0 frame)))
 	(popup-menu (or
 		     (lookup-key-ignore-too-long

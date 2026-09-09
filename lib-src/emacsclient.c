@@ -632,12 +632,14 @@ decode_options (int argc, char **argv)
       alt_display = "be";
 #endif /* NS_IMPL_COCOA */
 
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK || defined HAVE_PWAYL
       display = egetenv ("WAYLAND_DISPLAY");
+#ifdef HAVE_PGTK
       alt_display = egetenv ("DISPLAY");
-#else /* !HAVE_PGTK */
-      display = egetenv ("DISPLAY");
 #endif /* HAVE_PGTK */
+#else /* !HAVE_PGTK && !HAVE_PWAYL */
+      display = egetenv ("DISPLAY");
+#endif /* HAVE_PGTK || HAVE_PWAYL */
 #else /* HAVE_ANDROID */
       /* Disregard the DISPLAY environment variable under Android.
          Several terminal emulator programs furnish their own X

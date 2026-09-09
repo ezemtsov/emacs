@@ -7307,6 +7307,14 @@ init_display_interactive (void)
     }
 #endif
 
+#ifdef HAVE_PWAYL
+  if (!inhibit_window_system && !will_dump_p ())
+    {
+      Vinitial_window_system = Qpwayl;
+      return;
+    }
+#endif
+
   /* If no window system has been specified, try to use the terminal.  */
   if (! isatty (STDIN_FILENO))
     fatal ("standard input is not a tty");
@@ -7507,6 +7515,7 @@ The value is a symbol:
  `pc' for a direct-write MS-DOS frame.
  `pgtk' for an Emacs frame using pure GTK facilities.
  `haiku' for an Emacs frame running in Haiku.
+ `pwayl' for an Emacs frame running as a native Wayland client.
 
 Use of this variable as a boolean is deprecated.  Instead,
 use `display-graphic-p' or any of the other `display-*-p'
@@ -7523,6 +7532,7 @@ The value is a symbol:
  `pgtk' for an Emacs frame using pure GTK facilities.
  `haiku' for an Emacs frame running in Haiku.
  `android' for an Emacs frame running in Android.
+ `pwayl' for an Emacs frame running as a native Wayland client.
 
 Use of this variable as a boolean is deprecated.  Instead,
 use `display-graphic-p' or any of the other `display-*-p'

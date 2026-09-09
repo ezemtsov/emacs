@@ -47,8 +47,9 @@ extern AppendMenuW_Proc unicode_append_menu;
 static bool
 have_boxes (void)
 {
-#if defined (USE_X_TOOLKIT) || defined (USE_GTK) || defined (HAVE_NTGUI) || defined (HAVE_NS) \
-  || defined (HAVE_HAIKU) || defined (HAVE_ANDROID)
+#if defined (USE_X_TOOLKIT) || defined (USE_GTK) || defined (HAVE_NTGUI) \
+  || defined (HAVE_NS) || defined (HAVE_HAIKU) || defined (HAVE_ANDROID) \
+  || defined (HAVE_PWAYL)
   if (FRAME_WINDOW_P (XFRAME (Vmenu_updating_frame)))
     return 1;
 #endif
@@ -167,7 +168,7 @@ ensure_menu_items (int items)
     }
 }
 
-#if defined HAVE_EXT_MENU_BAR || defined HAVE_ANDROID
+#if defined HAVE_EXT_MENU_BAR || defined HAVE_ANDROID || defined HAVE_PWAYL
 
 /* Begin a submenu.  */
 
@@ -191,7 +192,7 @@ push_submenu_end (void)
   menu_items_submenu_depth--;
 }
 
-#endif /* HAVE_EXT_MENU_BAR || HAVE_ANDROID */
+#endif /* HAVE_EXT_MENU_BAR || HAVE_ANDROID || HAVE_PWAYL */
 
 /* Indicate boundary between left and right.  */
 
@@ -421,7 +422,7 @@ single_menu_item (Lisp_Object key, Lisp_Object item, Lisp_Object dummy, void *sk
 
 #if defined (USE_X_TOOLKIT) || defined (USE_GTK) || defined (HAVE_NS)	\
   || defined (HAVE_NTGUI) || defined (HAVE_HAIKU) || defined (HAVE_PGTK) \
-  || defined (HAVE_ANDROID)
+  || defined (HAVE_ANDROID) || defined (HAVE_PWAYL)
   /* Display a submenu using the toolkit.  */
   if (FRAME_WINDOW_P (XFRAME (Vmenu_updating_frame))
       && ! (NILP (map) || NILP (enabled)))
@@ -1062,8 +1063,9 @@ be used to look up the menu like this:
 where MAP is either the current global map or the current local map,
 since menu-bar items come from both.
 
-This function can return non-nil only on a text-terminal frame
-or on an X frame that doesn't use any GUI toolkit.  Otherwise,
+This function can return non-nil only on a text-terminal frame,
+on an X frame that doesn't use any GUI toolkit, or on a frame of a
+native Wayland client.  Otherwise,
 Emacs does not manage the menu bar and cannot convert coordinates
 into menu items.  */)
   (Lisp_Object x, Lisp_Object y, Lisp_Object frame)

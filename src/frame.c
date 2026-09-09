@@ -290,6 +290,7 @@ Value is:
  `pgtk' for an Emacs frame running on pure GTK.
  `haiku' for an Emacs frame running in Haiku.
  `android' for an Emacs frame running in Android.
+ `pwayl' for an Emacs frame running as a native Wayland client.
 See also `frame-live-p'.  */)
   (Lisp_Object object)
 {
@@ -314,6 +315,8 @@ See also `frame-live-p'.  */)
       return Qhaiku;
     case output_android:
       return Qandroid;
+    case output_pwayl:
+      return Qpwayl;
     default:
       emacs_abort ();
     }
@@ -419,6 +422,7 @@ The value is a symbol:
  `pgtk' for an Emacs frame using pure GTK facilities.
  `haiku' for an Emacs frame running in Haiku.
  `android' for an Emacs frame running in Android.
+ `pwayl' for an Emacs frame running as a native Wayland client.
 
 FRAME defaults to the currently selected frame.
 
@@ -6162,7 +6166,7 @@ gui_set_scroll_bar_height (struct frame *f, Lisp_Object arg, Lisp_Object oldval)
 }
 
 #if (defined HAVE_PGTK || defined HAVE_NTGUI \
-     || defined HAVE_HAIKU || defined HAVE_NS)
+     || defined HAVE_HAIKU || defined HAVE_NS || defined HAVE_PWAYL)
 void
 gui_set_alpha (struct frame *f, Lisp_Object arg, Lisp_Object oldval)
 {
@@ -7239,8 +7243,8 @@ have changed.  */)
 
 #ifdef HAVE_WINDOW_SYSTEM
 
-# if (defined USE_GTK || defined HAVE_PGTK || defined HAVE_NS || defined HAVE_XINERAMA \
-      || defined HAVE_XRANDR)
+# if (defined USE_GTK || defined HAVE_PGTK || defined HAVE_NS \
+      || defined HAVE_XINERAMA || defined HAVE_XRANDR || defined HAVE_PWAYL)
 void
 free_monitors (struct MonitorInfo *monitors, int n_monitors)
 {
@@ -7280,7 +7284,7 @@ make_monitor_attribute_list (struct MonitorInfo *monitors,
 
       attributes = Fcons (Fcons (Qframes, AREF (monitor_frames, i)),
 			  attributes);
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK || defined HAVE_PWAYL
       attributes = Fcons (Fcons (Qscale_factor, make_float (mi->scale_factor)),
 			  attributes);
 #endif
@@ -7379,6 +7383,7 @@ syms_of_frame (void)
   DEFSYM (Qpgtk, "pgtk");
   DEFSYM (Qhaiku, "haiku");
   DEFSYM (Qandroid, "android");
+  DEFSYM (Qpwayl, "pwayl");
   DEFSYM (Qvisible, "visible");
   DEFSYM (Qbuffer_predicate, "buffer-predicate");
   DEFSYM (Qbuffer_list, "buffer-list");
@@ -7402,7 +7407,7 @@ syms_of_frame (void)
 
   DEFSYM (Qworkarea, "workarea");
   DEFSYM (Qmm_size, "mm-size");
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK || defined HAVE_PWAYL
   DEFSYM (Qscale_factor, "scale-factor");
 #endif
   DEFSYM (Qframes, "frames");

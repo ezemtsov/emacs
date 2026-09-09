@@ -572,6 +572,8 @@ AC_ARG_WITH([ns],[AS_HELP_STRING([--with-ns],
 On by default on macOS.])],[],[with_ns=maybe])
 OPTION_DEFAULT_OFF([w32], [use native MS Windows GUI in a Cygwin build])
 OPTION_DEFAULT_OFF([pgtk], [use GTK to support window systems other than X])
+OPTION_DEFAULT_OFF([pwayl],
+  [use the native Wayland window system, drawn with Skia])
 
 OPTION_DEFAULT_ON([gpm],[don't use -lgpm for mouse support on a GNU/Linux console])
 OPTION_DEFAULT_IFAVAILABLE([dbus],[compile with D-Bus support])
@@ -2660,7 +2662,15 @@ if test "${with_pgtk}" = "yes"; then
   window_system=pgtk
 fi
 
-if test "${ANDROID}" != "yes"; then
+if test "${with_pwayl}" = "yes"; then
+  if test "${with_pgtk}" = "yes"; then
+    AC_MSG_ERROR([--with-pwayl and --with-pgtk are mutually exclusive.])
+  fi
+  window_system=pwayl
+  no_x=yes
+fi
+
+if test "${ANDROID}" != "yes" && test "${with_pwayl}" != "yes"; then
   AC_PATH_X
   if test "$no_x" != yes && test "${with_pgtk}" != "yes"; then
     window_system=x11
@@ -3120,6 +3130,7 @@ HAVE_X_WINDOWS=no
 HAVE_X11=no
 USE_X_TOOLKIT=none
 HAVE_PGTK=no
+HAVE_PWAYL=no
 
 case "${window_system}" in
   x11 )
@@ -3165,9 +3176,17 @@ dnl use the toolkit if we have gtk, or X11R5 or newer.
   android )
     term_header=androidterm.h
   ;;
+  pwayl )
+    term_header=pwaylterm.h
+    USE_X_TOOLKIT=none
+    HAVE_PWAYL=yes
+    AC_DEFINE([HAVE_PWAYL], [1],
+      [Define to 1 if you are using the native Wayland window system.])
+  ;;
 esac
 
 AC_SUBST([HAVE_PGTK])
+AC_SUBST([HAVE_PWAYL])
 
 if test "$window_system" = none && test "X$with_x" != "Xno"; then
    AC_CHECK_PROG([HAVE_XSERVER], [X], [true], [false])
@@ -3414,6 +3433,7 @@ HAVE_RSVG=no
 if test "${HAVE_X11}" = "yes" || test "${HAVE_NS}" = "yes" \
    || test "${opsys}" = "mingw32" || test "${HAVE_BE_APP}" = "yes" \
    || test "${window_system}" = "pgtk" \
+   || test "${window_system}" = "pwayl" \
    || test "${REALLY_ANDROID}" = "yes"; then
   if test "${with_rsvg}" != "no"; then
     RSVG_REQUIRED=2.14.0
@@ -3442,6 +3462,7 @@ if test "${with_webp}" != "no"; then
    if test "${HAVE_X11}" = "yes" || test "${opsys}" = "mingw32" \
    || test "${HAVE_W32}" = "yes" || test "${HAVE_NS}" = "yes" \
    || test "${HAVE_BE_APP}" = "yes" || test "${HAVE_PGTK}" = "yes" \
+   || test "${HAVE_PWAYL}" = "yes" \
    || test "${REALLY_ANDROID}" = "yes"; then
       WEBP_REQUIRED=0.6.0
       # Definitions from webp/decode.h are in libwebp, and those from
@@ -4234,7 +4255,8 @@ if test "${with_toolkit_scroll_bars}" != "no"; then
     AC_DEFINE([USE_TOOLKIT_SCROLL_BARS])
     USE_TOOLKIT_SCROLL_BARS=yes
   fi
-elif test "${window_system}" != "x11" && test "${window_system}" != "none"; then
+elif test "${window_system}" != "x11" && test "${window_system}" != "none" \
+     && test "${window_system}" != "pwayl"; then
   AC_MSG_ERROR([Non-toolkit scroll bars are not implemented for your system])
 fi
 
@@ -4355,6 +4377,126 @@ if test "$with_xwidgets" != "no"; then
   AC_DEFINE([HAVE_XWIDGETS], [1], [Define to 1 if you have xwidgets support.])
 fi
 AC_SUBST([XWIDGETS_OBJ])
+
+dnl The native Wayland window system draws with Skia's GL backend on
+dnl an EGL context it reaches through libepoxy.
+HAVE_SKIA=no
+SKIA_CXX_OBJ=
+PWAYL_OBJ=
+PWAYL_PROTOCOL_OBJ=
+if test "$window_system" = "pwayl"; then
+  EMACS_CHECK_MODULES([SKIA], [skia])
+  if test "$HAVE_SKIA" != "yes"; then
+    AC_MSG_ERROR([--with-pwayl requires Skia.])
+  fi
+  AC_DEFINE([USE_SKIA], [1], [Define to 1 if using Skia for drawing.])
+  SKIA_CFLAGS="$SKIA_CFLAGS -DSK_GL=1 -DSK_GANESH=1"
+  SKIA_CXX_OBJ=skia_support.o
+
+  AC_PROG_CXX
+  emacs_save_CXXFLAGS=$CXXFLAGS
+  emacs_save_LIBS=$LIBS
+  CXXFLAGS="$CXXFLAGS $SKIA_CFLAGS"
+  LIBS="$SKIA_LIBS $LIBS"
+  AC_LANG_PUSH([C++])
+
+  dnl Skia is often built without RTTI, and a class derived from one
+  dnl of its classes then links only when compiled without RTTI too.
+  m4_define([emacs_skia_wstream_program],
+    [AC_LANG_PROGRAM([[
+#include "core/SkStream.h"
+class EmacsWStream : public SkWStream
+{
+public:
+  bool write (const void *, size_t) override { return true; }
+  void flush () override {}
+  size_t bytesWritten () const override { return 0; }
+};
+      ]], [[EmacsWStream stream; return stream.bytesWritten ();]])])
+  AC_CACHE_CHECK([whether Skia needs -fno-rtti], [emacs_cv_skia_no_rtti],
+    [AC_LINK_IFELSE([emacs_skia_wstream_program],
+       [emacs_cv_skia_no_rtti=no],
+       [CXXFLAGS="$CXXFLAGS -fno-rtti"
+	AC_LINK_IFELSE([emacs_skia_wstream_program],
+	  [emacs_cv_skia_no_rtti=yes],
+	  [AC_MSG_ERROR([cannot link a class derived from an Skia class.])])
+	CXXFLAGS="$emacs_save_CXXFLAGS $SKIA_CFLAGS"])])
+  if test "$emacs_cv_skia_no_rtti" = "yes"; then
+    SKIA_CXXFLAGS="-fno-rtti"
+    CXXFLAGS="$CXXFLAGS $SKIA_CXXFLAGS"
+  fi
+
+  dnl x-export-frames writes PDF and SVG through Skia when it can.
+  AC_CACHE_CHECK([for Skia PDF support], [emacs_cv_skia_pdf],
+    [AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+#include "docs/SkPDFDocument.h"
+#include "core/SkStream.h"
+       ]], [[SkDynamicMemoryWStream stream;
+	     return !SkPDF::MakeDocument (&stream, SkPDF::Metadata ());]])],
+       [emacs_cv_skia_pdf=yes], [emacs_cv_skia_pdf=no])])
+  if test "$emacs_cv_skia_pdf" = "yes"; then
+    AC_DEFINE([HAVE_SKIA_PDF], [1], [Define to 1 if Skia can write PDF.])
+    AC_CACHE_CHECK([for SkPDF::Metadata::allowNoJpegs],
+      [emacs_cv_skia_pdf_allow_no_jpegs],
+      [AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#include "docs/SkPDFDocument.h"
+	 ]], [[SkPDF::Metadata metadata; metadata.allowNoJpegs = true;]])],
+	 [emacs_cv_skia_pdf_allow_no_jpegs=yes],
+	 [emacs_cv_skia_pdf_allow_no_jpegs=no])])
+    if test "$emacs_cv_skia_pdf_allow_no_jpegs" = "yes"; then
+      AC_DEFINE([HAVE_SKIA_PDF_ALLOW_NO_JPEGS], [1],
+	[Define to 1 if SkPDF::Metadata has allowNoJpegs.])
+    fi
+  fi
+  AC_CACHE_CHECK([for Skia SVG support], [emacs_cv_skia_svg],
+    [AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+#include "svg/SkSVGCanvas.h"
+#include "core/SkCanvas.h"
+#include "core/SkRect.h"
+#include "core/SkStream.h"
+       ]], [[SkDynamicMemoryWStream stream;
+	     return !SkSVGCanvas::Make (SkRect::MakeWH (1, 1), &stream);]])],
+       [emacs_cv_skia_svg=yes], [emacs_cv_skia_svg=no])])
+  if test "$emacs_cv_skia_svg" = "yes"; then
+    AC_DEFINE([HAVE_SKIA_SVG], [1], [Define to 1 if Skia can write SVG.])
+  fi
+
+  AC_LANG_POP([C++])
+  CXXFLAGS=$emacs_save_CXXFLAGS
+  LIBS=$emacs_save_LIBS
+
+  EMACS_CHECK_MODULES([WAYLAND],
+    [wayland-client >= 1.21 wayland-cursor xkbcommon >= 1.10 epoxy
+     gbm >= 21.3 libdrm >= 2.4.109])
+  if test "$HAVE_WAYLAND" != "yes"; then
+    AC_MSG_ERROR([--with-pwayl requires wayland-client,
+wayland-cursor, xkbcommon >= 1.10, libepoxy, gbm and libdrm.])
+  fi
+  AC_CHECK_PROG([WAYLAND_SCANNER], [wayland-scanner], [wayland-scanner])
+  if test -z "$WAYLAND_SCANNER"; then
+    AC_MSG_ERROR([--with-pwayl requires wayland-scanner.])
+  fi
+  if $PKG_CONFIG --atleast-version=1.33 wayland-protocols; then :; else
+    AC_MSG_ERROR([--with-pwayl requires wayland-protocols 1.33 or later.])
+  fi
+  WAYLAND_PROTOCOLS_DIR=`$PKG_CONFIG --variable=pkgdatadir wayland-protocols`
+  PWAYL_OBJ="pwaylterm.o pwaylim.o \
+    pwaylskia.o pwaylfns.o pwaylselect.o pwaylmenu.o"
+  PWAYL_PROTOCOL_OBJ="xdg-shell-protocol.o viewporter-protocol.o \
+    fractional-scale-v1-protocol.o primary-selection-unstable-v1-protocol.o \
+    text-input-unstable-v3-protocol.o xdg-decoration-unstable-v1-protocol.o \
+    xdg-output-unstable-v1-protocol.o \
+    xdg-activation-v1-protocol.o linux-dmabuf-v1-protocol.o"
+fi
+AC_SUBST([HAVE_SKIA])
+AC_SUBST([SKIA_CFLAGS])
+AC_SUBST([SKIA_CXXFLAGS])
+AC_SUBST([SKIA_LIBS])
+AC_SUBST([SKIA_CXX_OBJ])
+AC_SUBST([PWAYL_OBJ])
+AC_SUBST([PWAYL_PROTOCOL_OBJ])
+AC_SUBST([WAYLAND_SCANNER])
+AC_SUBST([WAYLAND_PROTOCOLS_DIR])
 
 if test "$window_system" = "pgtk"; then
   CAIRO_REQUIRED=1.12.0
@@ -4526,7 +4668,7 @@ if test "${HAVE_X11}" = "yes"; then
     fi
   fi
 else # "${HAVE_X11}" != "yes"
-  if test $window_system = pgtk; then
+  if test $window_system = pgtk || test $window_system = pwayl; then
     EMACS_CHECK_MODULES([FONTCONFIG], [fontconfig >= 2.2.0])
     EMACS_CHECK_MODULES([FREETYPE], [freetype2])
     if test "$HAVE_FONTCONFIG" != yes -o "$HAVE_FREETYPE" != yes; then
@@ -4566,6 +4708,7 @@ else
 fi
 if test "${HAVE_X11}" = "yes" && test "${HAVE_FREETYPE}" = "yes" \
         || test "$window_system" = "pgtk" \
+        || test "$window_system" = "pwayl" \
         || test "${HAVE_W32}" = "yes" \
 	|| test "$REALLY_ANDROID" = "yes"; then
   if test "${with_harfbuzz}" != "no"; then
@@ -4769,6 +4912,7 @@ JPEG_CFLAGS=
 if test "${HAVE_X11}" = "yes" || test "${HAVE_W32}" = "yes" \
    || test "${HAVE_NS}" = "yes" || test "${HAVE_BE_APP}" = "yes" \
    || test "$window_system" = "pgtk" \
+   || test "$window_system" = "pwayl" \
    || test "${REALLY_ANDROID}" = "yes"; then
   if test "${with_jpeg}" != "no"; then
     if test "${REALLY_ANDROID}" = "yes"; then
@@ -5190,6 +5334,7 @@ if test "${with_png}" != no; then
   elif test "${HAVE_X11}" = "yes" || test "${HAVE_W32}" = "yes" \
        || test "${HAVE_NS}" = "yes" || test "${HAVE_BE_APP}" = "yes" \
        || test "$window_system" = "pgtk" \
+       || test "$window_system" = "pwayl" \
        || test "${REALLY_ANDROID}" = "yes"; then
     EMACS_CHECK_MODULES([PNG], [libpng >= 1.0.0])
     if test $HAVE_PNG = yes; then
@@ -5269,6 +5414,7 @@ if test "${opsys}" = "mingw32"; then
 elif test "${HAVE_X11}" = "yes" || test "${HAVE_W32}" = "yes" \
      || test "${HAVE_NS}" = "yes" || test "${HAVE_BE_APP}" = "yes" \
      || test "$window_system" = "pgtk" \
+     || test "$window_system" = "pwayl" \
      || test "${REALLY_ANDROID}" = "yes"; then
   if test "${with_tiff}" != "no"; then
     if test "${REALLY_ANDROID}" != "yes"; then
@@ -5316,6 +5462,7 @@ if test "${opsys}" = "mingw32"; then
 elif test "${HAVE_X11}" = "yes" && test "${with_gif}" != "no" \
         || test "${HAVE_W32}" = "yes" || test "${HAVE_NS}" = "yes" \
 	|| test "${HAVE_BE_APP}" = "yes" || test "$window_system" = "pgtk" \
+	|| test "$window_system" = "pwayl" \
 	|| test "${REALLY_ANDROID}" = "yes" \
 	&& test "${with_gif}" != "no"; then
   AC_CHECK_HEADER([gif_lib.h],
@@ -7063,6 +7210,10 @@ if test "${window_system}" = "pgtk"; then
    FONT_OBJ="ftfont.o ftcrfont.o"
 fi
 
+if test "${window_system}" = "pwayl"; then
+   FONT_OBJ="ftfont.o skiafont.o"
+fi
+
 if test "${HAVE_BE_APP}" = "yes" ; then
   if test "${HAVE_CAIRO}" = "yes"; then
     FONT_OBJ="$FONT_OBJ ftfont.o ftcrfont.o"
@@ -7360,7 +7511,8 @@ if test "$window_system" != "none"; then
     [Define if you poll periodically to detect C-g.])
   WINDOW_SYSTEM_OBJ="fontset.o fringe.o image.o"
 
-  if test "$window_system" = "x11" || test "$REALLY_ANDROID" = "yes"; then
+  if test "$window_system" = "x11" || test "$window_system" = "pwayl" \
+     || test "$REALLY_ANDROID" = "yes"; then
     AC_DEFINE([HAVE_TEXT_CONVERSION], [1],
       [Define if the window system has text conversion support.])
     WINDOW_SYSTEM_OBJ="$WINDOW_SYSTEM_OBJ textconv.o"
@@ -7441,10 +7593,10 @@ optsep=
 emacs_config_features=
 for opt in ACL BE_APP CAIRO DBUS FREETYPE GCONF GIF GLIB GMP GNUTLS GPM GSETTINGS \
  HARFBUZZ IMAGEMAGICK JPEG LCMS2 LIBOTF LIBSELINUX LIBSYSTEMD LIBXML2 \
- M17N_FLT MODULES NATIVE_COMP NOTIFY NS OLDXMENU PDUMPER PGTK PNG RSVG SECCOMP \
- SOUND SQLITE3 THREADS TIFF TOOLKIT_SCROLL_BARS TREE_SITTER \
- UNEXEC WEBP X11 XAW3D XDBE XFT XIM XINERAMA XINPUT2 XPM XRANDR XWIDGETS \
- X_TOOLKIT ZLIB; do
+ M17N_FLT MODULES NATIVE_COMP NOTIFY NS OLDXMENU PDUMPER PGTK PNG PWAYL \
+ RSVG SECCOMP SKIA SOUND SQLITE3 THREADS TIFF TOOLKIT_SCROLL_BARS \
+ TREE_SITTER UNEXEC WEBP X11 XAW3D XDBE XFT XIM XINERAMA XINPUT2 XPM XRANDR \
+ XWIDGETS X_TOOLKIT ZLIB; do
 
     case $opt in
       PDUMPER) val=${with_pdumper} ;;
@@ -7503,6 +7655,7 @@ AS_ECHO(["  Does Emacs use -lXaw3d?                                 ${HAVE_XAW3D
   Does Emacs use -lwebp?                                  ${HAVE_WEBP}
   Does Emacs use -lsqlite3?                               ${HAVE_SQLITE3}
   Does Emacs use cairo?                                   ${HAVE_CAIRO}
+  Does Emacs use Skia?                                    ${HAVE_SKIA}
   Does Emacs use -llcms2?                                 ${HAVE_LCMS2}
   Does Emacs use imagemagick?                             ${HAVE_IMAGEMAGICK}
   Does Emacs use native APIs for images?                  ${NATIVE_IMAGE_API}

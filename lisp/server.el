@@ -1461,10 +1461,12 @@ The following commands are accepted by the client:
             ;; file manager), and is passed to emacsclient in an
             ;; environment variable.  Copy the token to the
             ;; `activation-token' frame parameter of the server frame
-            ;; for the pgtk_raise_frame function.  (Bug#80926)
-            (when (and (fboundp #'pgtk-backend-display-class)
-                       (display-graphic-p frame)
-                       (equal "GdkWaylandDisplay" (pgtk-backend-display-class)))
+            ;; for the function which raises the frame.  (Bug#80926)
+            (when (and (display-graphic-p frame)
+                       (or (eq (framep-on-display frame) 'pwayl)
+                           (and (fboundp #'pgtk-backend-display-class)
+                                (equal "GdkWaylandDisplay"
+                                       (pgtk-backend-display-class)))))
 	      (if-let* ((token (getenv-internal "XDG_ACTIVATION_TOKEN"
                                                 (process-get proc 'env))))
 		  (set-frame-parameter frame 'activation-token token)
