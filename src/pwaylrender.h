@@ -254,8 +254,11 @@ pwayl_present_transaction_draw_back_buffer
 extern bool
 pwayl_present_transaction_swap (struct pwayl_present_transaction *tx);
 extern void pwayl_destroy_visible_bell_image (struct frame *f);
-extern bool pwayl_visible_bell_make_current (struct frame *f);
+extern bool pwayl_skia_make_current (struct frame *f);
 extern bool pwayl_draw_visible_bell_image (struct frame *f);
+extern bool pwayl_read_frame_pixels (struct frame *f,
+				     const struct pwayl_damage_rect *rect,
+				     void *pixels, ptrdiff_t stride);
 extern bool pwayl_copy_surface_area (struct frame *f, int src_x, int src_y,
 				  int dst_x, int dst_y,
 				  int width, int height);

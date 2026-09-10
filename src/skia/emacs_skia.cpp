@@ -663,6 +663,19 @@ emacs_skia_surface_make_image_snapshot (emacs_skia_surface_t *surface,
   return make_image (surface->surface->makeImageSnapshot (sk_rect));
 }
 
+bool
+emacs_skia_surface_read_pixels (emacs_skia_surface_t *surface, int x, int y,
+				int width, int height, void *pixels,
+				size_t row_bytes)
+{
+  if (!surface || !surface->surface)
+    return false;
+
+  SkImageInfo info = SkImageInfo::Make (width, height, kBGRA_8888_SkColorType,
+					kPremul_SkAlphaType);
+  return surface->surface->readPixels (info, pixels, row_bytes, x, y);
+}
+
 /* ============================================================
    Canvas
    ============================================================ */

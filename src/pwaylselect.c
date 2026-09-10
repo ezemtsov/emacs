@@ -29,16 +29,20 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
-#include <unistd.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "lisp.h"
 #include "blockinput.h"
 #include "coding.h"
 #include "systime.h"
 #include "termhooks.h"
+#include "window.h"
 #include "pwaylterm.h"
 #include "primary-selection-unstable-v1-client-protocol.h"
+#include "viewporter-client-protocol.h"
 
 /* Text MIME types we offer (when owning) and accept (when pasting), best
    first.  All are encoded/decoded as UTF-8; STRING/TEXT are nominally
@@ -67,7 +71,6 @@ enum
     PWAYL_SELECTION_READ_TIMEOUT_MS = 2000,
     PWAYL_SELECTION_DND_START_TIMEOUT_MS = 2000,
     PWAYL_SELECTION_DND_RELEASE_TIMEOUT_MS = 5000,
-    PWAYL_SELECTION_DND_WATCHDOG_TIMEOUT_MS = 30000,
     PWAYL_SELECTION_WRITE_TIMEOUT_MS = 2000,
     PWAYL_SELECTION_WRITE_CHUNK_SIZE = 4096
   };
@@ -94,6 +97,21 @@ enum pwayl_selection_kind
   PWAYL_SELECTION_DND,
 };
 
+/* A drag icon: a translucent copy of the glyph row a drag started on,
+   in a wl_shm buffer on a surface that wl_data_device.start_drag gives
+   the drag-icon role.  Lives as long as the drag's payload.  */
+
+struct pwayl_dnd_icon
+{
+  struct wl_surface *surface;
+  struct wp_viewport *viewport;
+  struct wl_buffer *buffer;
+  void *map;
+  size_t map_size;
+  /* Top-left corner relative to the pointer hotspot, logical pixels.  */
+  int offset_x, offset_y;
+};
+
 struct pwayl_selection_source_payload
 {
   struct pwayl_display_info *dpyinfo;
@@ -117,14 +135,31 @@ struct pwayl_selection_source_payload
     struct wl_data_source *clipboard;
     struct zwp_primary_selection_source_v1 *primary;
   } source;
-  bool dnd_target_seen;
   bool dnd_drop_performed;
   bool dnd_finished;
   bool dnd_cancelled;
-  bool dnd_action_seen;
+  /* The action negotiated with the drop target, until then the one
+     `pwayl-begin-drag' asked for.  */
   uint32_t dnd_action;
+  struct pwayl_dnd_icon *dnd_icon;
   struct pwayl_selection_source_payload *next;
 };
+
+static void
+pwayl_dnd_icon_destroy (struct pwayl_dnd_icon *icon)
+{
+  if (!icon)
+    return;
+  if (icon->viewport)
+    wp_viewport_destroy (icon->viewport);
+  if (icon->surface)
+    wl_surface_destroy (icon->surface);
+  if (icon->buffer)
+    wl_buffer_destroy (icon->buffer);
+  if (icon->map)
+    munmap (icon->map, icon->map_size);
+  xfree (icon);
+}
 
 static enum pwayl_selection_kind
 pwayl_selection_kind (Lisp_Object selection)
@@ -156,12 +191,11 @@ pwayl_selection_source_payload_create (struct pwayl_display_info *dpyinfo,
   payload->serial = ++serial_counter;
   payload->kind = kind;
   payload->source.clipboard = NULL;
-  payload->dnd_target_seen = false;
   payload->dnd_drop_performed = false;
   payload->dnd_finished = false;
   payload->dnd_cancelled = false;
-  payload->dnd_action_seen = false;
   payload->dnd_action = WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+  payload->dnd_icon = NULL;
   payload->next = dpyinfo->selection_source_payloads;
   dpyinfo->selection_source_payloads = payload;
   return payload;
@@ -194,6 +228,8 @@ pwayl_selection_source_payload_free
     return;
 
   pwayl_selection_source_payload_unlink (payload);
+  pwayl_dnd_icon_destroy (payload->dnd_icon);
+  payload->dnd_icon = NULL;
   payload->selection = Qnil;
   payload->value = Qnil;
   payload->targets = Qnil;
@@ -770,12 +806,14 @@ static void
 pwayl_source_target (void *data, struct wl_data_source *source,
 		     const char *mime)
 {
-  (void) source;
-
   struct pwayl_selection_source_payload *payload = data;
+  struct pwayl_display_info *dpyinfo = payload ? payload->dpyinfo : NULL;
 
-  if (payload && payload->kind == PWAYL_SELECTION_DND)
-    payload->dnd_target_seen = mime != NULL;
+  if (payload && payload->kind == PWAYL_SELECTION_DND
+      && dpyinfo && dpyinfo->dnd_source == source)
+    pwayl_dnd_update_cursor (dpyinfo,
+			     (mime ? payload->dnd_action
+			      : WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE));
 }
 
 /* The compositor asks us to write the selection to FD in format MIME.
@@ -799,7 +837,10 @@ pwayl_source_cancelled (void *data, struct wl_data_source *source)
 
   if (payload && payload->kind == PWAYL_SELECTION_DND)
     {
-      payload->dnd_cancelled = true;
+      /* wlroots compositors also send this after dnd_finished, in the
+	 same batch; a drop the target has finished is not cancelled.  */
+      if (!payload->dnd_finished)
+	payload->dnd_cancelled = true;
       payload->dnd_finished = true;
       if (dpyinfo && dpyinfo->dnd_source == source)
 	dpyinfo->dnd_source = NULL;
@@ -846,14 +887,14 @@ static void
 pwayl_source_action (void *data, struct wl_data_source *source,
 		     uint32_t action)
 {
-  (void) source;
-
   struct pwayl_selection_source_payload *payload = data;
+  struct pwayl_display_info *dpyinfo = payload ? payload->dpyinfo : NULL;
 
   if (payload && payload->kind == PWAYL_SELECTION_DND)
     {
       payload->dnd_action = action;
-      payload->dnd_action_seen = true;
+      if (dpyinfo && dpyinfo->dnd_source == source)
+	pwayl_dnd_update_cursor (dpyinfo, action);
     }
 }
 
@@ -1420,6 +1461,26 @@ pwayl_read_primary_offer_mime (struct pwayl_display_info *dpyinfo,
   return unbind_to (count, result);
 }
 
+/* The value of a drop onto one of our own frames from the drag this
+   Emacs started.  Receiving it through the compositor would deadlock:
+   our own send request arrives on the connection the pipe reader does
+   not dispatch.  */
+
+static Lisp_Object
+pwayl_dnd_self_drop_value (struct pwayl_display_info *dpyinfo,
+			   struct pwayl_offer_info *info)
+{
+  struct pwayl_selection_source_payload *payload
+    = wl_data_source_get_user_data (dpyinfo->dnd_source);
+  const char *mime = pwayl_offer_best_mime (info);
+  Lisp_Object data = pwayl_selection_cached_bytes (payload, mime);
+
+  if (!STRINGP (data))
+    return Qnil;
+  return (pwayl_selection_text_mime_p (mime)
+	  ? Fdecode_coding_string (data, Qutf_8, Qt, Qnil) : data);
+}
+
 void
 pwayl_selection_handle_pending_dnd (struct pwayl_display_info *dpyinfo)
 {
@@ -1438,7 +1499,9 @@ pwayl_selection_handle_pending_dnd (struct pwayl_display_info *dpyinfo)
   finishable = pwayl_dnd_offer_finishable_p (offer);
   /* Read with dnd_offer still set, so a signal (memory_full) here leaves
      OFFER reachable for teardown rather than orphaning it.  */
-  Lisp_Object value = pwayl_read_data_offer (dpyinfo, offer);
+  Lisp_Object value = (dpyinfo->dnd_source
+		       ? pwayl_dnd_self_drop_value (dpyinfo, info)
+		       : pwayl_read_data_offer (dpyinfo, offer));
   Lisp_Object kind = (info && info->best == 0
 		      ? intern_c_string ("uri") : intern_c_string ("text"));
   if (finishable && !NILP (value))
@@ -1463,7 +1526,10 @@ static bool
 pwayl_dnd_symbol_action (Lisp_Object action, uint32_t *pwayl_action)
 {
   if (NILP (action)
-      || EQ (action, intern_c_string ("XdndActionCopy")))
+      || EQ (action, intern_c_string ("XdndActionCopy"))
+      /* Wayland has no link action; a copy is the closest a target
+	 can do.  */
+      || EQ (action, intern_c_string ("XdndActionLink")))
     {
       *pwayl_action = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
       return true;
@@ -1640,34 +1706,270 @@ pwayl_dnd_destroy_payload_ref_unwind (void *data)
   xfree (ref);
 }
 
-static bool
-pwayl_dnd_wait_timed_out_p (bool mouse_grabbed, bool drop_performed,
-			 struct timespec now, struct timespec started_at,
-			 struct timespec *release_deadline)
+/* A file descriptor for SIZE bytes of shared memory, or -1.  */
+
+static int
+pwayl_dnd_icon_fd (size_t size)
 {
-  struct timespec watchdog_deadline
-    = timespec_add (started_at,
-		    make_timespec
-		    (PWAYL_SELECTION_DND_WATCHDOG_TIMEOUT_MS / 1000,
-		     (PWAYL_SELECTION_DND_WATCHDOG_TIMEOUT_MS % 1000)
-		     * 1000000));
+  int fd = -1;
 
-  if (timespec_cmp (watchdog_deadline, now) <= 0)
-    return true;
-
-  if (!mouse_grabbed || drop_performed)
+#ifdef MFD_CLOEXEC
+  fd = memfd_create ("emacs-drag-icon", MFD_CLOEXEC);
+#endif
+  if (fd < 0)
     {
-      if (!timespec_valid_p (*release_deadline))
-	*release_deadline
-	  = timespec_add
-	    (now, make_timespec (PWAYL_SELECTION_DND_RELEASE_TIMEOUT_MS / 1000,
-				 (PWAYL_SELECTION_DND_RELEASE_TIMEOUT_MS
-				  % 1000) * 1000000));
+      static const char suffix[] = "/emacs-drag-icon-XXXXXX";
+      const char *dir = getenv ("XDG_RUNTIME_DIR");
+      char name[256];
 
-      return timespec_cmp (*release_deadline, now) <= 0;
+      if (!dir || strlen (dir) + sizeof suffix > sizeof name)
+	return -1;
+      strcpy (name, dir);
+      strcat (name, suffix);
+      fd = mkostemp (name, O_CLOEXEC);
+      if (fd < 0)
+	return -1;
+      unlink (name);
+    }
+  if (ftruncate (fd, size) != 0)
+    {
+      emacs_close (fd);
+      return -1;
+    }
+  return fd;
+}
+
+/* A drag icon showing F's pixels in the frame rectangle X, Y, WIDTH,
+   HEIGHT, its top-left corner OFFSET_X, OFFSET_Y from the pointer
+   hotspot; NULL if they cannot be read.  */
+
+static struct pwayl_dnd_icon *
+pwayl_dnd_icon_from_rect (struct frame *f, int x, int y, int width, int height,
+			  int offset_x, int offset_y)
+{
+  struct pwayl_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
+  struct pwayl_frame_output *out = FRAME_WL_OUTPUT (f);
+  struct pwayl_damage_rect rect;
+  struct wl_shm_pool *pool = NULL;
+  struct pwayl_dnd_icon *icon;
+  ptrdiff_t stride;
+  size_t size;
+  int fd;
+
+  if (!out
+      || !pwayl_logical_rect_to_device_rect (out, &rect, x, y, width, height))
+    return NULL;
+  stride = (ptrdiff_t) rect.width * 4;
+  size = stride * rect.height;
+  if (size > INT32_MAX)
+    return NULL;
+
+  icon = xzalloc (sizeof *icon);
+  fd = pwayl_dnd_icon_fd (size);
+  if (fd >= 0)
+    {
+      void *map = mmap (NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+
+      if (map != MAP_FAILED)
+	{
+	  icon->map = map;
+	  icon->map_size = size;
+	  pool = wl_shm_create_pool (dpyinfo->shm, fd, (int32_t) size);
+	}
+      emacs_close (fd);
+    }
+  if (pool)
+    {
+      icon->buffer = wl_shm_pool_create_buffer (pool, 0, rect.width,
+						rect.height, (int32_t) stride,
+						WL_SHM_FORMAT_ARGB8888);
+      wl_shm_pool_destroy (pool);
+      icon->surface = wl_compositor_create_surface (dpyinfo->compositor);
+    }
+  if (!icon->buffer || !icon->surface
+      || !pwayl_read_frame_pixels (f, &rect, icon->map, stride))
+    {
+      pwayl_dnd_icon_destroy (icon);
+      return NULL;
     }
 
-  return false;
+  /* Translucent, so the drop target underneath stays readable; the
+     channels are premultiplied and scale together.  */
+  unsigned char *pixels = icon->map;
+  for (size_t i = 0; i < size; i++)
+    pixels[i] = pixels[i] * 3 / 4;
+
+  icon->offset_x = offset_x;
+  icon->offset_y = offset_y;
+  if (dpyinfo->viewporter)
+    {
+      icon->viewport = wp_viewporter_get_viewport (dpyinfo->viewporter,
+						   icon->surface);
+      if (icon->viewport)
+	wp_viewport_set_destination (icon->viewport, width, height);
+    }
+  else
+    {
+      int scale = pwayl_surface_buffer_scale (out);
+
+      if (scale > 1 && rect.width % scale == 0 && rect.height % scale == 0
+	  && (wl_surface_get_version (icon->surface)
+	      >= WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION))
+	wl_surface_set_buffer_scale (icon->surface, scale);
+    }
+  return icon;
+}
+
+/* The glyph row of F under the pointer position PX, PY as a frame
+   rectangle; false if the pointer is not over text.  */
+
+static bool
+pwayl_dnd_row_under_pointer (struct frame *f, int px, int py, int *x, int *y,
+			     int *width, int *height)
+{
+  enum window_part part;
+  Lisp_Object window
+    = window_from_coordinates (f, px, py, &part, false, false, false);
+  struct window *w;
+  struct glyph_row *row, *end;
+  int box_x, box_y, box_width, box_height, wy;
+
+  if (!WINDOWP (window) || part != ON_TEXT)
+    return false;
+  w = XWINDOW (window);
+  if (!w->current_matrix)
+    return false;
+
+  wy = FRAME_TO_WINDOW_PIXEL_Y (w, py);
+  end = MATRIX_BOTTOM_TEXT_ROW (w->current_matrix, w);
+  for (row = MATRIX_FIRST_TEXT_ROW (w->current_matrix); row < end; row++)
+    if (row->enabled_p && row->y <= wy && wy < MATRIX_ROW_BOTTOM_Y (row))
+      break;
+  if (row >= end || row->pixel_width <= 0 || row->height <= 0)
+    return false;
+
+  window_box (w, TEXT_AREA, &box_x, &box_y, &box_width, &box_height);
+  *x = box_x;
+  *y = WINDOW_TO_FRAME_PIXEL_Y (w, row->y);
+  *width = min (row->pixel_width, box_width);
+  *height = row->height;
+  return true;
+}
+
+/* The visible tooltip frame shown on F, or NULL.  */
+
+static struct frame *
+pwayl_dnd_tooltip_frame (struct frame *f)
+{
+  Lisp_Object tail, frame;
+
+  FOR_EACH_FRAME (tail, frame)
+    {
+      struct frame *tip = XFRAME (frame);
+
+      if (FRAME_WAYLAND_P (tip) && FRAME_TOOLTIP_P (tip)
+	  && FRAME_VISIBLE_P (tip) && FRAME_PARENT_FRAME (tip) == f)
+	return tip;
+    }
+  return NULL;
+}
+
+/* A drag icon for a drag from F, positioned so that it appears to lift
+   off in place: the tooltip shown on F if FOLLOW_TOOLTIP, which is
+   then hidden, as X moves it along with the pointer instead; else the
+   glyph row under the pointer.  NULL when there is neither.  */
+
+static struct pwayl_dnd_icon *
+pwayl_dnd_make_icon (struct frame *f, bool follow_tooltip)
+{
+  struct pwayl_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
+  int px = dpyinfo->pointer_x, py = dpyinfo->pointer_y;
+  struct frame *tip;
+  struct pwayl_dnd_icon *icon;
+  int x, y, width, height;
+
+  if (!dpyinfo->shm || !dpyinfo->compositor || dpyinfo->pointer_focus != f)
+    return NULL;
+
+  tip = follow_tooltip ? pwayl_dnd_tooltip_frame (f) : NULL;
+  if (tip)
+    {
+      icon = pwayl_dnd_icon_from_rect (tip, 0, 0, FRAME_PIXEL_WIDTH (tip),
+				       FRAME_PIXEL_HEIGHT (tip),
+				       tip->left_pos - px, tip->top_pos - py);
+      if (icon)
+	{
+	  FRAME_TERMINAL (tip)->frame_visible_invisible_hook (tip, false);
+	  return icon;
+	}
+    }
+
+  if (!pwayl_dnd_row_under_pointer (f, px, py, &x, &y, &width, &height))
+    return NULL;
+  return pwayl_dnd_icon_from_rect (f, x, y, width, height, x - px, y - py);
+}
+
+/* Show ICON's pixels, once start_drag has given its surface the
+   drag-icon role.  */
+
+static void
+pwayl_dnd_icon_commit (struct pwayl_dnd_icon *icon)
+{
+  struct wl_surface *surface = icon->surface;
+
+  if (wl_surface_get_version (surface) >= WL_SURFACE_OFFSET_SINCE_VERSION)
+    {
+      wl_surface_attach (surface, icon->buffer, 0, 0);
+      wl_surface_offset (surface, icon->offset_x, icon->offset_y);
+    }
+  else
+    wl_surface_attach (surface, icon->buffer, icon->offset_x,
+		       icon->offset_y);
+  wl_surface_damage (surface, 0, 0, INT32_MAX, INT32_MAX);
+  wl_surface_commit (surface);
+}
+
+/* The compositor consumes the button release that ends a drag, so
+   clear the grab bit the press set, and put back the cursor of the
+   frame under the pointer, if any.  DATA is the display info,
+   re-resolved through the display list in case `delete-terminal'
+   freed it.  */
+
+static void
+pwayl_dnd_end_unwind (void *data)
+{
+  for (struct pwayl_display_info *dpyinfo = x_display_list; dpyinfo;
+       dpyinfo = dpyinfo->next)
+    if (dpyinfo == data)
+      {
+	struct frame *f = dpyinfo->pointer_focus;
+
+	dpyinfo->grabbed = 0;
+	if (f && FRAME_LIVE_P (f) && FRAME_WL_OUTPUT (f))
+	  FRAME_RIF (f)->define_frame_cursor
+	    (f, FRAME_WL_OUTPUT (f)->current_cursor);
+      }
+}
+
+/* Whether the drag wait should give up: NOW is past the grace period
+   that begins when the drop has been performed (the target may never
+   finish) or when the button is no longer held (the compositor did not
+   take the drag).  *DEADLINE records the end of that period.  */
+
+static bool
+pwayl_dnd_wait_timed_out_p (bool mouse_grabbed, bool drop_performed,
+			    struct timespec now, struct timespec *deadline)
+{
+  if (mouse_grabbed && !drop_performed)
+    return false;
+  if (!timespec_valid_p (*deadline))
+    *deadline
+      = timespec_add (now,
+		      make_timespec (PWAYL_SELECTION_DND_RELEASE_TIMEOUT_MS
+				     / 1000,
+				     (PWAYL_SELECTION_DND_RELEASE_TIMEOUT_MS
+				      % 1000) * 1000000));
+  return timespec_cmp (*deadline, now) <= 0;
 }
 
 /* ==========================================================================
@@ -1970,15 +2272,19 @@ DEFUN ("pwayl-begin-drag", Fwayland_begin_drag, Swayland_begin_drag,
        1, 6, 0,
        doc: /* Begin dragging the local `XdndSelection' from FRAME.
 TARGETS is a list of MIME or legacy DnD target names to offer.  ACTION
-is one of `XdndActionCopy', `XdndActionMove', `XdndActionAsk', or a list
-of action-description conses using those symbols.  Return the action
-selected by the Wayland drop target, or nil if the drag is cancelled.
+is one of `XdndActionCopy', `XdndActionMove', `XdndActionAsk',
+`XdndActionLink', or a list of action-description conses using those
+symbols; Wayland has no link action, so `XdndActionLink' is offered as
+a copy.  Return the action selected by the Wayland drop target, or nil
+if the drag is cancelled.
 
-Unless ALLOW-CURRENT-FRAME is non-nil, drops on this Emacs's own frames
-are refused for the duration of the drag.  RETURN-FRAME and
-FOLLOW-TOOLTIP are accepted for compatibility with `x-begin-drag'; core
-Wayland DnD does not provide direct equivalents for those X-specific
-behaviors.  */)
+Unless ALLOW-CURRENT-FRAME or RETURN-FRAME is non-nil, drops on this
+Emacs's own frames are refused for the duration of the drag.  Wayland
+cannot return the pointer to Emacs before the drag ends, so a non-nil
+RETURN-FRAME lets such a drop through instead, as a `drag-n-drop'
+event.  If FOLLOW-TOOLTIP is non-nil and a tooltip is shown on FRAME,
+it becomes the icon that follows the pointer during the drag; otherwise
+the glyph row under the pointer does.  */)
   (Lisp_Object targets, Lisp_Object action, Lisp_Object frame,
    Lisp_Object return_frame, Lisp_Object allow_current_frame,
    Lisp_Object follow_tooltip)
@@ -1990,15 +2296,11 @@ behaviors.  */)
   struct wl_data_source *source;
   Lisp_Object dnd_selection, dnd_value, converted;
   Lisp_Object target_vector;
-  Lisp_Object result;
-  uint32_t actions, result_action;
+  Lisp_Object result, wait_cell;
+  uint32_t actions;
   uintmax_t payload_serial;
   specpdl_ref count;
-  struct timespec dnd_started_at;
-  struct timespec release_deadline = invalid_timespec ();
-
-  (void) return_frame;
-  (void) follow_tooltip;
+  struct timespec deadline = invalid_timespec ();
 
   if (!FRAME_WAYLAND_P (f) || !FRAME_WL_SURFACE (f))
     error ("Frame must be a visible Wayland frame");
@@ -2065,7 +2367,8 @@ behaviors.  */)
   payload->source.clipboard = source;
   dpyinfo->dnd_source = source;
   /* Only consulted while DND_SOURCE is live (pwayl_dd_enter).  */
-  dpyinfo->dnd_allow_current_frame = !NILP (allow_current_frame);
+  dpyinfo->dnd_allow_current_frame
+    = !NILP (allow_current_frame) || !NILP (return_frame);
   wl_data_source_add_listener (source, &wl_data_source_listener, payload);
   for (int i = 0; i < ASIZE (target_vector); i++)
     wl_data_source_offer
@@ -2073,9 +2376,17 @@ behaviors.  */)
   if (wl_data_source_get_version (source)
       >= WL_DATA_SOURCE_SET_ACTIONS_SINCE_VERSION)
     wl_data_source_set_actions (source, actions);
+  payload->dnd_action = pwayl_dnd_first_action (actions);
+  payload->dnd_icon = pwayl_dnd_make_icon (f, !NILP (follow_tooltip));
+  record_unwind_protect_ptr (pwayl_dnd_end_unwind, dpyinfo);
   wl_data_device_start_drag (dpyinfo->data_device, source,
-			     FRAME_WL_SURFACE (f), NULL,
+			     FRAME_WL_SURFACE (f),
+			     payload->dnd_icon ? payload->dnd_icon->surface
+			     : NULL,
 			     dpyinfo->last_mouse_button_serial);
+  if (payload->dnd_icon)
+    pwayl_dnd_icon_commit (payload->dnd_icon);
+  pwayl_dnd_update_cursor (dpyinfo, payload->dnd_action);
   if (!pwayl_display_info_flush (dpyinfo))
     {
       unblock_input ();
@@ -2083,7 +2394,7 @@ behaviors.  */)
     }
   unblock_input ();
 
-  dnd_started_at = monotonic_coarse_timespec ();
+  wait_cell = Fcons (Qnil, Qnil);
 
   for (;;)
     {
@@ -2104,23 +2415,24 @@ behaviors.  */)
 	}
       if (pwayl_dnd_wait_timed_out_p
 	  (gui_mouse_grabbed (dpyinfo), payload->dnd_drop_performed,
-	   monotonic_coarse_timespec (), dnd_started_at, &release_deadline))
+	   monotonic_coarse_timespec (), &deadline))
 	{
-	  payload->dnd_cancelled = true;
+	  if (!payload->dnd_drop_performed)
+	    payload->dnd_cancelled = true;
 	  break;
 	}
-      /* Wayland source-side DnD completion arrives on the display fd,
-	 which is registered as a keyboard/input descriptor.  Do not wait
-	 with READ_KBD == 0 here; that excludes the fd carrying the
-	 dnd_drop_performed/dnd_finished events this loop is waiting for.  */
-      wait_reading_process_output (0, 20 * 1000 * 1000, 1, false,
-				   Qnil, NULL, 0);
+      /* Waiting for a cell also waits on the connection, whose fd
+	 callback dispatches the drag's events, and is not cut short by
+	 pending input, which there is from the first iteration on (the
+	 compositor's wl_pointer.leave at drag start queues a help-echo
+	 event); timers and process filters run in the second call.  */
+      wait_reading_process_output (0, 20 * 1000 * 1000, 0, false,
+				   wait_cell, NULL, 0);
+      wait_reading_process_output (-1, 0, 0, false, Qnil, NULL, 0);
     }
 
-  result_action = (payload->dnd_action_seen
-		   ? payload->dnd_action : pwayl_dnd_first_action (actions));
   result = (payload->dnd_drop_performed && !payload->dnd_cancelled
-	    ? pwayl_dnd_action_symbol (result_action) : Qnil);
+	    ? pwayl_dnd_action_symbol (payload->dnd_action) : Qnil);
 
   return unbind_to (count, result);
 }

@@ -2716,7 +2716,8 @@ pwayl_init_cursor (struct pwayl_display_info *dpyinfo)
 }
 
 static Emacs_Cursor
-pwayl_make_cursor (struct pwayl_display_info *dpyinfo, const char **names)
+pwayl_make_cursor (struct pwayl_display_info *dpyinfo,
+		   const char *const *names)
 {
   struct pwayl_emacs_cursor *cursor = xzalloc (sizeof *cursor);
 
@@ -2847,7 +2848,10 @@ wl_cursor_image (struct pwayl_display_info *dpyinfo, Emacs_Cursor cursor)
 static int
 pwayl_cursor_scale (struct pwayl_display_info *dpyinfo)
 {
-  struct frame *f = dpyinfo->pointer_focus;
+  /* During a drag no surface has pointer focus; the frame the drag
+     started on is still the pointer's output.  */
+  struct frame *f = (dpyinfo->pointer_focus ? dpyinfo->pointer_focus
+		     : dpyinfo->last_mouse_frame);
   double scale = 1.0;
 
   if (dpyinfo->cursor_surface
@@ -2935,6 +2939,43 @@ pwayl_set_cursor (struct pwayl_display_info *dpyinfo, Emacs_Cursor cursor,
   dpyinfo->applied_cursor = cursor;
   dpyinfo->applied_cursor_serial = serial;
   dpyinfo->applied_cursor_valid = true;
+}
+
+/* Show the cursor for ACTION, the dnd_action negotiated so far by a
+   drag this Emacs started (NONE while no target accepts the data).
+   The client holding the drag grab may set the cursor although no
+   surface has pointer focus; compositors that disagree ignore it.  */
+void
+pwayl_dnd_update_cursor (struct pwayl_display_info *dpyinfo, uint32_t action)
+{
+  static const char *const names[][5] = {
+    { "dnd-copy", "copy", "grabbing" },
+    { "dnd-move", "move", "grabbing" },
+    { "dnd-ask", "help", "grabbing" },
+    { "dnd-no-drop", "no-drop", "not-allowed", "grabbing" },
+  };
+  int i;
+
+  switch (action)
+    {
+    case WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY:
+      i = 0;
+      break;
+    case WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE:
+      i = 1;
+      break;
+    case WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK:
+      i = 2;
+      break;
+    default:
+      i = 3;
+      break;
+    }
+
+  if (!dpyinfo->dnd_cursors[i])
+    dpyinfo->dnd_cursors[i] = pwayl_make_cursor (dpyinfo, names[i]);
+  pwayl_set_cursor (dpyinfo, dpyinfo->dnd_cursors[i],
+		    dpyinfo->pointer_enter_serial);
 }
 
 /* Mouse-movement bookkeeping shared by wl_pointer motion and enter,
@@ -4754,7 +4795,7 @@ pwayl_recover_from_visible_bell (struct atimer *timer)
       SET_FRAME_GARBAGED (f);
       pwayl_note_full_damage (f);
     }
-  else if (pwayl_visible_bell_make_current (f)
+  else if (pwayl_skia_make_current (f)
 	   && pwayl_draw_visible_bell_image (f))
     pwayl_present_visible_bell (f);
   pwayl_destroy_visible_bell_image (f);
@@ -4774,7 +4815,7 @@ pwayl_ring_bell (struct frame *f)
     return;
 
   block_input ();
-  if (!pwayl_visible_bell_make_current (f))
+  if (!pwayl_skia_make_current (f))
     {
       unblock_input ();
       return;
@@ -8777,6 +8818,11 @@ pwayl_destroy_display_globals (struct pwayl_display_info *dpyinfo)
     {
       wl_surface_destroy (dpyinfo->cursor_surface);
       dpyinfo->cursor_surface = NULL;
+    }
+  for (int i = 0; i < ARRAYELTS (dpyinfo->dnd_cursors); i++)
+    {
+      pwayl_free_cursor (dpyinfo->dnd_cursors[i]);
+      dpyinfo->dnd_cursors[i] = NULL;
     }
   if (dpyinfo->cursor_theme)
     {

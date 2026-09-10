@@ -185,6 +185,12 @@ extern "C"
   emacs_skia_image_t *emacs_skia_surface_make_image_snapshot (
     emacs_skia_surface_t *surface, const emacs_skia_irect_t *rect);
 
+  /* Read the WIDTH x HEIGHT pixels of SURFACE at X, Y into PIXELS as
+     premultiplied BGRA rows of ROW_BYTES bytes.  */
+  bool emacs_skia_surface_read_pixels (emacs_skia_surface_t *surface,
+				       int x, int y, int width, int height,
+				       void *pixels, size_t row_bytes);
+
   /* Write callback for PNG/document output.
      Returns number of bytes written, or 0 on error.  */
   typedef size_t (*emacs_skia_write_fn) (void *ctx, const void *data,

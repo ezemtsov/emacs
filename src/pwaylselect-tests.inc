@@ -47,9 +47,8 @@ This is only available in PWAYL_SKIA_TEST_HOOKS builds.  */)
   Lisp_Object fetched, targets, owner, disowned;
   struct pwayl_display_info *dpyinfo = x_display_list;
   struct pwayl_selection_source_payload *local_payload;
-  uint32_t action;
   bool target_seen = false;
-  bool copy_ok, move_ok, list_ok, unsupported_ok, cleanup_ok;
+  bool copy_ok, move_ok, list_ok, link_ok, cleanup_ok;
 
   Fwl_own_selection_internal (selection, value, frame);
   owner = Fwl_selection_owner_p (selection, Qnil);
@@ -74,8 +73,8 @@ This is only available in PWAYL_SKIA_TEST_HOOKS builds.  */)
 			    build_string ("Move")),
 		     Qnil))
 	     == WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
-  unsupported_ok
-    = !pwayl_dnd_symbol_action (intern_c_string ("XdndActionLink"), &action);
+  link_ok = (pwayl_dnd_actions_from_lisp (intern_c_string ("XdndActionLink"))
+	     == WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
 
   Fwl_disown_selection_internal (selection, Qnil, Qnil);
   disowned = Fwl_selection_owner_p (selection, Qnil);
@@ -90,7 +89,7 @@ This is only available in PWAYL_SKIA_TEST_HOOKS builds.  */)
   return (!NILP (owner)
 	  && target_seen
 	  && !NILP (Fequal (fetched, value))
-	  && copy_ok && move_ok && list_ok && unsupported_ok
+	  && copy_ok && move_ok && list_ok && link_ok
 	  && NILP (disowned) && cleanup_ok) ? Qt : Qnil;
 }
 
@@ -102,36 +101,24 @@ This is only available in PWAYL_SKIA_TEST_HOOKS builds.  */)
   (void)
 {
   struct timespec start = make_timespec (10, 0);
-  struct timespec release_deadline = invalid_timespec ();
-  struct timespec watchdog_deadline
-    = timespec_add (start,
-		    make_timespec
-		    (PWAYL_SELECTION_DND_WATCHDOG_TIMEOUT_MS / 1000,
-		     (PWAYL_SELECTION_DND_WATCHDOG_TIMEOUT_MS % 1000)
-		     * 1000000));
-  bool active_ok, release_ok, drop_ok, watchdog_ok;
+  struct timespec deadline = invalid_timespec ();
+  bool active_ok, release_ok, drop_ok;
 
-  active_ok = (!pwayl_dnd_wait_timed_out_p (true, false, start, start,
-					 &release_deadline)
-	       && !timespec_valid_p (release_deadline));
-  watchdog_ok = pwayl_dnd_wait_timed_out_p (true, false, watchdog_deadline,
-					 start, &release_deadline);
+  active_ok = (!pwayl_dnd_wait_timed_out_p (true, false, start, &deadline)
+	       && !timespec_valid_p (deadline));
 
-  release_deadline = invalid_timespec ();
-  release_ok = (!pwayl_dnd_wait_timed_out_p (false, false, start, start,
-					  &release_deadline)
-		&& timespec_valid_p (release_deadline)
-		&& pwayl_dnd_wait_timed_out_p (false, false, release_deadline,
-					    start, &release_deadline));
+  deadline = invalid_timespec ();
+  release_ok = (!pwayl_dnd_wait_timed_out_p (false, false, start, &deadline)
+		&& timespec_valid_p (deadline)
+		&& pwayl_dnd_wait_timed_out_p (false, false, deadline,
+					       &deadline));
 
-  release_deadline = invalid_timespec ();
-  drop_ok = (!pwayl_dnd_wait_timed_out_p (true, true, start, start,
-				       &release_deadline)
-	     && timespec_valid_p (release_deadline)
-	     && pwayl_dnd_wait_timed_out_p (true, true, release_deadline,
-					 start, &release_deadline));
+  deadline = invalid_timespec ();
+  drop_ok = (!pwayl_dnd_wait_timed_out_p (true, true, start, &deadline)
+	     && timespec_valid_p (deadline)
+	     && pwayl_dnd_wait_timed_out_p (true, true, deadline, &deadline));
 
-  return active_ok && watchdog_ok && release_ok && drop_ok ? Qt : Qnil;
+  return active_ok && release_ok && drop_ok ? Qt : Qnil;
 }
 
 DEFUN ("pwayl-selection-test-state", Fwl_selection_test_state,

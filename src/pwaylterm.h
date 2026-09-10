@@ -366,6 +366,9 @@ struct pwayl_display_info
   Emacs_Cursor applied_cursor;
   uint32_t applied_cursor_serial;
   bool applied_cursor_valid;
+  /* Copy, move, ask and no-drop cursors shown during a drag from this
+     Emacs, created on first use (pwayl_dnd_update_cursor).  */
+  Emacs_Cursor dnd_cursors[4];
 };
 
 /* How long a deferred present waits for a wl_surface.frame callback
@@ -668,6 +671,9 @@ extern void pwayl_enqueue_delete_frame (struct frame *f);
 extern void pwayl_enqueue_drag_n_drop (struct frame *f, Time time, int x,
 				       int y, Lisp_Object arg);
 extern void pwayl_initialize_frame_cursors (struct frame *f);
+extern void pwayl_dnd_update_cursor (struct pwayl_display_info *dpyinfo,
+				     uint32_t action);
+extern int pwayl_surface_buffer_scale (struct pwayl_frame_output *out);
 extern void pwayl_clear_frame (struct frame *f);
 extern void pwayl_clear_under_internal_border (struct frame *f);
 extern struct frame *

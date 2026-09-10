@@ -937,7 +937,7 @@ If FRAME is nil, use the selected frame.  */)
       cancel_atimer (out->visible_bell_timer);
       out->visible_bell_timer = NULL;
     }
-  restored = (pwayl_visible_bell_make_current (f)
+  restored = (pwayl_skia_make_current (f)
 	      && pwayl_draw_visible_bell_image (f));
   if (restored)
     pwayl_present_visible_bell (f);

@@ -2041,7 +2041,7 @@ pwayl_destroy_visible_bell_image (struct frame *f)
 }
 
 bool
-pwayl_visible_bell_make_current (struct frame *f)
+pwayl_skia_make_current (struct frame *f)
 {
   struct pwayl_frame_output *out = FRAME_WL_OUTPUT (f);
 
@@ -2318,6 +2318,21 @@ pwayl_copy_surface_area_gl (struct frame *f, int src_x, int src_y,
       pwayl_note_copy_area_path (out, &dst_rect, true, true);
     }
   return ok;
+}
+
+/* Read F's rendered pixels in the device rectangle RECT into PIXELS,
+   premultiplied BGRA rows of STRIDE bytes; false if F's surface cannot
+   be read.  */
+
+bool
+pwayl_read_frame_pixels (struct frame *f, const struct pwayl_damage_rect *rect,
+			 void *pixels, ptrdiff_t stride)
+{
+  if (!pwayl_skia_make_current (f))
+    return false;
+  return emacs_skia_surface_read_pixels (FRAME_SKIA_SURFACE (f), rect->x,
+					 rect->y, rect->width, rect->height,
+					 pixels, stride);
 }
 
 bool

@@ -791,7 +791,7 @@ pwayl_clamp_logical_size (struct pwayl_frame_output *out, int logical)
   return logical;
 }
 
-static int
+int
 pwayl_surface_buffer_scale (struct pwayl_frame_output *out)
 {
   int scale;
