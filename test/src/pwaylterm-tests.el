@@ -153,6 +153,7 @@
                   (display &optional xrm-string must-succeed))
 (declare-function x-display-list "pwaylfns.c" ())
 (declare-function x-display-pixel-width "pwaylfns.c" (&optional terminal))
+(declare-function x-close-connection "pwaylfns.c" (terminal))
 
 
 (defun pwayl-tests--skip-unless (condition reason)
@@ -2233,6 +2234,15 @@ states, and resolves the selected id against its pre-Lisp snapshot."
     (when (daemonp)
       (should-error
        (x-display-pixel-width (frame-terminal terminal-frame))))))
+
+(ert-deftest pwayl-tests/close-connection-refused-with-frames ()
+  "`x-close-connection' refuses a display that still has frames."
+  (let ((frame (pwayl-tests--live-frame)))
+    (should (frame-live-p frame))
+    (should-error (x-close-connection (frame-parameter frame 'display)))
+    ;; A bad display name signals rather than terminating Emacs when
+    ;; MUST-SUCCEED is nil.
+    (should-error (x-open-connection "pwayl-tests-no-such-display"))))
 
 (ert-deftest pwayl-tests/window-system-teardown-and-reconnect ()
   "Deleting the last frame closes the display; the next frame reopens it."

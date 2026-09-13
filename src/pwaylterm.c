@@ -470,7 +470,6 @@ pwayl_enqueue_help_event (Lisp_Object help, struct frame *f,
 
 /* Forward declarations.  */
 static struct terminal *pwayl_create_terminal (struct pwayl_display_info *);
-static void pwayl_delete_terminal (struct terminal *);
 static void pwayl_mark_render_dirty (struct frame *);
 static void pwayl_note_damage (struct frame *, int, int, int, int);
 static void pwayl_sync_cursor_overlay (struct frame *);
@@ -8896,7 +8895,7 @@ pwayl_destroy_display_globals (struct pwayl_display_info *dpyinfo)
     }
 }
 
-static void
+void
 pwayl_delete_terminal (struct terminal *terminal)
 {
   struct pwayl_display_info *dpyinfo = terminal->display_info.wl;
@@ -9111,8 +9110,7 @@ pwayl_term_init (Lisp_Object display_name)
   if (!display)
     {
       unblock_input ();
-      error ("Cannot connect to Wayland display %s",
-	     name ? name : "(default)");
+      return NULL;
     }
 
   baud_rate = 19200;
@@ -9223,6 +9221,21 @@ init_pwaylterm (void)
 #endif
 }
 
+/* Return the display info for the Wayland display named NAME, opening a
+   connection if none is open; NULL if the connection fails.  Shared by
+   check_x_display_info and Fx_open_connection, which differ only in how
+   they report that failure.  */
+
+struct pwayl_display_info *
+pwayl_display_info_for_name (Lisp_Object name)
+{
+  for (struct pwayl_display_info *d = x_display_list; d; d = d->next)
+    if (!NILP (Fstring_equal (XCAR (d->name_list_element), name)))
+      return d;
+
+  return pwayl_term_init (name);
+}
+
 /* Return the display info designated by OBJECT: nil for the selected
    frame's display, a terminal, a display name (connecting to it if it
    is not open), or a frame.  */
@@ -9252,10 +9265,11 @@ check_x_display_info (Lisp_Object object)
 
   if (STRINGP (object))
     {
-      for (struct pwayl_display_info *d = x_display_list; d; d = d->next)
-	if (!NILP (Fstring_equal (XCAR (d->name_list_element), object)))
-	  return d;
-      return pwayl_term_init (object);
+      struct pwayl_display_info *dpyinfo = pwayl_display_info_for_name (object);
+
+      if (!dpyinfo)
+	error ("Cannot connect to Wayland display %s", SSDATA (object));
+      return dpyinfo;
     }
 
   return FRAME_DISPLAY_INFO (decode_window_system_frame (object));

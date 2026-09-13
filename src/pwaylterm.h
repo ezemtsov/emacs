@@ -647,6 +647,8 @@ extern struct pwayl_display_info *x_display_list;
 /* pwaylterm.c */
 extern frame_parm_handler pwayl_frame_parm_handlers[];
 extern struct pwayl_display_info *pwayl_term_init (Lisp_Object display_name);
+extern struct pwayl_display_info *pwayl_display_info_for_name (Lisp_Object);
+extern void pwayl_delete_terminal (struct terminal *);
 extern bool pwayl_present_frame (struct frame *f);
 extern double pwayl_frame_alpha (struct frame *f);
 extern bool pwayl_frame_needs_buffer_alpha (struct frame *f);

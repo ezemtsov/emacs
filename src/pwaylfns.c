@@ -1850,8 +1850,30 @@ DEFUN ("x-open-connection", Fx_open_connection, Sx_open_connection, 1, 3, 0,
        doc: /* SKIP: real doc in xfns.c.  */)
   (Lisp_Object display, Lisp_Object xrm_string, Lisp_Object must_succeed)
 {
+  struct pwayl_display_info *dpyinfo;
+
   CHECK_STRING (display);
-  check_x_display_info (display);
+  dpyinfo = pwayl_display_info_for_name (display);
+  if (!dpyinfo)
+    {
+      if (!NILP (must_succeed))
+	fatal ("Cannot connect to Wayland display %s", SSDATA (display));
+      else
+	error ("Cannot connect to Wayland display %s", SSDATA (display));
+    }
+  return Qnil;
+}
+
+DEFUN ("x-close-connection", Fx_close_connection, Sx_close_connection, 1, 1, 0,
+       doc: /* SKIP: real doc in xfns.c.  */)
+  (Lisp_Object terminal)
+{
+  struct pwayl_display_info *dpyinfo = check_x_display_info (terminal);
+
+  if (dpyinfo->reference_count > 0)
+    error ("Display still has frames on it");
+
+  pwayl_delete_terminal (dpyinfo->terminal);
   return Qnil;
 }
 
@@ -2403,6 +2425,7 @@ syms_of_pwaylfns (void)
 #endif
   defsubr (&Sx_export_frames);
   defsubr (&Sx_open_connection);
+  defsubr (&Sx_close_connection);
   defsubr (&Sx_display_list);
   defsubr (&Sxw_display_color_p);
   defsubr (&Sxw_color_defined_p);
