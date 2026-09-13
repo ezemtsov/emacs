@@ -1850,17 +1850,8 @@ DEFUN ("x-open-connection", Fx_open_connection, Sx_open_connection, 1, 3, 0,
        doc: /* SKIP: real doc in xfns.c.  */)
   (Lisp_Object display, Lisp_Object xrm_string, Lisp_Object must_succeed)
 {
-  struct pwayl_display_info *dpyinfo;
-
   CHECK_STRING (display);
-  dpyinfo = pwayl_term_init (display);
-  if (!dpyinfo)
-    {
-      if (!NILP (must_succeed))
-	fatal ("Cannot connect to Wayland display %s", SSDATA (display));
-      else
-	error ("Cannot connect to Wayland display %s", SSDATA (display));
-    }
+  check_x_display_info (display);
   return Qnil;
 }
 

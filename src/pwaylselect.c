@@ -1976,6 +1976,19 @@ pwayl_dnd_wait_timed_out_p (bool mouse_grabbed, bool drop_performed,
    Emacs-facing primitives (driven by term/pwayl-win.el)
    ========================================================================= */
 
+/* Return the display info for the Wayland frame FRAME, else for the
+   selected frame, else the first connection; NULL if there is none.  */
+static struct pwayl_display_info *
+pwayl_selection_display_info (Lisp_Object frame)
+{
+  if (FRAMEP (frame) && FRAME_LIVE_P (XFRAME (frame))
+      && FRAME_WAYLAND_P (XFRAME (frame)))
+    return FRAME_DISPLAY_INFO (XFRAME (frame));
+  if (FRAME_WAYLAND_P (SELECTED_FRAME ()))
+    return FRAME_DISPLAY_INFO (SELECTED_FRAME ());
+  return x_display_list;
+}
+
 DEFUN ("pwayl-own-selection-internal", Fwl_own_selection_internal,
        Swl_own_selection_internal, 2, 3, 0,
        doc: /* Assert ownership of SELECTION with value VALUE.
@@ -1993,16 +2006,7 @@ this function does nothing and returns nil.  */)
 
   CHECK_SYMBOL (selection);
 
-  /* Resolve the display from FRAME (or the selected frame), not from
-     the head of the display list.  */
-  if (FRAMEP (frame) && FRAME_LIVE_P (XFRAME (frame))
-      && FRAME_WAYLAND_P (XFRAME (frame)))
-    dpyinfo = FRAME_DISPLAY_INFO (XFRAME (frame));
-  else if (FRAME_WAYLAND_P (SELECTED_FRAME ()))
-    dpyinfo = FRAME_DISPLAY_INFO (SELECTED_FRAME ());
-  else
-    dpyinfo = x_display_list;
-
+  dpyinfo = pwayl_selection_display_info (frame);
   kind = pwayl_selection_kind (selection);
   if (!dpyinfo || kind == PWAYL_SELECTION_NONE)
     /* Do not pretend to own selections we cannot represent.  */
@@ -2104,7 +2108,7 @@ accepted for compatibility.  */)
   (Lisp_Object selection, Lisp_Object target_type, Lisp_Object time_stamp,
    Lisp_Object terminal)
 {
-  struct pwayl_display_info *dpyinfo = x_display_list;
+  struct pwayl_display_info *dpyinfo = pwayl_selection_display_info (terminal);
   enum pwayl_selection_kind kind;
 
   CHECK_SYMBOL (selection);
@@ -2188,7 +2192,7 @@ DEFUN ("pwayl-disown-selection-internal", Fwl_disown_selection_internal,
 TIME-OBJECT and TERMINAL are accepted for compatibility.  */)
   (Lisp_Object selection, Lisp_Object time_object, Lisp_Object terminal)
 {
-  struct pwayl_display_info *dpyinfo = x_display_list;
+  struct pwayl_display_info *dpyinfo = pwayl_selection_display_info (terminal);
   enum pwayl_selection_kind kind;
 
   CHECK_SYMBOL (selection);
@@ -2226,7 +2230,7 @@ DEFUN ("pwayl-selection-owner-p", Fwl_selection_owner_p, Swl_selection_owner_p,
        doc: /* Whether this Emacs owns SELECTION.  */)
   (Lisp_Object selection, Lisp_Object terminal)
 {
-  struct pwayl_display_info *dpyinfo = x_display_list;
+  struct pwayl_display_info *dpyinfo = pwayl_selection_display_info (terminal);
 
   if (NILP (selection))
     selection = intern_c_string ("PRIMARY");
@@ -2249,7 +2253,7 @@ DEFUN ("pwayl-selection-exists-p", Fwl_selection_exists_p,
        doc: /* Whether there is an owner for SELECTION.  */)
   (Lisp_Object selection, Lisp_Object terminal)
 {
-  struct pwayl_display_info *dpyinfo = x_display_list;
+  struct pwayl_display_info *dpyinfo = pwayl_selection_display_info (terminal);
 
   if (NILP (selection))
     selection = intern_c_string ("PRIMARY");

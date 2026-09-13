@@ -343,6 +343,26 @@ pwayl_evq_flush (struct input_event *hold_quit)
   return n;
 }
 
+/* Drop queued events for frames that have been deleted.  */
+static void
+pwayl_evq_discard_dead_frames (void)
+{
+  int kept = 0;
+
+  for (int i = 0; i < pwayl_event_q.nr; i++)
+    {
+      union buffered_input_event *ev = pwayl_evq_at (i);
+      Lisp_Object obj = ev->ie.frame_or_window;
+
+      if (WINDOWP (obj))
+	obj = WINDOW_FRAME (XWINDOW (obj));
+      if (FRAMEP (obj) && !FRAME_LIVE_P (XFRAME (obj)))
+	continue;
+      *pwayl_evq_at (kept++) = *ev;
+    }
+  pwayl_event_q.nr = kept;
+}
+
 void
 pwayl_enqueue_delete_frame (struct frame *f)
 {
@@ -8880,11 +8900,22 @@ static void
 pwayl_delete_terminal (struct terminal *terminal)
 {
   struct pwayl_display_info *dpyinfo = terminal->display_info.wl;
+  Lisp_Object tail, frame;
 
-  if (!dpyinfo)
+  /* delete_terminal below clears the name; nothing to do if it ran.  */
+  if (!terminal->name)
     return;
 
   block_input ();
+
+  /* Delete the frames while the connection is still up, so their
+     surfaces are released cleanly.  */
+  FOR_EACH_FRAME (tail, frame)
+    if (FRAME_LIVE_P (XFRAME (frame))
+	&& XFRAME (frame)->terminal == terminal)
+      delete_frame (frame, Qnoelisp);
+  pwayl_evq_discard_dead_frames ();
+
   if (dpyinfo->display)
     {
       image_destroy_all_bitmaps (dpyinfo);
@@ -8932,8 +8963,9 @@ pwayl_delete_terminal (struct terminal *terminal)
       dpyinfo->xkb_context = NULL;
     }
 
-  /* Unlink from x_display_list and free the display info; the terminal
-     is freed by delete_terminal proper.  */
+  delete_terminal (terminal);
+
+  /* Unlink from x_display_list and free the display info.  */
   if (x_display_list == dpyinfo)
     x_display_list = dpyinfo->next;
   else
@@ -9150,8 +9182,6 @@ pwayl_term_init (Lisp_Object display_name)
       error ("Failed to create an xkbcommon context");
     }
 
-  gui_init_fringe (&pwayl_redisplay_interface);
-
   terminal = pwayl_create_terminal (dpyinfo);
 
   /* Keyboard.  */
@@ -9193,17 +9223,42 @@ init_pwaylterm (void)
 #endif
 }
 
+/* Return the display info designated by OBJECT: nil for the selected
+   frame's display, a terminal, a display name (connecting to it if it
+   is not open), or a frame.  */
+
 struct pwayl_display_info *
 check_x_display_info (Lisp_Object object)
 {
   if (NILP (object))
     {
+      struct frame *sf = XFRAME (selected_frame);
+
+      if (FRAME_WAYLAND_P (sf) && FRAME_LIVE_P (sf))
+	return FRAME_DISPLAY_INFO (sf);
       if (x_display_list)
 	return x_display_list;
       error ("No Wayland display connection");
     }
-  /* M0: a single connection.  */
-  return x_display_list;
+
+  if (TERMINALP (object))
+    {
+      struct terminal *t = decode_live_terminal (object);
+
+      if (t->type != output_pwayl)
+	error ("Terminal %d is not a Wayland display", t->id);
+      return t->display_info.wl;
+    }
+
+  if (STRINGP (object))
+    {
+      for (struct pwayl_display_info *d = x_display_list; d; d = d->next)
+	if (!NILP (Fstring_equal (XCAR (d->name_list_element), object)))
+	  return d;
+      return pwayl_term_init (object);
+    }
+
+  return FRAME_DISPLAY_INFO (decode_window_system_frame (object));
 }
 
 /* Return the name of the keysym KEYSYM (xkb keysym value).  */

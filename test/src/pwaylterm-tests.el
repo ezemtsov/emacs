@@ -149,6 +149,10 @@
                   (string point mark))
 (declare-function pwayl-text-input-test-state "pwaylterm.c" (&optional frame))
 (declare-function x-export-frames "pwaylfns.c" (&optional frames type))
+(declare-function x-open-connection "pwaylfns.c"
+                  (display &optional xrm-string must-succeed))
+(declare-function x-display-list "pwaylfns.c" ())
+(declare-function x-display-pixel-width "pwaylfns.c" (&optional terminal))
 
 
 (defun pwayl-tests--skip-unless (condition reason)
@@ -2212,6 +2216,40 @@ states, and resolves the selected id against its pre-Lisp snapshot."
       (should (pwayl-skia-test-recover-visible-bell frame))
       (pwayl-tests--pump-frame frame)
       (should-not (pwayl-skia-test-visible-bell-active-p frame)))))
+
+(ert-deftest pwayl-tests/display-info-lookup ()
+  "A frame, its terminal, its display name and nil name the same display."
+  (let* ((frame (pwayl-tests--live-frame))
+         (name (frame-parameter frame 'display))
+         (terminal (frame-terminal frame))
+         (displays (x-display-list)))
+    (x-open-connection name)
+    (should (equal (x-display-list) displays))
+    (should (= (x-display-pixel-width frame)
+               (x-display-pixel-width terminal)
+               (x-display-pixel-width name)
+               (with-selected-frame frame (x-display-pixel-width))))
+    (should-error (x-display-pixel-width "pwayl-tests-no-such-display"))
+    (when (daemonp)
+      (should-error
+       (x-display-pixel-width (frame-terminal terminal-frame))))))
+
+(ert-deftest pwayl-tests/window-system-teardown-and-reconnect ()
+  "Deleting the last frame closes the display; the next frame reopens it."
+  (pwayl-tests--skip-unless
+   (daemonp) "Only a daemon survives losing its last Wayland frame")
+  (let* ((frame (pwayl-tests--live-frame))
+         (name (frame-parameter frame 'display)))
+    (delete-terminal (frame-terminal frame) t)
+    (should-not (member name (x-display-list)))
+    ;; Poll input with no Wayland terminal left.
+    (sit-for 0.1)
+    (let ((new (make-frame-on-display name)))
+      ;; Leave a live frame selected for whatever runs next.
+      (select-frame new)
+      (should (member name (x-display-list)))
+      (pwayl-tests--pump-frame new)
+      (should (pwayl-skia-gl-enabled-p new)))))
 
 
 (provide 'pwaylterm-tests)
