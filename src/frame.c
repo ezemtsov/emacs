@@ -4154,6 +4154,7 @@ static const struct frame_parm_table frame_parms[] =
   {"borders-respect-alpha-background",
 				SYMBOL_INDEX (Qborders_respect_alpha_background)},
   {"use-frame-synchronization",	SYMBOL_INDEX (Quse_frame_synchronization)},
+  {"blur-background",		SYMBOL_INDEX (Qblur_background)},
 #ifdef HAVE_X_WINDOWS
   {"shaded",			SYMBOL_INDEX (Qshaded)},
 #endif
@@ -4231,6 +4232,7 @@ enum x_frame_parameter
   ALPHA_BACKGROUND,
   BORDERS_RESPECT_ALPHA_BACKGROUND,
   USE_FRAME_SYNCHRONIZATION,
+  BLUR_BACKGROUND,
 #ifdef HAVE_X_WINDOWS
   SHADED,
 #endif
@@ -7433,6 +7435,7 @@ syms_of_frame (void)
   DEFSYM (Qalpha, "alpha");
   DEFSYM (Qalpha_background, "alpha-background");
   DEFSYM (Qborders_respect_alpha_background, "borders-respect-alpha-background");
+  DEFSYM (Qblur_background, "blur-background");
   DEFSYM (Qauto_lower, "auto-lower");
   DEFSYM (Qauto_raise, "auto-raise");
   DEFSYM (Qborder_color, "border-color");

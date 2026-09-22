@@ -10263,6 +10263,7 @@ frame_parm_handler x_frame_parm_handlers[] =
   x_set_alpha_background,
   gui_set_borders_respect_alpha_background,
   x_set_use_frame_synchronization,
+  NULL, /* blur_background */
   x_set_shaded,
   NULL,
   NULL,

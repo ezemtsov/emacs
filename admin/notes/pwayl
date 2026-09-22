@@ -135,8 +135,9 @@ cursor themes), wl_seat, wl_output, xdg_wm_base, wp_viewporter,
 wp_fractional_scale_manager_v1, wl_data_device_manager,
 zwp_primary_selection_device_manager_v1, zwp_text_input_manager_v3,
 zxdg_decoration_manager_v1, zxdg_output_manager_v1,
-xdg_activation_v1.  Protocol C sources are generated at build time
-by wayland-scanner from wayland-protocols (see src/Makefile.in); nothing
+xdg_activation_v1, ext_background_effect_manager_v1.  Protocol C
+sources are generated at build time by
+wayland-scanner from wayland-protocols (see src/Makefile.in); nothing
 generated is checked in.
 
 * Event loop
