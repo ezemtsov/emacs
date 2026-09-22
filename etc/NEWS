@@ -29,7 +29,7 @@ applies, and please also update docstrings as needed.
 The new configure option '--with-pwayl' builds Emacs for Wayland
 compositors without GTK or any other toolkit.  It draws with Skia
 over EGL and needs Skia, libepoxy, wayland-client, wayland-cursor,
-xkbcommon, gbm, libdrm and wayland-protocols 1.33 or later.  At run
+xkbcommon, gbm, libdrm and wayland-protocols 1.45 or later.  At run
 time it needs a DRM device and a compositor that supports the
 linux-dmabuf protocol, version 4 or later.  The 'window-system' of
 its frames is 'pwayl'.
@@ -779,6 +779,13 @@ older '(HIGH LOW USEC PSEC)' form.
 
 
 * Lisp Changes in Emacs 32.1
+
++++
+** New frame parameter 'blur-background'.
+A non-nil value asks the compositor to blur what lies behind a
+translucent frame (see the 'alpha' and 'alpha-background' frame
+parameters).  Only the native Wayland port supports it, on
+compositors that implement the ext-background-effect-v1 protocol.
 
 ---
 ** The regexp engine now matches in linear time.

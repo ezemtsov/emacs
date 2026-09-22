@@ -4476,8 +4476,8 @@ wayland-cursor, xkbcommon >= 1.10, libepoxy, gbm and libdrm.])
   if test -z "$WAYLAND_SCANNER"; then
     AC_MSG_ERROR([--with-pwayl requires wayland-scanner.])
   fi
-  if $PKG_CONFIG --atleast-version=1.33 wayland-protocols; then :; else
-    AC_MSG_ERROR([--with-pwayl requires wayland-protocols 1.33 or later.])
+  if $PKG_CONFIG --atleast-version=1.45 wayland-protocols; then :; else
+    AC_MSG_ERROR([--with-pwayl requires wayland-protocols 1.45 or later.])
   fi
   WAYLAND_PROTOCOLS_DIR=`$PKG_CONFIG --variable=pkgdatadir wayland-protocols`
   PWAYL_OBJ="pwaylterm.o pwaylim.o \
@@ -4486,7 +4486,8 @@ wayland-cursor, xkbcommon >= 1.10, libepoxy, gbm and libdrm.])
     fractional-scale-v1-protocol.o primary-selection-unstable-v1-protocol.o \
     text-input-unstable-v3-protocol.o xdg-decoration-unstable-v1-protocol.o \
     xdg-output-unstable-v1-protocol.o \
-    xdg-activation-v1-protocol.o linux-dmabuf-v1-protocol.o"
+    xdg-activation-v1-protocol.o ext-background-effect-v1-protocol.o \
+    linux-dmabuf-v1-protocol.o"
 fi
 AC_SUBST([HAVE_SKIA])
 AC_SUBST([SKIA_CFLAGS])

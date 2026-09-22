@@ -251,7 +251,7 @@ pwayl_update_frame_buffer_alpha (struct frame *f)
   out->skia.canvas = skia_surface_get_canvas (new_surface);
   skia_gl_context_reset (dpyinfo->skia.gl_context);
   pwayl_invalidate_presented_state (out);
-  pwayl_update_opaque_region (out);
+  pwayl_update_surface_regions (out);
 
   if (old_surface)
     skia_surface_destroy (old_surface);
@@ -1580,7 +1580,7 @@ pwayl_render_create_frame_target (struct frame *f, int width, int height)
     return false;
 
   out->render_has_alpha = pwayl_frame_needs_buffer_alpha_p (f);
-  pwayl_update_opaque_region (out);
+  pwayl_update_surface_regions (out);
   if (!pwayl_make_display_context_current (dpyinfo))
     return false;
   pwayl_mark_skia_gl_state_dirty (out);

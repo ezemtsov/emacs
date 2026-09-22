@@ -2714,6 +2714,17 @@ opaque.
 @cindex transparency, frame
 When non-@code{nil}, internal borders and window dividers are
 transparent according to @code{alpha-background}.
+
+@vindex blur-background@r{, a frame parameter}
+@item blur-background
+@cindex blur, frame background
+When non-@code{nil}, the window system blurs whatever is on the screen
+behind the frame wherever the frame is translucent (see the
+@code{alpha} and @code{alpha-background} parameters above), instead of
+showing it sharply through the frame.  Only the Wayland
+(@code{pwayl}) port supports this, and only on compositors that
+implement the @samp{ext-background-effect-v1} protocol; elsewhere the
+parameter has no effect.
 @end table
 
 The following frame parameters are semi-obsolete in that they are

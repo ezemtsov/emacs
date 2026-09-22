@@ -61,6 +61,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
+#include "ext-background-effect-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
 
 /* All Wayland connections.  */
@@ -834,7 +835,7 @@ pwayl_set_frame_alpha (struct frame *f)
   out->applied_alpha_background = f->alpha_background;
 
   pwayl_invalidate_presented_state (out);
-  pwayl_update_opaque_region (out);
+  pwayl_update_surface_regions (out);
   if (FRAME_VISIBLE_P (f))
     SET_FRAME_GARBAGED (f);
 }
@@ -1223,6 +1224,7 @@ pwayl_present_transaction_finish (struct pwayl_present_transaction *tx)
     }
 
   out->surface_mapped = true;
+  out->surface_regions_dirty = false;
   /* Full damage was just sent.  */
   out->present_needs_full_damage = false;
   pwayl_display_info_flush (out->display_info);
@@ -1364,6 +1366,7 @@ pwayl_try_present_frame (struct frame *f)
 {
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
   struct pwayl_damage_region damage;
+  bool flipping_blocked;
 
   /* A present is a display update; honor inhibit-redisplay.  */
   if (!NILP (Vinhibit_redisplay))
@@ -1384,12 +1387,25 @@ pwayl_try_present_frame (struct frame *f)
 	pwayl_destroy_frame_callback (out);
     }
 
-  if ((buffer_flipping_blocked_p () || out->frame_callback)
-      && pwayl_frame_damage_pending_p (out))
+  flipping_blocked = buffer_flipping_blocked_p ();
+  if (((flipping_blocked || out->frame_callback)
+       && pwayl_frame_damage_pending_p (out))
+      || (flipping_blocked && out->surface_regions_dirty))
     return false;
 
   if (!pwayl_current_frame_damage (f, &damage))
-    return true;
+    {
+      /* Region-only commits need neither a new buffer nor a frame callback.
+	 Resizes and alpha changes wait for their pixels to be redrawn.  */
+      if (out->surface_regions_dirty && out->surface_mapped
+	  && FRAME_VISIBLE_P (f) && !FRAME_GARBAGED_P (f))
+	{
+	  wl_surface_commit (out->surface);
+	  out->surface_regions_dirty = false;
+	  pwayl_display_info_flush (out->display_info);
+	}
+      return true;
+    }
 
   return pwayl_present_frame (f);
 }
@@ -3714,6 +3730,11 @@ pwayl_registry_global (void *data, struct wl_registry *registry, uint32_t name,
   else if (!strcmp (interface, xdg_activation_v1_interface.name))
     dpyinfo->activation
       = wl_registry_bind (registry, name, &xdg_activation_v1_interface, 1);
+  else if (!strcmp (interface,
+		    ext_background_effect_manager_v1_interface.name))
+    dpyinfo->background_effect_manager
+      = wl_registry_bind (registry, name,
+			  &ext_background_effect_manager_v1_interface, 1);
   else if (!strcmp (interface, zwp_linux_dmabuf_v1_interface.name)
 	   && version >= 4)
     {
@@ -4643,12 +4664,19 @@ pwayl_teardown_surface (struct frame *f)
 
   pwayl_render_destroy_frame_target (f);
   out->applied_alpha_valid = false;
+  out->opaque_region_set = out->blur_region_set = false;
+  out->surface_regions_dirty = false;
   if (out->subsurface)
     {
       wl_subsurface_destroy (out->subsurface);
       out->subsurface = NULL;
     }
   pwayl_destroy_xdg_role (out);
+  if (out->background_effect)
+    {
+      ext_background_effect_surface_v1_destroy (out->background_effect);
+      out->background_effect = NULL;
+    }
   if (out->fractional_scale)
     {
       wp_fractional_scale_v1_destroy (out->fractional_scale);
@@ -7508,6 +7536,9 @@ pwayl_destroy_display_globals (struct pwayl_display_info *dpyinfo)
     zwp_text_input_manager_v3_destroy (dpyinfo->text_input_manager);
   if (dpyinfo->decoration_manager)
     zxdg_decoration_manager_v1_destroy (dpyinfo->decoration_manager);
+  if (dpyinfo->background_effect_manager)
+    ext_background_effect_manager_v1_destroy
+      (dpyinfo->background_effect_manager);
   if (dpyinfo->subcompositor)
     wl_subcompositor_destroy (dpyinfo->subcompositor);
   while (dpyinfo->monitors)

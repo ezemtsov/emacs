@@ -48,6 +48,8 @@ struct zxdg_toplevel_decoration_v1;
 struct zxdg_output_manager_v1;
 struct zxdg_output_v1;
 struct xdg_activation_v1;
+struct ext_background_effect_manager_v1;
+struct ext_background_effect_surface_v1;
 struct xkb_compose_table;
 struct xkb_compose_state;
 struct pwayl_activation_token_record;
@@ -138,6 +140,7 @@ struct pwayl_display_info
   struct wp_viewporter *viewporter;
   struct wp_fractional_scale_manager_v1 *fractional_scale_manager;
   struct zxdg_decoration_manager_v1 *decoration_manager;
+  struct ext_background_effect_manager_v1 *background_effect_manager;
   struct zxdg_output_manager_v1 *xdg_output_manager;
   struct xdg_activation_v1 *activation;
   struct zwp_linux_dmabuf_v1 *linux_dmabuf;
@@ -436,6 +439,9 @@ struct pwayl_frame_output
   struct xdg_toplevel *xdg_toplevel;
   struct xdg_popup *xdg_popup;
   struct zxdg_toplevel_decoration_v1 *toplevel_decoration;
+  struct ext_background_effect_surface_v1 *background_effect;
+  /* Cached pending regions; both default to empty on a new wl_surface.  */
+  bool opaque_region_set, blur_region_set, surface_regions_dirty;
   enum pwayl_surface_role surface_role;
 
   /* requested_* is the size of a child frame or popup, or the last
@@ -693,7 +699,7 @@ extern frame_parm_handler pwayl_frame_parm_handlers[];
 extern bool pwayl_make_surface (struct frame *f, int width, int height);
 extern bool pwayl_create_xdg_popup (struct frame *f, int width, int height);
 extern bool pwayl_create_xdg_toplevel (struct frame *f);
-extern void pwayl_update_opaque_region (struct pwayl_frame_output *out);
+extern void pwayl_update_surface_regions (struct pwayl_frame_output *out);
 extern int pwayl_surface_buffer_scale (struct pwayl_frame_output *out);
 extern void pwayl_default_font_parameter (struct frame *f, Lisp_Object parms);
 extern void pwayl_implicitly_set_name (struct frame *f, Lisp_Object arg,
