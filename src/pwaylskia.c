@@ -400,7 +400,7 @@ pwayl_update_frame_buffer_alpha (struct frame *f)
   out->skia.canvas = skia_surface_get_canvas (new_surface);
   skia_gl_context_reset (out->display_info->skia.gl_context);
   pwayl_invalidate_presented_state (out);
-  pwayl_update_opaque_region (out, out->render_width, out->render_height);
+  pwayl_update_surface_regions (out);
 
   if (old_surface)
     skia_surface_destroy (old_surface);
@@ -1372,7 +1372,6 @@ pwayl_recreate_egl_surface_for_render_target (struct pwayl_frame_output *out)
   if (old_window)
     wl_egl_window_destroy (old_window);
 
-  pwayl_update_opaque_region (out, out->render_width, out->render_height);
   pwayl_invalidate_presented_state (out);
   pwayl_mark_skia_gl_state_dirty (out);
   return true;
@@ -1960,7 +1959,6 @@ pwayl_resize_surface (struct frame *f, int width, int height)
      failure below rolls the render target back to the old size.  */
   out->skia.egl_size_valid = false;
   out->render_has_alpha = new_has_alpha;
-  pwayl_update_opaque_region (out, width, height);
 
   if (reuse)
     {
@@ -1997,8 +1995,6 @@ pwayl_resize_surface (struct frame *f, int width, int height)
 	  out->skia.render_tex_width = old_tex_width;
 	  out->skia.render_tex_height = old_tex_height;
 	  out->render_has_alpha = old_has_alpha;
-	pwayl_update_opaque_region (out, out->render_width,
-				    out->render_height);
 	  return false;
 	}
     }
@@ -2020,7 +2016,6 @@ pwayl_resize_surface (struct frame *f, int width, int height)
       out->skia.surface = old_surface;
       out->skia.canvas = old_surface
 	? skia_surface_get_canvas (old_surface) : NULL;
-      pwayl_update_opaque_region (out, out->render_width, out->render_height);
       return false;
     }
   out->skia.surface = new_surface;
@@ -2070,7 +2065,7 @@ pwayl_render_create_frame_target (struct frame *f, int width, int height)
     return false;
 
   out->render_has_alpha = pwayl_frame_needs_buffer_alpha (f);
-  pwayl_update_opaque_region (out, width, height);
+  pwayl_update_surface_regions (out);
   out->skia.egl_surface
     = eglCreateWindowSurface (dpyinfo->skia.egl_dpy,
 			      dpyinfo->skia.egl_config,
