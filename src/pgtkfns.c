@@ -1026,6 +1026,7 @@ frame_parm_handler pgtk_frame_parm_handlers[] =
     NULL,
     NULL,
     NULL,
+    NULL,
   };
 
 

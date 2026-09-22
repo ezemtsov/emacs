@@ -4484,7 +4484,7 @@ wayland-cursor, xkbcommon and libepoxy.])
     fractional-scale-v1-protocol.o primary-selection-unstable-v1-protocol.o \
     text-input-unstable-v3-protocol.o xdg-decoration-unstable-v1-protocol.o \
     xdg-output-unstable-v1-protocol.o \
-    xdg-activation-v1-protocol.o"
+    xdg-activation-v1-protocol.o ext-background-effect-v1-protocol.o"
 fi
 AC_SUBST([HAVE_SKIA])
 AC_SUBST([SKIA_CFLAGS])

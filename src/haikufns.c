@@ -3212,6 +3212,7 @@ frame_parm_handler haiku_frame_parm_handlers[] =
     NULL,
     NULL,
     NULL,
+    NULL,
   };
 
 void
