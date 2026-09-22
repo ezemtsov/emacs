@@ -93,6 +93,13 @@ introduce security risks in case you're scraping a file you do not trust.
 
 * Lisp Changes in Emacs 31.2
 
++++
+** New frame parameter 'blur-background'.
+A non-nil value asks the compositor to blur what lies behind a
+translucent frame (see the 'alpha' and 'alpha-background' frame
+parameters).  Only the native Wayland port supports it, on
+compositors that implement the ext-background-effect-v1 protocol.
+
 
 * Changes in Emacs 31.2 on Non-Free Operating Systems
 

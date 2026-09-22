@@ -70,10 +70,10 @@ handles the corresponding kind of display.")
 ;; values as well.
 (defconst frame--special-parameters
   '("alpha" "alpha-background" "auto-hide-function" "auto-lower"
-    "auto-raise" "background-color" "background-mode" "border-color"
-    "border-width" "bottom-divider-width" "bottom-visible" "buffer-list"
-    "buffer-predicate" "child-frame-border-width" "cursor-color"
-    "cursor-type" "delete-before" "display" "display-type"
+    "auto-raise" "background-color" "background-mode" "blur-background"
+    "border-color" "border-width" "bottom-divider-width" "bottom-visible"
+    "buffer-list" "buffer-predicate" "child-frame-border-width"
+    "cursor-color" "cursor-type" "delete-before" "display" "display-type"
     "drag-internal-border" "drag-with-header-line" "drag-with-mode-line"
     "drag-with-tab-line" "explicit-name" "fit-frame-to-buffer-margins"
     "fit-frame-to-buffer-sizes" "font" "font-backend" "foreground-color"
