@@ -1108,6 +1108,7 @@ frame_parm_handler ns_frame_parm_handlers[] =
   gui_set_alpha_background,
   gui_set_borders_respect_alpha_background,
   NULL,
+  NULL,
 #ifdef NS_IMPL_COCOA
   ns_set_appearance,
   ns_set_transparent_titlebar,

@@ -4811,13 +4811,16 @@ wayland-cursor and xkbcommon.])
   if test -z "$WAYLAND_PROTOCOLS_DIR"; then
     AC_MSG_ERROR([--with-pwayl requires wayland-protocols.])
   fi
+  if ! $PKG_CONFIG --atleast-version=1.45 wayland-protocols; then
+    AC_MSG_ERROR([--with-pwayl requires wayland-protocols 1.45 or later.])
+  fi
   HAVE_PWAYL=yes
   PWAYL_OBJ="pwaylterm.o pwaylskia.o pwaylfns.o pwaylselect.o pwaylmenu.o"
   PWAYL_PROTOCOL_OBJ="xdg-shell-protocol.o viewporter-protocol.o \
     fractional-scale-v1-protocol.o primary-selection-unstable-v1-protocol.o \
     text-input-unstable-v3-protocol.o xdg-decoration-unstable-v1-protocol.o \
     xdg-output-unstable-v1-protocol.o presentation-time-protocol.o \
-    xdg-activation-v1-protocol.o"
+    xdg-activation-v1-protocol.o ext-background-effect-v1-protocol.o"
   CFLAGS="$CFLAGS $PWAYL_CFLAGS"
 fi
 AC_SUBST([PWAYL_OBJ])

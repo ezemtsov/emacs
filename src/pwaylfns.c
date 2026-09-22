@@ -39,6 +39,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "viewporter-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "ext-background-effect-v1-client-protocol.h"
 
 /* Decode the color named by ARG, signaling if it is not a defined
    color, like every sibling backend.  MONO is unused (there are no
@@ -564,7 +565,6 @@ pwayl_set_alpha_background (struct frame *f, Lisp_Object new_value,
 {
   struct pwayl_frame_output *out = FRAME_WL_OUTPUT (f);
   bool old_needs_alpha = pwayl_frame_needs_buffer_alpha (f);
-  bool old_surface_alpha = f->alpha_background < 1.0;
 
   gui_set_alpha_background (f, new_value, old_value);
 
@@ -578,11 +578,25 @@ pwayl_set_alpha_background (struct frame *f, Lisp_Object new_value,
 	  gui_set_alpha_background (f, old_value, new_value);
 	  error ("Failed to update Wayland frame alpha buffer");
 	}
-      else if (old_surface_alpha != (f->alpha_background < 1.0))
-	pwayl_update_opaque_region (out, out->render_width,
-				    out->render_height);
       unblock_input ();
     }
+}
+
+static void
+pwayl_set_blur_background (struct frame *f, Lisp_Object new_value,
+			   Lisp_Object old_value)
+{
+  struct pwayl_frame_output *out = FRAME_WL_OUTPUT (f);
+
+  if (!out || !out->background_effect
+      || NILP (new_value) == NILP (old_value))
+    return;
+
+  block_input ();
+  pwayl_update_surface_regions (out);
+  if (FRAME_VISIBLE_P (f) && out->surface_mapped)
+    flush_frame (f);
+  unblock_input ();
 }
 
 static uint32_t
@@ -680,6 +694,7 @@ frame_parm_handler pwayl_frame_parm_handlers[] =
     pwayl_set_alpha_background,
     gui_set_borders_respect_alpha_background,
     NULL,			/* use_frame_synchronization */
+    pwayl_set_blur_background,
   };
 
 /* Provide a default font, trying a list of names until one opens.  */
@@ -727,36 +742,45 @@ pwayl_default_font_parameter (struct frame *f, Lisp_Object parms)
    reused FBO id.  */
 static bool pwayl_live_resize_enabled = true;
 
-/* Mark the whole surface opaque when the submitted buffer has no useful
-   alpha, or clear the opaque region so the compositor honors buffer alpha.
-   WIDTH and HEIGHT are the buffer size in device pixels; the opaque
-   region itself is expressed in surface-local (logical) coordinates.  */
+/* Publish the surface regions derived from the buffer's translucency:
+   mark the whole surface opaque when the submitted buffer has no useful
+   alpha, or clear the opaque region so the compositor honors buffer
+   alpha and, if the frame's blur-background parameter is set, have the
+   compositor blur what lies behind the whole surface.  Oversized regions
+   are clipped to the surface, so resizing needs no region updates.  */
 void
-pwayl_update_opaque_region (struct pwayl_frame_output *out, int width,
-			    int height)
+pwayl_update_surface_regions (struct pwayl_frame_output *out)
 {
-  if (out->frame
-      && (out->frame->alpha_background < 1.0
-	  || pwayl_frame_alpha (out->frame) < 1.0))
-    {
-      wl_surface_set_opaque_region (out->surface, NULL);
-      return;
-    }
+  struct frame *f = out->frame;
+  bool translucent = (f && (pwayl_frame_needs_buffer_alpha (f)
+			    || pwayl_frame_alpha (f) < 1.0));
+  /* Not get_frame_param: this also runs from Wayland listeners, which
+     must not quit.  */
+  Lisp_Object blur_param
+    = translucent ? assq_no_quit (Qblur_background, f->param_alist) : Qnil;
+  bool blur = (out->background_effect && CONSP (blur_param)
+	       && !NILP (XCDR (blur_param)));
+  struct wl_region *region = NULL;
 
-  struct wl_region *region
-    = wl_compositor_create_region (out->display_info->compositor);
+  if (out->opaque_region_set == !translucent && out->blur_region_set == blur)
+    return;
+  if (!translucent || blur)
+    {
+      region = wl_compositor_create_region (out->display_info->compositor);
+      if (!region)
+	return;
+      wl_region_add (region, 0, 0, INT_MAX, INT_MAX);
+    }
+  if (out->opaque_region_set != !translucent)
+    wl_surface_set_opaque_region (out->surface, translucent ? NULL : region);
+  if (out->blur_region_set != blur)
+    ext_background_effect_surface_v1_set_blur_region
+      (out->background_effect, blur ? region : NULL);
+  out->opaque_region_set = !translucent;
+  out->blur_region_set = blur;
+  out->surface_regions_dirty = true;
   if (region)
-    {
-      /* Round up: an oversized region is clipped to the surface, while
-	 an undersized one costs the compositor needless blending.  */
-      double scale = out->scale > 0.0 ? out->scale : 1.0;
-
-      wl_region_add (region, 0, 0,
-		     (int) ceil (width / scale),
-		     (int) ceil (height / scale));
-      wl_surface_set_opaque_region (out->surface, region);
-      wl_region_destroy (region);
-    }
+    wl_region_destroy (region);
 }
 
 /* The physical (device) extent of LOGICAL surface pixels at OUT's current
@@ -1401,6 +1425,10 @@ pwayl_make_surface (struct frame *f, int width, int height)
       wp_fractional_scale_v1_add_listener
 	(out->fractional_scale, &pwayl_fractional_scale_listener, f);
     }
+  if (dpyinfo->background_effect_manager)
+    out->background_effect
+      = ext_background_effect_manager_v1_get_background_effect
+	  (dpyinfo->background_effect_manager, out->surface);
   if (popup)
     {
       out->surface_role = PWAYL_SURFACE_ROLE_POPUP;
@@ -1721,6 +1749,8 @@ Return an Emacs frame object.  PARMS is an alist of frame parameters.  */)
   gui_default_parameter (f, parms, Qborders_respect_alpha_background, Qnil,
 			 "bordersRespectAlphaBackground",
 			 "BordersRespectAlphaBackground", RES_TYPE_BOOLEAN);
+  gui_default_parameter (f, parms, Qblur_background, Qnil,
+			 "blurBackground", "BlurBackground", RES_TYPE_BOOLEAN);
   gui_default_parameter (f, parms, Qno_focus_on_map, Qnil,
 			 NULL, NULL, RES_TYPE_BOOLEAN);
   gui_default_parameter (f, parms, Qno_accept_focus, Qnil,

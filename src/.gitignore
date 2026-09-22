@@ -18,3 +18,5 @@
 /presentation-time-client-protocol.h
 /xdg-activation-v1-protocol.c
 /xdg-activation-v1-client-protocol.h
+/ext-background-effect-v1-protocol.c
+/ext-background-effect-v1-client-protocol.h

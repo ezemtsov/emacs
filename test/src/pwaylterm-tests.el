@@ -205,6 +205,9 @@ the caller."
 
 (defun pwayl-tests--pump-frame (frame)
   "Force FRAME through redisplay and presentation."
+  ;; Dispatch configure events before drawing a newly mapped surface.
+  (when (fboundp 'pwayl-skia-test-presentation-stats)
+    (pwayl-skia-test-presentation-stats frame))
   (force-window-update frame)
   (redraw-frame frame)
   (redisplay t)
@@ -1567,6 +1570,73 @@ tests cover the copy machinery itself at any scale."
             (should (equal sent-title prefix))))
       (modify-frame-parameters frame `((title . ,old-title)))
       (pwayl-tests--pump-frame frame))))
+
+(defun pwayl-tests--check-blur-region (frame expected)
+  "Check that FRAME has a blur region iff EXPECTED.
+Skip unless the compositor supports ext-background-effect-v1."
+  (let ((state (pwayl-surface-test-state frame)))
+    (pwayl-tests--plist-shape
+     state '(:background-effect :blur-region :surface-regions-dirty))
+    (pwayl-tests--skip-unless (plist-get state :background-effect)
+                              "Compositor lacks ext-background-effect-v1")
+    (should (eq (plist-get state :blur-region) expected))
+    (should-not (plist-get state :surface-regions-dirty))))
+
+(ert-deftest pwayl-tests/blur-background-region ()
+  (let* ((frame (pwayl-tests--live-frame 'pwayl-surface-test-state))
+         (old-params
+          (mapcar (lambda (p) (cons p (frame-parameter frame p)))
+                  '(alpha alpha-background blur-background cursor-type))))
+    (unwind-protect
+        (progn
+          (modify-frame-parameters frame '((alpha . nil)
+                                           (alpha-background . 50)
+                                           (blur-background . nil)
+                                           (cursor-type . nil)))
+          (pwayl-tests--pump-frame frame)
+          ;; Blur-only changes must commit without drawing or swapping.
+          (dolist (blur '(t nil t))
+            (pwayl-skia-test-presentation-stats frame t)
+            (modify-frame-parameters frame `((blur-background . ,blur)))
+            (pwayl-tests--check-blur-region frame blur)
+            (let ((stats (pwayl-skia-test-presentation-stats frame)))
+              (should (zerop (alist-get 'draw-count stats)))
+              (should (zerop (alist-get 'present-count stats)))))
+          ;; An opaque frame has nothing to blur behind.
+          (modify-frame-parameters frame '((alpha-background . nil)))
+          (pwayl-tests--pump-frame frame)
+          (pwayl-tests--check-blur-region frame nil)
+          (modify-frame-parameters frame '((alpha-background . 50)))
+          (pwayl-tests--pump-frame frame)
+          (pwayl-tests--check-blur-region frame t)
+          (modify-frame-parameters frame '((blur-background . nil)))
+          (pwayl-tests--pump-frame frame)
+          (pwayl-tests--check-blur-region frame nil))
+      (modify-frame-parameters frame old-params)
+      (pwayl-tests--pump-frame frame))))
+
+(ert-deftest pwayl-tests/blur-background-on-frame-creation ()
+  (let ((parent (pwayl-tests--live-frame 'pwayl-surface-test-state))
+        child)
+    (unwind-protect
+        (progn
+          (setq child (make-frame `((parent-frame . ,parent)
+                                    (minibuffer . nil)
+                                    (width . 12)
+                                    (height . 4)
+                                    (alpha-background . 50)
+                                    (blur-background . t))))
+          (pwayl-tests--pump-frame parent)
+          (pwayl-tests--pump-frame child)
+          (pwayl-tests--check-blur-region child t)
+          (set-frame-size child 16 6)
+          (pwayl-tests--pump-frame child)
+          (pwayl-tests--check-blur-region child t)
+          (modify-frame-parameters child '((parent-frame . nil)))
+          (pwayl-tests--pump-frame child)
+          (pwayl-tests--check-blur-region child t))
+      (when (and (framep child) (frame-live-p child))
+        (delete-frame child t)))))
 
 (ert-deftest pwayl-tests/alpha-background-readback ()
   (let* ((frame (pwayl-tests--live-frame

@@ -51,6 +51,8 @@ struct wp_presentation;
 struct wp_presentation_feedback;
 struct xdg_activation_v1;
 struct xdg_activation_token_v1;
+struct ext_background_effect_manager_v1;
+struct ext_background_effect_surface_v1;
 struct xkb_compose_table;
 struct xkb_compose_state;
 struct pwayl_presentation_feedback_record;
@@ -135,6 +137,7 @@ struct pwayl_display_info
   struct wp_viewporter *viewporter;
   struct wp_fractional_scale_manager_v1 *fractional_scale_manager;
   struct zxdg_decoration_manager_v1 *decoration_manager;
+  struct ext_background_effect_manager_v1 *background_effect_manager;
   struct zxdg_output_manager_v1 *xdg_output_manager;
   struct wp_presentation *presentation;
   uint32_t presentation_clock_id;
@@ -400,6 +403,9 @@ struct pwayl_frame_output
   char *toplevel_title;
   struct xdg_popup *xdg_popup;
   struct zxdg_toplevel_decoration_v1 *toplevel_decoration;
+  struct ext_background_effect_surface_v1 *background_effect;
+  /* Cached pending regions; both default to empty on a new wl_surface.  */
+  bool opaque_region_set, blur_region_set, surface_regions_dirty;
   enum pwayl_surface_role surface_role;
 
   /* Surface geometry is split by owner: Emacs owns requested child sizes,
@@ -661,8 +667,7 @@ extern bool
 pwayl_commit_surface_wait_for_configure (struct pwayl_frame_output *out);
 extern void
 pwayl_commit_surface_elicit_configure (struct pwayl_frame_output *out);
-extern void pwayl_update_opaque_region (struct pwayl_frame_output *out,
-				     int width, int height);
+extern void pwayl_update_surface_regions (struct pwayl_frame_output *out);
 extern void pwayl_make_frame_visible (struct frame *f);
 extern void pwayl_iconify_frame (struct frame *f);
 /* Free F's Wayland and renderer resources (and its faces).  Does not

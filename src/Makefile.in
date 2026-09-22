@@ -840,13 +840,27 @@ xdg-activation-v1-protocol.o: xdg-activation-v1-protocol.c \
 	$(AM_V_CC)$(CC) -c $(CPPFLAGS) $(EMACS_CFLAGS) $(CFLAGS) \
 	  $(PROFILING_CFLAGS) -include config.h $<
 
+ext-background-effect-v1-client-protocol.h:
+	$(AM_V_GEN)$(WAYLAND_SCANNER) client-header \
+	  $(WAYLAND_PROTOCOLS_DIR)/staging/ext-background-effect/ext-background-effect-v1.xml $@
+
+ext-background-effect-v1-protocol.c:
+	$(AM_V_GEN)$(WAYLAND_SCANNER) private-code \
+	  $(WAYLAND_PROTOCOLS_DIR)/staging/ext-background-effect/ext-background-effect-v1.xml $@
+
+ext-background-effect-v1-protocol.o: ext-background-effect-v1-protocol.c \
+  ext-background-effect-v1-client-protocol.h $(config_h)
+	$(AM_V_CC)$(CC) -c $(CPPFLAGS) $(EMACS_CFLAGS) $(CFLAGS) \
+	  $(PROFILING_CFLAGS) -include config.h $<
+
 pwaylterm.o pwaylfns.o pwaylselect.o: xdg-shell-client-protocol.h \
   viewporter-client-protocol.h fractional-scale-v1-client-protocol.h \
   primary-selection-unstable-v1-client-protocol.h \
   text-input-unstable-v3-client-protocol.h \
   xdg-decoration-unstable-v1-client-protocol.h \
   xdg-output-unstable-v1-client-protocol.h \
-  presentation-time-client-protocol.h xdg-activation-v1-client-protocol.h
+  presentation-time-client-protocol.h xdg-activation-v1-client-protocol.h \
+  ext-background-effect-v1-client-protocol.h
 endif
 
 $(LIBEGNU_ARCHIVE): $(config_h)
@@ -968,7 +982,9 @@ mostlyclean:
 	  xdg-output-unstable-v1-protocol.c \
 	  xdg-output-unstable-v1-client-protocol.h \
 	  presentation-time-protocol.c presentation-time-client-protocol.h \
-	  xdg-activation-v1-protocol.c xdg-activation-v1-client-protocol.h
+	  xdg-activation-v1-protocol.c xdg-activation-v1-client-protocol.h \
+	  ext-background-effect-v1-protocol.c \
+	  ext-background-effect-v1-client-protocol.h
 	rm -f dmpstruct.h
 	rm -f emacs.pdmp
 	rm -f ../etc/DOC

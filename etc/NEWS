@@ -60,6 +60,11 @@ The new variable 'pwayl-partial-present' (default nil) restricts
 buffer swaps to the regions that actually changed when the EGL
 implementation supports it; it is experimental.
 
+The new frame parameter 'blur-background' asks the compositor to blur
+what is behind a translucent frame (see the 'alpha' and
+'alpha-background' parameters).  Only 'pwayl' frames support it, on
+compositors that implement the ext-background-effect-v1 protocol.
+
 
 * Startup Changes in Emacs 31.1
 

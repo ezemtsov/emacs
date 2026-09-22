@@ -65,6 +65,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "presentation-time-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
+#include "ext-background-effect-v1-client-protocol.h"
 
 /* All Wayland connections.  Mirrors x_display_list.  */
 struct pwayl_display_info *x_display_list;
@@ -558,7 +559,7 @@ pwayl_set_frame_alpha (struct frame *f)
   out->applied_frame_alpha = alpha;
   out->applied_alpha_background = f->alpha_background;
 
-  pwayl_update_opaque_region (out, out->render_width, out->render_height);
+  pwayl_update_surface_regions (out);
   if (FRAME_VISIBLE_P (f))
     SET_FRAME_GARBAGED (f);
 }
@@ -1378,6 +1379,7 @@ pwayl_present_transaction_commit (struct pwayl_present_transaction *tx)
 
   tx->feedback = NULL;
   out->surface_mapped = true;
+  out->surface_regions_dirty = false;
   /* This present published full buffer damage when the flag was set (see
      pwayl_present_transaction_prepare_commit), so the compositor's
      retained composite is fully refreshed; the per-frame damage chain is
@@ -1551,7 +1553,8 @@ pwayl_present_or_defer_frame (struct frame *f)
     }
 
   blocked = buffer_flipping_blocked_p () || out->frame_callback;
-  if (blocked && pwayl_frame_damage_pending_p (out))
+  if ((blocked && pwayl_frame_damage_pending_p (out))
+      || (buffer_flipping_blocked_p () && out->surface_regions_dirty))
     {
 #ifdef PWAYL_SKIA_TEST_HOOKS
       if (out->frame_callback && !out->pending_present)
@@ -1563,6 +1566,15 @@ pwayl_present_or_defer_frame (struct frame *f)
 
   if (!pwayl_current_frame_damage (f, &damage))
     {
+      /* Region-only commits need neither a new buffer nor a frame callback.
+	 Resizes and alpha changes wait for their pixels to be redrawn.  */
+      if (out->surface_regions_dirty && out->surface_mapped
+	  && FRAME_VISIBLE_P (f) && !FRAME_GARBAGED_P (f))
+	{
+	  wl_surface_commit (out->surface);
+	  out->surface_regions_dirty = false;
+	  pwayl_display_info_flush (out->display_info);
+	}
       out->pending_present = false;
       return true;
     }
@@ -4558,6 +4570,11 @@ registry_global (void *data, struct wl_registry *registry, uint32_t name,
   else if (!strcmp (interface, xdg_activation_v1_interface.name))
     dpyinfo->activation
       = wl_registry_bind (registry, name, &xdg_activation_v1_interface, 1);
+  else if (!strcmp (interface,
+		    ext_background_effect_manager_v1_interface.name))
+    dpyinfo->background_effect_manager
+      = wl_registry_bind (registry, name,
+			  &ext_background_effect_manager_v1_interface, 1);
 }
 
 static void
@@ -5495,6 +5512,9 @@ pwayl_teardown_surface (struct frame *f)
        ? FRAME_WL_SURFACE (parent) : NULL);
 
   pwayl_render_destroy_frame_target (f);
+  out->applied_alpha_valid = false;
+  out->opaque_region_set = out->blur_region_set = false;
+  out->surface_regions_dirty = false;
   if (out->subsurface)
     { wl_subsurface_destroy (out->subsurface); out->subsurface = NULL; }
   if (out->xdg_popup)
@@ -5502,6 +5522,9 @@ pwayl_teardown_surface (struct frame *f)
   if (out->toplevel_decoration)
     { zxdg_toplevel_decoration_v1_destroy (out->toplevel_decoration);
       out->toplevel_decoration = NULL; }
+  if (out->background_effect)
+    { ext_background_effect_surface_v1_destroy (out->background_effect);
+      out->background_effect = NULL; }
   if (out->xdg_toplevel)
     { xdg_toplevel_destroy (out->xdg_toplevel); out->xdg_toplevel = NULL; }
   if (out->xdg_surface)
@@ -8803,6 +8826,12 @@ pwayl_destroy_display_globals (struct pwayl_display_info *dpyinfo)
     {
       zxdg_decoration_manager_v1_destroy (dpyinfo->decoration_manager);
       dpyinfo->decoration_manager = NULL;
+    }
+  if (dpyinfo->background_effect_manager)
+    {
+      ext_background_effect_manager_v1_destroy
+	(dpyinfo->background_effect_manager);
+      dpyinfo->background_effect_manager = NULL;
     }
   if (dpyinfo->subcompositor)
     {
