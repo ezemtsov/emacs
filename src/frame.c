@@ -455,6 +455,15 @@ predicates which report frame's specific UI-related capabilities.  */)
 bool
 frame_redisplay_p (struct frame *f)
 {
+#ifdef HAVE_PWAYL
+  /* A suspended Wayland toplevel shows nothing, so skip its redisplay
+     while Lisp still sees it visible.  Until its surface is mapped it
+     must draw once, or it would never appear.  */
+  if (FRAME_PWAYL_P (f) && FRAME_PWAYL_OUTPUT (f)->toplevel_suspended
+      && FRAME_PWAYL_OUTPUT (f)->surface_mapped)
+    return false;
+#endif
+
   if (is_tty_frame (f))
     {
       struct frame *p = f;

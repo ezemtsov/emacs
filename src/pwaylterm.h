@@ -429,6 +429,8 @@ struct pwayl_frame_output
      (maximized/fullscreen/tiled/resizing) that makes the compositor's
      size authoritative; while false the client may resize itself.  */
   bool toplevel_size_dictated;
+  /* The last configure carried the suspended state (xdg-shell v6).  */
+  bool toplevel_suspended;
   uint32_t decoration_requested_mode;
   uint32_t decoration_mode;
   int subsurface_x, subsurface_y;
