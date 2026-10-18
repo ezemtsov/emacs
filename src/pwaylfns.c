@@ -998,6 +998,19 @@ static const struct xdg_surface_listener pwayl_xdg_surface_listener = {
   .configure = pwayl_xdg_surface_configure,
 };
 
+/* Record whether F's toplevel is suspended (xdg-shell v6), which
+   frame_redisplay_p consults.  */
+static void
+pwayl_set_toplevel_suspended (struct frame *f, bool suspended)
+{
+  struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
+
+  /* Its contents changed unseen, so redraw the whole frame.  */
+  if (out->toplevel_suspended && !suspended)
+    SET_FRAME_GARBAGED (f);
+  out->toplevel_suspended = suspended;
+}
+
 /* xdg_toplevel.configure: record the size and window state the
    compositor chose; the xdg_surface.configure that follows applies
    them.  */
@@ -1025,6 +1038,7 @@ pwayl_xdg_toplevel_configure (void *data, struct xdg_toplevel *xdg_toplevel,
   bool maximized = false, fullscreen = false, resizing = false;
   bool tiled_top = false, tiled_bottom = false;
   bool tiled_left = false, tiled_right = false;
+  bool suspended = false;
   uint32_t *state;
   wl_array_for_each (state, states)
     switch (*state)
@@ -1050,9 +1064,14 @@ pwayl_xdg_toplevel_configure (void *data, struct xdg_toplevel *xdg_toplevel,
       case XDG_TOPLEVEL_STATE_TILED_RIGHT:
 	tiled_right = true;
 	break;
+      case XDG_TOPLEVEL_STATE_SUSPENDED:
+	suspended = true;
+	break;
       default:
 	break;
       }
+
+  pwayl_set_toplevel_suspended (f, suspended);
 
   /* While any of these states is active the compositor's configured
      size is authoritative; otherwise (floating) the set_window_size
@@ -1181,6 +1200,7 @@ pwayl_create_xdg_toplevel (struct frame *f)
   out->xdg_toplevel = xdg_surface_get_toplevel (out->xdg_surface);
   if (!out->xdg_toplevel)
     return false;
+  out->toplevel_suspended = false;
   xdg_toplevel_add_listener (out->xdg_toplevel,
 			     &pwayl_xdg_toplevel_listener, f);
   title = NILP (f->title) ? f->name : f->title;

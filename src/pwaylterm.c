@@ -594,6 +594,17 @@ pwayl_set_right_fringe (struct frame *f, Lisp_Object new_value,
   gui_set_right_fringe (f, new_value, old_value);
 }
 
+/* Return true if F's toplevel is suspended by the compositor after
+   having been mapped, so drawing it would show nothing.  Until its
+   surface is mapped it must draw once, or it would never appear.  */
+bool
+pwayl_frame_suspended_p (struct frame *f)
+{
+  struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
+
+  return out->toplevel_suspended && out->surface_mapped;
+}
+
 /* SCALE in units of 1/PWAYL_SCALE_UNITS.  */
 static long
 pwayl_scale_units (double scale)
@@ -3646,12 +3657,12 @@ pwayl_registry_global (void *data, struct wl_registry *registry, uint32_t name,
       = wl_registry_bind (registry, name, &wl_subcompositor_interface, 1);
   else if (!strcmp (interface, xdg_wm_base_interface.name))
     {
-      /* Cap at 5, the highest version whose events we listen for: v3
-	 adds xdg_popup.reposition and v4/v5
-	 configure_bounds/wm_capabilities.  */
+      /* Cap at 6, the highest version whose events we listen for: v3
+	 adds xdg_popup.reposition, v4/v5 configure_bounds/wm_capabilities
+	 and v6 the suspended toplevel state.  */
       dpyinfo->wm_base
 	= wl_registry_bind (registry, name, &xdg_wm_base_interface,
-			    min (version, 5));
+			    min (version, 6));
       xdg_wm_base_add_listener (dpyinfo->wm_base, &pwayl_wm_base_listener,
 				dpyinfo);
       dpyinfo->minimize_supported = true;

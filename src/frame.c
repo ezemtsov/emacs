@@ -479,7 +479,12 @@ frame_redisplay_p (struct frame *f)
       return q == r;
     }
   else
-#ifndef HAVE_X_WINDOWS
+#ifdef HAVE_PWAYL
+    /* A suspended Wayland toplevel shows nothing, so skip its redisplay
+       while Lisp still sees it visible.  */
+    return (FRAME_VISIBLE_P (f)
+	    && !(FRAME_PWAYL_P (f) && pwayl_frame_suspended_p (f)));
+#elif !defined HAVE_X_WINDOWS
     return FRAME_VISIBLE_P (f);
 #else
   /* Under X, frames can continue to be displayed to the user by the

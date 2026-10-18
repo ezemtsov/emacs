@@ -457,6 +457,8 @@ struct pwayl_frame_output
      (maximized/fullscreen/tiled/resizing) that makes the compositor's
      size authoritative; while false the client may resize itself.  */
   bool toplevel_size_dictated;
+  /* The last configure carried the suspended state (xdg-shell v6).  */
+  bool toplevel_suspended;
   bool popup_done;
   bool popup_grab_requested;
   bool popup_grabbed;
@@ -650,6 +652,7 @@ extern void pwayl_set_left_fringe (struct frame *f, Lisp_Object new_value,
 				   Lisp_Object old_value);
 extern void pwayl_set_right_fringe (struct frame *f, Lisp_Object new_value,
 				    Lisp_Object old_value);
+extern bool pwayl_frame_suspended_p (struct frame *f);
 extern int pwayl_device_size (struct pwayl_frame_output *out, int logical);
 extern double pwayl_frame_output_scale (struct pwayl_frame_output *out);
 extern int pwayl_logical_coord (struct pwayl_frame_output *out, int device);
