@@ -1164,6 +1164,9 @@ pwayl_toplevel_decoration_configure
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
 
   out->decoration_mode = mode;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  out->decoration_configure_count++;
+#endif
 }
 
 static const struct zxdg_toplevel_decoration_v1_listener
@@ -1256,6 +1259,9 @@ pwayl_xdg_popup_done (void *data, struct xdg_popup *xdg_popup)
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
 
   out->popup_done = true;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  out->popup_done_count++;
+#endif
   pwayl_enqueue_delete_frame (f);
 }
 
@@ -2430,6 +2436,10 @@ frame, offset by the position of that frame.  */)
   return Fcons (make_fixnum (x), make_fixnum (y));
 }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+#include "pwaylfns-tests.inc"
+#endif /* PWAYL_SKIA_TEST_HOOKS */
+
 DEFUN ("x-export-frames", Fx_export_frames, Sx_export_frames, 0, 2, 0,
        doc: /* SKIP: real doc in xfns.c.  */)
   (Lisp_Object frames, Lisp_Object type)
@@ -2477,6 +2487,9 @@ syms_of_pwaylfns (void)
   defsubr (&Spwayl_frame_geometry);
   defsubr (&Spwayl_frame_edges);
   defsubr (&Spwayl_mouse_absolute_pixel_position);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  pwayl_defsubr_pwaylfns_tests ();
+#endif
   defsubr (&Sx_export_frames);
   defsubr (&Sx_open_connection);
   defsubr (&Sx_close_connection);

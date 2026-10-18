@@ -320,6 +320,45 @@ skia_gl_context_reset (skia_gl_context_t *ctx)
     }
 }
 
+void
+skia_gl_context_purge_unlocked (skia_gl_context_t *ctx)
+{
+  if (ctx && ctx->context && !ctx->abandoned)
+    ctx->context->purgeUnlockedResources
+      (GrPurgeResourceOptions::kAllResources);
+}
+
+bool
+skia_gl_context_get_diagnostics (
+  skia_gl_context_t *ctx, void **direct_context, int *resource_count,
+  size_t *resource_bytes, int *max_resources,
+  size_t *max_resource_bytes, size_t *purgeable_bytes)
+{
+  if (direct_context)
+    *direct_context = nullptr;
+  if (resource_count)
+    *resource_count = 0;
+  if (resource_bytes)
+    *resource_bytes = 0;
+  if (max_resources)
+    *max_resources = 0;
+  if (max_resource_bytes)
+    *max_resource_bytes = 0;
+  if (purgeable_bytes)
+    *purgeable_bytes = 0;
+
+  if (!ctx || !ctx->context || ctx->abandoned)
+    return false;
+
+  if (direct_context)
+    *direct_context = ctx->context.get ();
+  ctx->context->getResourceCacheUsage (resource_count, resource_bytes);
+  ctx->context->getResourceCacheLimits (max_resources, max_resource_bytes);
+  if (purgeable_bytes)
+    *purgeable_bytes = ctx->context->getResourceCachePurgeableBytes ();
+  return true;
+}
+
 
 
 /* Surface.  */
@@ -1141,6 +1180,23 @@ skia_image_make_gpu (skia_gl_context_t *ctx,
   if (!gpu || !gpu->isTextureBacked ())
     return nullptr;
   return make_image (std::move (gpu));
+}
+
+bool
+skia_image_gl_texture (skia_image_t *image, unsigned int *texture)
+{
+  GrBackendTexture backend_texture;
+  GrGLTextureInfo texture_info;
+
+  *texture = 0;
+  if (!image || !image->image
+      || !SkImages::GetBackendTextureFromImage (image->image.get (),
+						&backend_texture, false)
+      || !GrBackendTextures::GetGLTextureInfo (backend_texture,
+					       &texture_info))
+    return false;
+  *texture = texture_info.fID;
+  return true;
 }
 
 skia_image_t *

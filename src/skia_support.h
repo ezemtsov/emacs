@@ -141,6 +141,18 @@ extern "C"
      a GL surface to clear Skia's internal caches.  */
   void skia_gl_context_reset (skia_gl_context_t *ctx);
 
+  /* Free every GPU resource CTX keeps only for reuse.  Consumed by the
+     development pwayl-skia-test-* hooks.  */
+  void skia_gl_context_purge_unlocked (skia_gl_context_t *ctx);
+
+  /* Return Skia GPU context diagnostics.  Consumed by the development
+     pwayl-skia-test-* hooks; keep in sync with that tooling.  */
+  bool skia_gl_context_get_diagnostics (
+    skia_gl_context_t *ctx, void **direct_context,
+    int *resource_count, size_t *resource_bytes,
+    int *max_resources, size_t *max_resource_bytes,
+    size_t *purgeable_bytes);
+
   /* ============================================================
      Surface
      ============================================================ */
@@ -385,6 +397,10 @@ extern "C"
   skia_image_t *skia_image_make_gpu (
     skia_gl_context_t *ctx, skia_image_t *image,
     bool mipmapped);
+
+  /* Store the GL texture name backing GPU image IMAGE in *TEXTURE.  */
+  bool skia_image_gl_texture (skia_image_t *image,
+			      unsigned int *texture);
 
   /* Create a 1-bit (A1 format) image from packed bitmap data.
      This is used for fringe bitmaps and stipple patterns.

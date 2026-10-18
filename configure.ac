@@ -797,6 +797,17 @@ if test "x$ac_enable_gc_mark_trace" = xyes ; then
    [Define to 1 to enable GC mark trace buffer.])
 fi
 
+AC_ARG_ENABLE([pwayl-skia-test-hooks],
+ [AS_HELP_STRING([--enable-pwayl-skia-test-hooks],
+                 [build the development-only pwayl-skia-test-* framebuffer
+                 readback hooks used by the Wayland Skia smoke harness])],
+ [ac_enable_pwayl_skia_test_hooks="${enableval}"],
+ [ac_enable_pwayl_skia_test_hooks=no])
+if test "x$ac_enable_pwayl_skia_test_hooks" = xyes ; then
+   AC_DEFINE([PWAYL_SKIA_TEST_HOOKS], [1],
+   [Define to 1 to build the Wayland Skia framebuffer test hooks.])
+fi
+
 dnl The name of this option is unfortunate.  It predates, and has no
 dnl relation to, the "sampling-based elisp profiler" added in 24.3.
 dnl Actually, it stops it working.
@@ -4640,6 +4651,9 @@ wayland-cursor, xkbcommon >= 1.10, libepoxy, gbm and libdrm.])
     xdg-output-unstable-v1-protocol.o \
     xdg-activation-v1-protocol.o ext-background-effect-v1-protocol.o \
     linux-dmabuf-v1-protocol.o"
+  if test "x$ac_enable_pwayl_skia_test_hooks" = xyes; then
+    PWAYL_PROTOCOL_OBJ="$PWAYL_PROTOCOL_OBJ presentation-time-protocol.o"
+  fi
 fi
 AC_SUBST([HAVE_SKIA])
 AC_SUBST([SKIA_CFLAGS])

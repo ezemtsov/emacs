@@ -35,12 +35,16 @@ struct window;
 struct pwayl_display_info;
 struct pwayl_frame_output;
 struct wl_callback;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+struct pwayl_presentation_feedback_record;
+#endif
 
 /* Damage tracking types.  Shared vocabulary of the seam: the neutral
    core accumulates damage, the renderer consumes it to repair and
    present buffers.  */
 
 #define PWAYL_DAMAGE_REGION_MAX_RECTS 16
+#define PWAYL_DAMAGE_HISTORY_SIZE 4
 /* Window buffers a frame cycles through: a compositor can hold the one
    on screen, the next and the one just handed over.  */
 #define PWAYL_PRESENT_BUFFERS 4
@@ -159,7 +163,8 @@ struct pwayl_skia_frame
    image-drawing code, which draws GPU_IMAGE.  */
 enum pwayl_gpu_resource_kind
   {
-    PWAYL_GPU_RESOURCE_IMAGE_TEXTURE = 1
+    PWAYL_GPU_RESOURCE_TEST_TEXTURE = 1,
+    PWAYL_GPU_RESOURCE_IMAGE_TEXTURE = 2
   };
 
 struct pwayl_gpu_resource_cache_entry
@@ -188,6 +193,9 @@ struct pwayl_present_transaction
   /* What changed on the surface since its last present.  */
   struct pwayl_damage_region surface_damage;
   struct wl_callback *frame_callback;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  struct pwayl_presentation_feedback_record *feedback;
+#endif
 };
 
 /* Interface implemented by pwaylskia.c for the renderer-neutral core.  */
@@ -228,6 +236,7 @@ extern Lisp_Object pwayl_skia_export_frames (Lisp_Object frames,
    renderer.  */
 
 extern void pwayl_present_pending_frame (struct frame *f);
+extern void pwayl_damage_history_clear (struct pwayl_frame_output *out);
 extern void pwayl_note_full_damage (struct frame *f);
 extern bool pwayl_damage_rect_clip (struct pwayl_frame_output *out,
 				    struct pwayl_damage_rect *rect,
@@ -252,6 +261,37 @@ pwayl_note_device_damage_rect (struct frame *f,
 			       const struct pwayl_damage_rect *rect);
 extern void pwayl_note_damage (struct frame *f, int x, int y,
 			       int width, int height);
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+/* Seam crossings that exist only for the dev-only test hooks
+   (pwaylterm-tests.inc / pwaylskia-tests.inc).  */
+
+/* Implemented by pwaylskia.c / pwaylskia-tests.inc.  */
+extern bool pwayl_skia_test_make_current (struct frame *f);
+extern void pwayl_skia_test_hold_present_buffers (struct frame *f, bool hold);
+extern void pwayl_defsubr_pwaylskia_tests (void);
+
+/* Implemented by pwaylterm.c / pwaylterm-tests.inc.  */
+extern void pwayl_note_present_draw (struct pwayl_frame_output *out,
+				  const struct pwayl_damage_region *damage);
+union buffered_input_event;
+extern union buffered_input_event *pwayl_test_evq_at (int index);
+extern int pwayl_test_evq_count (void);
+extern void pwayl_evq_truncate (int nr);
+
+/* Implemented by pwaylim-tests.inc.  */
+extern void pwayl_defsubr_pwaylim_tests (void);
+
+extern void pwayl_damage_region_bounds (struct pwayl_frame_output *out,
+				     const struct pwayl_damage_region *region,
+				     struct pwayl_damage_rect *bounds);
+extern Lisp_Object pwayl_skia_test_rect (int x, int y, int width, int height);
+extern void pwayl_skia_test_fill_rect (struct frame *f, unsigned long color,
+				    int x, int y, int width, int height,
+				    bool respect_alpha_background);
+extern void pwayl_skia_test_present_surface (struct frame *f);
+extern void pwayl_skia_test_flush_surface (struct frame *f);
+#endif /* PWAYL_SKIA_TEST_HOOKS */
 
 #endif /* USE_SKIA */
 

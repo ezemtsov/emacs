@@ -47,12 +47,19 @@ struct zxdg_decoration_manager_v1;
 struct zxdg_toplevel_decoration_v1;
 struct zxdg_output_manager_v1;
 struct zxdg_output_v1;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+struct wp_presentation;
+struct wp_presentation_feedback;
+#endif
 struct xdg_activation_v1;
 struct xdg_activation_token_v1;
 struct ext_background_effect_manager_v1;
 struct ext_background_effect_surface_v1;
 struct xkb_compose_table;
 struct xkb_compose_state;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+struct pwayl_presentation_feedback_record;
+#endif
 struct pwayl_activation_token_record;
 struct pwayl_selection_source_payload;
 
@@ -91,6 +98,9 @@ struct pwayl_monitor
   bool pending;
   bool logical_position_valid;
   bool logical_size_valid;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  bool xdg_done;
+#endif
 
   char *make;
   char *model;
@@ -154,9 +164,19 @@ struct pwayl_display_info
   struct zxdg_decoration_manager_v1 *decoration_manager;
   struct ext_background_effect_manager_v1 *background_effect_manager;
   struct zxdg_output_manager_v1 *xdg_output_manager;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  struct wp_presentation *presentation;
+  uint32_t presentation_clock_id;
+  bool presentation_clock_id_valid;
+#endif
   struct xdg_activation_v1 *activation;
   struct zwp_linux_dmabuf_v1 *linux_dmabuf;
   struct pwayl_activation_token_record *activation_tokens;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  uintmax_t activation_request_count;
+  uintmax_t activation_done_count;
+  uintmax_t activation_activate_count;
+#endif
   struct wl_data_device_manager *data_device_manager;
   struct wl_seat *seat;
   /* Registry name the seat was announced under, so global_remove can
@@ -273,6 +293,14 @@ struct pwayl_display_info
      applying the input method's own commit/delete events; external
      changes are flagged to the IME via set_text_change_cause.  */
   bool text_input_change_from_ime;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  int text_input_enter_count;
+  int text_input_leave_count;
+  int text_input_preedit_count;
+  int text_input_commit_count;
+  int text_input_delete_count;
+  int text_input_done_count;
+#endif
 
   /* Incoming drag-and-drop state.  The Wayland data-device listener only
      records the drop while input is blocked; pwayl_read_socket drains it after
@@ -283,6 +311,9 @@ struct pwayl_display_info
   Time dnd_time;
   int dnd_x, dnd_y;
   bool dnd_drop_pending;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  int dnd_drop_count;
+#endif
 
   /* Cached resource name / class for frames.  */
   Lisp_Object name_list_element;
@@ -455,10 +486,16 @@ struct pwayl_frame_output
   bool toplevel_suspended;
   uint32_t decoration_requested_mode;
   uint32_t decoration_mode;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  int decoration_configure_count;
+#endif
   int subsurface_x, subsurface_y;
   int popup_x, popup_y, popup_width, popup_height;
   uint32_t popup_reposition_token;
   bool popup_done;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  int popup_done_count;
+#endif
   bool popup_grab_requested;
   bool popup_grabbed;
   /* Whether the current xdg_popup generation has received its
@@ -467,11 +504,17 @@ struct pwayl_frame_output
      xdg_surface; acking its serial is a fatal xdg_wm_base error, so
      xdg_surface.configure acks are gated on this flag.  */
   bool popup_configure_seen;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  uintmax_t minimize_request_count;
+#endif
   /* Set when the frame was minimized via xdg_toplevel.set_minimized;
      cleared on keyboard focus.  xdg-shell has no unset_minimized, so
      make-frame-visible deiconifies by requesting activation.  */
   bool minimize_requested;
   bool surface_mapped;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  uintmax_t surface_unmap_count;
+#endif
   /* Whether the current xdg_toplevel generation has received its
      xdg_toplevel.configure; the toplevel counterpart of
      POPUP_CONFIGURE_SEEN above.  Unmapping destroys the xdg_toplevel
@@ -526,6 +569,7 @@ struct pwayl_frame_output
   double applied_frame_alpha;
   double applied_alpha_background;
   struct pwayl_damage_region damage;
+  struct pwayl_damage_region damage_history[PWAYL_DAMAGE_HISTORY_SIZE];
   /* Force the next present to publish full buffer damage.  Set when
      a resize or a recreated render target invalidates the presented
      state, since damage relative to it would leave the compositor
@@ -533,12 +577,60 @@ struct pwayl_frame_output
      present commits.  */
   bool present_needs_full_damage;
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  /* Development/test presentation counters.  Queue/present rectangles are
+     current-frame damage.  Draw rectangles are the window buffer repair
+     region, which may include older damage when buffer age is > 1.  Pixel
+     totals sum region rectangles; last-rect fields store region bounds.  */
+  uintmax_t present_queue_area_count;
+  uintmax_t present_queue_full_count;
+  uintmax_t present_queue_area_pixels;
+  uintmax_t present_queue_full_pixels;
+  int present_queue_last_x, present_queue_last_y;
+  int present_queue_last_width, present_queue_last_height;
+  uintmax_t present_draw_count, present_draw_full_clip_count;
+  uintmax_t present_draw_pixels;
+  int present_draw_last_x, present_draw_last_y;
+  int present_draw_last_width, present_draw_last_height;
+  uintmax_t present_commit_count;
+  uintmax_t present_commit_pixels;
+  int present_commit_last_x, present_commit_last_y;
+  int present_commit_last_width, present_commit_last_height;
+  int present_last_buffer_age;
+#endif
   struct wl_callback *frame_callback;
   /* When FRAME_CALLBACK was requested; deferred presents stop waiting
      for compositors that withhold callbacks (e.g. for occluded
      surfaces) once it is older than PWAYL_FRAME_CALLBACK_TIMEOUT_MS.  */
   struct timespec frame_callback_since;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  uintmax_t frame_callback_done_count;
+  uintmax_t frame_callback_deferred_count;
+  uintmax_t frame_callback_timeout_count;
+#endif
   bool pending_present;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  struct pwayl_presentation_feedback_record *presentation_feedbacks;
+#endif
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  uintmax_t presentation_feedback_requested_count;
+  uintmax_t presentation_feedback_presented_count;
+  uintmax_t presentation_feedback_discarded_count;
+  uintmax_t presentation_feedback_sync_output_count;
+  uint64_t presentation_feedback_last_time_sec;
+  uint32_t presentation_feedback_last_time_nsec;
+  uint32_t presentation_feedback_last_refresh;
+  uint64_t presentation_feedback_last_sequence;
+  uint32_t presentation_feedback_last_flags;
+  bool presentation_feedback_enabled;
+  uintmax_t copy_area_gl_count;
+  uintmax_t copy_area_fallback_count;
+  uintmax_t copy_area_failure_count;
+  uintmax_t copy_area_declined_count;
+  uintmax_t copy_area_prepare_count;
+  int copy_area_last_x, copy_area_last_y;
+  int copy_area_last_width, copy_area_last_height;
+#endif
 
   /* Transient text cursor overlay.  Rectangle cursors are composited into
      the window buffer during pwayl_present_frame, after the persistent
@@ -683,6 +775,7 @@ extern bool pwayl_defined_color (struct frame *f, const char *color_name,
 				 bool make_index);
 extern double pwayl_monitor_device_scale (struct pwayl_monitor *monitor);
 extern void pwayl_update_display_scale (struct pwayl_display_info *dpyinfo);
+extern int pwayl_roundtrip (struct pwayl_display_info *dpyinfo);
 extern long pwayl_scale_units (double scale);
 extern int pwayl_physical_size (struct pwayl_frame_output *out, int logical);
 extern double pwayl_frame_output_scale (struct pwayl_frame_output *out);
