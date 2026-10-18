@@ -3678,11 +3678,12 @@ pwayl_registry_global (void *data, struct wl_registry *registry, uint32_t name,
       = wl_registry_bind (registry, name, &wl_subcompositor_interface, 1);
   else if (!strcmp (interface, xdg_wm_base_interface.name))
     {
-      /* Cap at 3 to enable xdg_popup.reposition (v3); not higher, as v4/v5
-	 add configure_bounds/wm_capabilities events we don't listen for.  */
+      /* Cap at 6, the highest version whose events we listen for: v3
+	 adds xdg_popup.reposition, v4/v5 configure_bounds/wm_capabilities
+	 and v6 the suspended toplevel state.  */
       dpyinfo->wm_base
 	= wl_registry_bind (registry, name, &xdg_wm_base_interface,
-			    version < 3 ? version : 3);
+			    version < 6 ? version : 6);
       xdg_wm_base_add_listener (dpyinfo->wm_base, &xdg_wm_base_listener,
 				dpyinfo);
     }
