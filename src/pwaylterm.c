@@ -63,6 +63,9 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "text-input-unstable-v3-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
+#ifdef PWAYL_SKIA_TEST_HOOKS
+#include "presentation-time-client-protocol.h"
+#endif
 #include "xdg-activation-v1-client-protocol.h"
 #include "ext-background-effect-v1-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
@@ -101,6 +104,15 @@ pwayl_xmemdup0 (const char *bytes, ptrdiff_t nbytes)
   copy[nbytes] = '\0';
   return copy;
 }
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+struct pwayl_presentation_feedback_record
+{
+  struct pwayl_presentation_feedback_record *next;
+  struct pwayl_frame_output *out;
+  struct wp_presentation_feedback *feedback;
+};
+#endif
 
 struct pwayl_activation_token_record
 {
@@ -466,7 +478,6 @@ static struct terminal *pwayl_create_terminal (struct pwayl_display_info *);
 static void pwayl_mark_render_dirty (struct frame *);
 static void pwayl_sync_cursor_overlay (struct frame *);
 static bool pwayl_present_or_defer_frame (struct frame *);
-static int pwayl_roundtrip (struct pwayl_display_info *);
 
 
 /***********************************************************************
@@ -770,6 +781,23 @@ pwayl_set_frame_alpha (struct frame *f)
     SET_FRAME_GARBAGED (f);
 }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+static void
+pwayl_presentation_clock_id (void *data, struct wp_presentation *presentation,
+			  uint32_t clk_id)
+{
+  struct pwayl_display_info *dpyinfo = data;
+
+  dpyinfo->presentation_clock_id = clk_id;
+  dpyinfo->presentation_clock_id_valid = true;
+}
+
+static const struct wp_presentation_listener pwayl_presentation_listener =
+  {
+    .clock_id = pwayl_presentation_clock_id,
+  };
+#endif
+
 static void
 pwayl_destroy_frame_callback (struct pwayl_frame_output *out)
 {
@@ -812,6 +840,9 @@ pwayl_frame_callback_done (void *data, struct wl_callback *callback,
   if (out && out->frame_callback == callback)
     {
       out->frame_callback = NULL;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      out->frame_callback_done_count++;
+#endif
       wl_callback_destroy (callback);
 
       pwayl_present_pending_frame (f);
@@ -825,6 +856,135 @@ static const struct wl_callback_listener pwayl_frame_callback_listener =
   {
     .done = pwayl_frame_callback_done,
   };
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+static void
+pwayl_presentation_feedback_forget
+  (struct pwayl_presentation_feedback_record *record, bool destroy_proxy)
+{
+  struct pwayl_frame_output *out = record->out;
+
+  if (out)
+    {
+      struct pwayl_presentation_feedback_record **link
+	= &out->presentation_feedbacks;
+      while (*link)
+	{
+	  if (*link == record)
+	    {
+	      *link = record->next;
+	      break;
+	    }
+	  link = &(*link)->next;
+	}
+    }
+
+  if (destroy_proxy && record->feedback)
+    wp_presentation_feedback_destroy (record->feedback);
+  xfree (record);
+}
+
+static void
+pwayl_presentation_feedback_sync_output
+  (void *data, struct wp_presentation_feedback *feedback,
+   struct wl_output *output)
+{
+  struct pwayl_presentation_feedback_record *record = data;
+
+  if (record->out)
+    record->out->presentation_feedback_sync_output_count++;
+}
+
+static void
+pwayl_presentation_feedback_presented (void *data,
+				    struct wp_presentation_feedback *feedback,
+				    uint32_t tv_sec_hi, uint32_t tv_sec_lo,
+				    uint32_t tv_nsec, uint32_t refresh,
+				    uint32_t seq_hi, uint32_t seq_lo,
+				    uint32_t flags)
+{
+  struct pwayl_presentation_feedback_record *record = data;
+  struct pwayl_frame_output *out = record->out;
+
+  if (out)
+    {
+      out->presentation_feedback_presented_count++;
+      out->presentation_feedback_last_time_sec
+	= ((uint64_t) tv_sec_hi << 32) | tv_sec_lo;
+      out->presentation_feedback_last_time_nsec = tv_nsec;
+      out->presentation_feedback_last_refresh = refresh;
+      out->presentation_feedback_last_sequence
+	= ((uint64_t) seq_hi << 32) | seq_lo;
+      out->presentation_feedback_last_flags = flags;
+    }
+
+  /* The protocol delivers exactly one presented/discarded event; the
+     proxy must be destroyed here or it leaks per present.  */
+  pwayl_presentation_feedback_forget (record, true);
+}
+
+static void
+pwayl_presentation_feedback_discarded (void *data,
+				    struct wp_presentation_feedback *feedback)
+{
+  struct pwayl_presentation_feedback_record *record = data;
+
+  if (record->out)
+    record->out->presentation_feedback_discarded_count++;
+
+  pwayl_presentation_feedback_forget (record, true);
+}
+
+static const struct wp_presentation_feedback_listener
+pwayl_presentation_feedback_listener =
+  {
+    .sync_output = pwayl_presentation_feedback_sync_output,
+    .presented = pwayl_presentation_feedback_presented,
+    .discarded = pwayl_presentation_feedback_discarded,
+  };
+
+static bool
+pwayl_presentation_feedback_enabled (struct pwayl_frame_output *out)
+{
+  return out && out->presentation_feedback_enabled;
+}
+
+static struct pwayl_presentation_feedback_record *
+pwayl_request_presentation_feedback (struct frame *f)
+{
+  struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
+  struct pwayl_display_info *dpyinfo = out->display_info;
+  struct pwayl_presentation_feedback_record *record;
+
+  if (!pwayl_presentation_feedback_enabled (out)
+      || !dpyinfo->presentation || !out->surface)
+    return NULL;
+
+  record = xzalloc (sizeof *record);
+  record->out = out;
+  record->feedback = wp_presentation_feedback (dpyinfo->presentation,
+					       out->surface);
+  if (!record->feedback)
+    {
+      xfree (record);
+      return NULL;
+    }
+  wp_presentation_feedback_add_listener (record->feedback,
+					 &pwayl_presentation_feedback_listener,
+					 record);
+  record->next = out->presentation_feedbacks;
+  out->presentation_feedbacks = record;
+  out->presentation_feedback_requested_count++;
+  return record;
+}
+
+static void
+pwayl_destroy_presentation_feedbacks (struct pwayl_frame_output *out)
+{
+  while (out->presentation_feedbacks)
+    pwayl_presentation_feedback_forget (out->presentation_feedbacks, true);
+}
+#endif
 
 bool
 pwayl_damage_region_valid (const struct pwayl_damage_region *region)
@@ -840,11 +1000,22 @@ pwayl_damage_region_clear (struct pwayl_damage_region *region)
 }
 
 void
+pwayl_damage_history_clear (struct pwayl_frame_output *out)
+{
+  if (!out)
+    return;
+
+  for (int i = 0; i < PWAYL_DAMAGE_HISTORY_SIZE; ++i)
+    pwayl_damage_region_clear (&out->damage_history[i]);
+}
+
+void
 pwayl_invalidate_presented_state (struct pwayl_frame_output *out)
 {
   if (!out)
     return;
 
+  pwayl_damage_history_clear (out);
   out->cursor_overlay_presented_visible = false;
   out->present_needs_full_damage = true;
 }
@@ -945,6 +1116,56 @@ pwayl_damage_rects_touch_or_overlap (const struct pwayl_damage_rect *a,
 	  && a->y <= b->y + b->height
 	  && b->y <= a->y + a->height);
 }
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+static void
+pwayl_damage_rect_clear (struct pwayl_damage_rect *rect)
+{
+  rect->valid = false;
+  rect->x = rect->y = rect->width = rect->height = 0;
+}
+
+static uintmax_t
+pwayl_damage_rect_pixels (const struct pwayl_damage_rect *rect)
+{
+  return rect->valid && rect->width > 0 && rect->height > 0
+    ? (uintmax_t) rect->width * rect->height : 0;
+}
+
+void
+pwayl_damage_region_bounds (struct pwayl_frame_output *out,
+			 const struct pwayl_damage_region *region,
+			 struct pwayl_damage_rect *bounds)
+{
+  pwayl_damage_rect_clear (bounds);
+  if (region->full)
+    {
+      pwayl_damage_rect_set_full (out, bounds);
+      return;
+    }
+
+  for (int i = 0; i < region->nrects; ++i)
+    pwayl_damage_rect_union (bounds, &region->rects[i]);
+}
+
+static uintmax_t
+pwayl_damage_region_pixels (struct pwayl_frame_output *out,
+			 const struct pwayl_damage_region *region)
+{
+  uintmax_t pixels = 0;
+
+  if (region->full)
+    {
+      struct pwayl_damage_rect full;
+      pwayl_damage_rect_set_full (out, &full);
+      return pwayl_damage_rect_pixels (&full);
+    }
+
+  for (int i = 0; i < region->nrects; ++i)
+    pixels += pwayl_damage_rect_pixels (&region->rects[i]);
+  return pixels;
+}
+#endif
 
 static bool
 pwayl_damage_region_add_rect (struct pwayl_frame_output *out,
@@ -1151,9 +1372,45 @@ pwayl_current_frame_damage (struct frame *f,
   return pwayl_damage_region_valid (damage);
 }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
 static void
-pwayl_remember_presented_damage (struct pwayl_frame_output *out)
+pwayl_note_frame_present_queued (struct pwayl_frame_output *out,
+			      const struct pwayl_damage_region *damage)
 {
+  struct pwayl_damage_rect bounds;
+
+  if (!out || !damage || !pwayl_damage_region_valid (damage))
+    return;
+
+  pwayl_damage_region_bounds (out, damage, &bounds);
+  if (pwayl_damage_region_is_full (damage))
+    {
+      out->present_queue_full_count++;
+      out->present_queue_full_pixels
+	+= pwayl_damage_region_pixels (out, damage);
+    }
+  else
+    {
+      out->present_queue_area_count++;
+      out->present_queue_area_pixels
+	+= pwayl_damage_region_pixels (out, damage);
+    }
+
+  out->present_queue_last_x = bounds.x;
+  out->present_queue_last_y = bounds.y;
+  out->present_queue_last_width = bounds.width;
+  out->present_queue_last_height = bounds.height;
+}
+#endif
+
+static void
+pwayl_remember_presented_damage (struct pwayl_frame_output *out,
+			      const struct pwayl_damage_region *damage)
+{
+  for (int i = PWAYL_DAMAGE_HISTORY_SIZE - 1; i > 0; --i)
+    out->damage_history[i] = out->damage_history[i - 1];
+  out->damage_history[0] = *damage;
+
   pwayl_damage_region_clear (&out->damage);
   out->render_dirty = false;
 
@@ -1175,6 +1432,45 @@ pwayl_remember_presented_damage (struct pwayl_frame_output *out)
     }
 }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+void
+pwayl_note_present_draw (struct pwayl_frame_output *out,
+		      const struct pwayl_damage_region *damage)
+{
+  struct pwayl_damage_rect bounds;
+
+  if (!out)
+    return;
+
+  pwayl_damage_region_bounds (out, damage, &bounds);
+  out->present_draw_count++;
+  out->present_draw_pixels += pwayl_damage_region_pixels (out, damage);
+  if (pwayl_damage_region_is_full (damage))
+    out->present_draw_full_clip_count++;
+  out->present_draw_last_x = bounds.x;
+  out->present_draw_last_y = bounds.y;
+  out->present_draw_last_width = bounds.width;
+  out->present_draw_last_height = bounds.height;
+}
+#endif
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+static void
+pwayl_note_present_commit (struct pwayl_frame_output *out,
+		      const struct pwayl_damage_region *damage)
+{
+  struct pwayl_damage_rect bounds;
+
+  pwayl_damage_region_bounds (out, damage, &bounds);
+  out->present_commit_count++;
+  out->present_commit_pixels += pwayl_damage_region_pixels (out, damage);
+  out->present_commit_last_x = bounds.x;
+  out->present_commit_last_y = bounds.y;
+  out->present_commit_last_width = bounds.width;
+  out->present_commit_last_height = bounds.height;
+}
+#endif
+
 static void
 pwayl_present_transaction_init (struct pwayl_present_transaction *tx,
 				struct frame *f,
@@ -1186,6 +1482,9 @@ pwayl_present_transaction_init (struct pwayl_present_transaction *tx,
   tx->frame_damage = *frame_damage;
   pwayl_damage_region_clear (&tx->surface_damage);
   tx->frame_callback = NULL;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  tx->feedback = NULL;
+#endif
 }
 
 static void
@@ -1193,6 +1492,9 @@ pwayl_present_transaction_prepare_commit (struct pwayl_present_transaction *tx)
 {
   struct pwayl_frame_output *out = tx->out;
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  tx->feedback = pwayl_request_presentation_feedback (tx->frame);
+#endif
   if (!out->frame_callback && out->surface)
     {
       tx->frame_callback = wl_surface_frame (out->surface);
@@ -1221,6 +1523,9 @@ pwayl_present_transaction_finish (struct pwayl_present_transaction *tx)
       tx->frame_callback = NULL;
     }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  tx->feedback = NULL;
+#endif
   out->surface_mapped = true;
   out->surface_regions_dirty = false;
   /* This present published full buffer damage when the flag was set (see
@@ -1228,12 +1533,15 @@ pwayl_present_transaction_finish (struct pwayl_present_transaction *tx)
      retained composite is fully refreshed; the per-frame damage chain is
      continuous again.  */
   out->present_needs_full_damage = false;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  pwayl_note_present_commit (out, &tx->surface_damage);
+#endif
   pwayl_display_info_flush (out->display_info);
 
   /* We touched GL state behind Skia's back; resync lazily before its next
      draw instead of paying resetContext on cursor-only presents.  */
   pwayl_mark_skia_gl_state_dirty (out);
-  pwayl_remember_presented_damage (out);
+  pwayl_remember_presented_damage (out, &tx->frame_damage);
 }
 
 bool
@@ -1281,7 +1589,7 @@ pwayl_commit_surface_wait_for_configure (struct pwayl_frame_output *out)
 /* A roundtrip outside pwayl_read_socket: the events it dispatches wait
    in the queues read_socket flushes, so have the command loop read the
    connection soon.  */
-static int
+int
 pwayl_roundtrip (struct pwayl_display_info *dpyinfo)
 {
   int result = wl_display_roundtrip (dpyinfo->display);
@@ -1397,6 +1705,9 @@ pwayl_present_or_defer_frame (struct frame *f)
 					   * 1000000))) > 0)
 	{
 	  pwayl_destroy_frame_callback (out);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+	  out->frame_callback_timeout_count++;
+#endif
 	}
     }
 
@@ -1404,6 +1715,10 @@ pwayl_present_or_defer_frame (struct frame *f)
   if ((blocked && pwayl_frame_damage_pending_p (out))
       || (buffer_flipping_blocked_p () && out->surface_regions_dirty))
     {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      if (out->frame_callback && !out->pending_present)
+	out->frame_callback_deferred_count++;
+#endif
       out->pending_present = true;
       return false;
     }
@@ -1423,8 +1738,15 @@ pwayl_present_or_defer_frame (struct frame *f)
       return true;
     }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  pwayl_note_frame_present_queued (out, &damage);
+#endif
   if (blocked)
     {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      if (out->frame_callback && !out->pending_present)
+	out->frame_callback_deferred_count++;
+#endif
       out->pending_present = true;
       return false;
     }
@@ -1534,6 +1856,10 @@ pwayl_activation_token_done (void *data,
 
   if (dpyinfo)
     {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      dpyinfo->activation_done_count++;
+#endif
+
       if (dpyinfo->activation && record->frame)
 	{
 	  struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (record->frame);
@@ -1547,8 +1873,13 @@ pwayl_activation_token_done (void *data,
 	      && strlen (activation_token)
 	      <= pwayl_request_string_max_bytes
 		   (PWAYL_ACTIVATION_ACTIVATE_SURFACE_BYTES))
-	    xdg_activation_v1_activate (dpyinfo->activation,
-					activation_token, out->surface);
+	    {
+	      xdg_activation_v1_activate (dpyinfo->activation,
+					  activation_token, out->surface);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+	      dpyinfo->activation_activate_count++;
+#endif
+	    }
 	}
     }
 
@@ -1595,6 +1926,9 @@ pwayl_request_activation (struct frame *f)
   xdg_activation_token_v1_set_surface (record->token, out->surface);
   xdg_activation_token_v1_set_app_id (record->token, EMACS_CLASS);
   xdg_activation_token_v1_commit (record->token);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  dpyinfo->activation_request_count++;
+#endif
   pwayl_display_info_flush (dpyinfo);
 }
 
@@ -1837,6 +2171,9 @@ pwayl_xdg_output_done (void *data, struct zxdg_output_v1 *xdg_output)
 {
   struct pwayl_monitor *monitor = data;
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  monitor->xdg_done = true;
+#endif
   monitor->pending = false;
   pwayl_update_display_scale (monitor->display_info);
 }
@@ -4022,6 +4359,16 @@ pwayl_registry_global (void *data, struct wl_registry *registry, uint32_t name,
 	   monitor = monitor->next)
 	pwayl_create_monitor_xdg_output (monitor);
     }
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  else if (!strcmp (interface, wp_presentation_interface.name))
+    {
+      dpyinfo->presentation
+	= wl_registry_bind (registry, name, &wp_presentation_interface,
+			    version < 2 ? version : 2);
+      wp_presentation_add_listener (dpyinfo->presentation,
+				    &pwayl_presentation_listener, dpyinfo);
+    }
+#endif
   else if (!strcmp (interface, xdg_activation_v1_interface.name))
     dpyinfo->activation
       = wl_registry_bind (registry, name, &xdg_activation_v1_interface, 1);
@@ -4770,6 +5117,9 @@ pwayl_make_frame_invisible (struct frame *f)
 
   block_input ();
   pwayl_destroy_frame_callback (out);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  pwayl_destroy_presentation_feedbacks (out);
+#endif
   out->pending_present = false;
   pwayl_invalidate_presented_state (out);
   pwayl_note_full_damage (f);
@@ -4788,6 +5138,9 @@ pwayl_make_frame_invisible (struct frame *f)
       pwayl_render_drop_present_buffers (out);
       pwayl_destroy_xdg_role (out);
       out->surface_mapped = false;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      out->surface_unmap_count++;
+#endif
 
       if (out->subsurface && parent && FRAME_LIVE_P (parent)
 	  && FRAME_PWAYL_SURFACE (parent))
@@ -4899,6 +5252,9 @@ pwayl_iconify_frame (struct frame *f)
 
   block_input ();
   xdg_toplevel_set_minimized (out->xdg_toplevel);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  out->minimize_request_count++;
+#endif
   out->minimize_requested = true;
   pwayl_display_info_flush (out->display_info);
 
@@ -4993,6 +5349,9 @@ pwayl_reparent_frame (struct frame *f, Lisp_Object new_value)
   if (out->display_info->highlight_frame == f)
     out->display_info->highlight_frame = NULL;
   pwayl_destroy_frame_callback (out);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  pwayl_destroy_presentation_feedbacks (out);
+#endif
   pwayl_teardown_surface (f);
 
   /* Clear the per-generation surface state pwayl_make_surface expects fresh.
@@ -5001,6 +5360,9 @@ pwayl_reparent_frame (struct frame *f, Lisp_Object new_value)
      mandatory initial configure -- need clearing here.  */
   out->surface_role = PWAYL_SURFACE_ROLE_NONE;
   out->surface_mapped = false;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  out->surface_unmap_count++;
+#endif
   out->pending_present = false;
   out->configured = false;
   out->configured_width = out->configured_height = 0;
@@ -5009,6 +5371,9 @@ pwayl_reparent_frame (struct frame *f, Lisp_Object new_value)
   out->popup_grabbed = out->popup_grab_requested = out->popup_done = false;
   out->toplevel_size_dictated = false;
   out->decoration_mode = out->decoration_requested_mode = 0;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  out->decoration_configure_count = 0;
+#endif
   pwayl_invalidate_presented_state (out);
   pwayl_note_full_damage (f);
 
@@ -5095,6 +5460,9 @@ pwayl_destroy_window (struct frame *f)
 	pwayl_selection_cancel_frame_dnd (dpyinfo, f);
       pwayl_activation_forget_frame (f);
       pwayl_destroy_frame_callback (out);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      pwayl_destroy_presentation_feedbacks (out);
+#endif
       if (out->visible_bell_timer)
 	{
 	  cancel_atimer (out->visible_bell_timer);
@@ -8162,6 +8530,13 @@ pwayl_destroy_display_globals (struct pwayl_display_info *dpyinfo)
       zxdg_output_manager_v1_destroy (dpyinfo->xdg_output_manager);
       dpyinfo->xdg_output_manager = NULL;
     }
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  if (dpyinfo->presentation)
+    {
+      wp_presentation_destroy (dpyinfo->presentation);
+      dpyinfo->presentation = NULL;
+    }
+#endif
   if (dpyinfo->linux_dmabuf)
     {
       zwp_linux_dmabuf_v1_destroy (dpyinfo->linux_dmabuf);
@@ -8678,6 +9053,10 @@ get_keysym_name (int keysym)
   return buffer;
 }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+#include "pwaylterm-tests.inc"
+#endif /* PWAYL_SKIA_TEST_HOOKS */
+
 
 /***********************************************************************
 		     GC marking and initialization
@@ -8762,6 +9141,20 @@ syms_of_pwaylterm (void)
   DEFVAR_LISP ("x-toolkit-scroll-bars", Vx_toolkit_scroll_bars,
 	       doc: /* SKIP: real doc in xterm.c.  */);
   Vx_toolkit_scroll_bars = Qnil;
+
+  DEFVAR_BOOL ("pwayl-partial-present", pwayl_partial_present,
+	       doc: /* Non-nil means a present copies only the changed regions.
+When nil, each present copies the whole frame.  When non-nil, it copies
+only what changed since that buffer was last shown, which saves GPU
+work.  This is experimental; leave it nil if you see rendering
+artifacts.  */);
+  pwayl_partial_present = false;
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  pwayl_defsubr_pwaylterm_tests ();
+  pwayl_defsubr_pwaylskia_tests ();
+  pwayl_defsubr_pwaylim_tests ();
+#endif
 
   Fprovide (Qpwayl, Qnil);
 }

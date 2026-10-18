@@ -165,7 +165,11 @@ buffered input-event queue.
 * Testing
 
 test/lisp/term/pwayl-win-tests.el holds pure-Lisp tests for the menu and
-tooltip geometry code; they run in batch on any Wayland build.
+tooltip geometry code; they run in batch on any Wayland build.  The
+development-only integration suite (test/src/pwaylterm-tests.el)
+exercises rendering and presentation through DEFUNs compiled in with
+'--enable-pwayl-skia-test-hooks' (textually included from
+pwayl*-tests.inc); it needs a live compositor.
 
 
 This file is part of GNU Emacs.

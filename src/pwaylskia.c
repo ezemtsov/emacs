@@ -61,6 +61,8 @@ struct pwayl_present_buffer
   unsigned int fbo, tex;
   int width, height;
   bool has_alpha;
+  /* Presents since its contents were drawn, 0 while it has none.  */
+  int age;
   /* The compositor holds it.  */
   bool busy;
 };
@@ -262,6 +264,7 @@ pwayl_recreate_skia_surface_for_render_target (struct pwayl_frame_output *out)
   out->skia.surface = new_surface;
   out->skia.canvas = skia_surface_get_canvas (new_surface);
   skia_gl_context_reset (out->display_info->skia.gl_context);
+  pwayl_damage_history_clear (out);
   if (old_surface)
     skia_surface_destroy (old_surface);
 
@@ -1345,6 +1348,66 @@ pwayl_acquire_present_buffer (struct frame *f)
   return NULL;
 }
 
+/* Set REPAIR_DAMAGE to what the window buffer of F's present lacks.  */
+static void
+pwayl_present_buffer_repair_damage
+  (struct frame *f, const struct pwayl_damage_region *frame_damage,
+   struct pwayl_damage_region *repair_damage)
+{
+  struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
+  int age;
+
+  *repair_damage = *frame_damage;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  out->present_last_buffer_age = -1;
+#endif
+  /* A resize left the damage history stale.  Repair the whole buffer
+     until a present rebuilds the history.  */
+  if (out->present_needs_full_damage)
+    {
+      pwayl_damage_region_set_full (repair_damage);
+      return;
+    }
+  if (!pwayl_partial_present)
+    {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      out->present_last_buffer_age = -3;
+#endif
+      pwayl_damage_region_set_full (repair_damage);
+      return;
+    }
+  if (pwayl_frame_alpha (f) < 1.0
+      || pwayl_damage_region_is_full (frame_damage))
+    {
+      pwayl_damage_region_set_full (repair_damage);
+      return;
+    }
+  age = out->skia.present_buffer->age;
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  out->present_last_buffer_age = age;
+#endif
+  if (age <= 0 || age > PWAYL_DAMAGE_HISTORY_SIZE + 1)
+    {
+      pwayl_damage_region_set_full (repair_damage);
+      return;
+    }
+
+  for (int i = 0; i < age - 1; ++i)
+    {
+      if (!pwayl_damage_region_valid (&out->damage_history[i]))
+	{
+	  pwayl_damage_region_set_full (repair_damage);
+	  return;
+	}
+
+      pwayl_damage_region_add_region (out, repair_damage,
+				   &out->damage_history[i]);
+      if (pwayl_damage_region_is_full (repair_damage))
+	return;
+    }
+}
+
 static void
 pwayl_blit_damage_rect (struct pwayl_frame_output *out,
 			const struct pwayl_damage_rect *damage)
@@ -1398,7 +1461,8 @@ pwayl_present_transaction_draw_buffer (struct pwayl_present_transaction *tx)
     return false;
 
   struct pwayl_damage_region repair_damage;
-  pwayl_damage_region_set_full (&repair_damage);
+  pwayl_present_buffer_repair_damage (tx->frame, &tx->frame_damage,
+				      &repair_damage);
 
   /* Skia leaves the scissor test on with its last clip box, which a blit
      honors on the destination.  */
@@ -1406,6 +1470,9 @@ pwayl_present_transaction_draw_buffer (struct pwayl_present_transaction *tx)
   if (!(tx->alpha < 1.0
 	&& pwayl_alpha_blit_framebuffer (tx->frame, tx->alpha)))
     pwayl_blit_damage_region (out, &repair_damage);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  pwayl_note_present_draw (out, &repair_damage);
+#endif
 
   pwayl_draw_cursor_overlay (tx->frame);
   return true;
@@ -1431,6 +1498,10 @@ pwayl_present_transaction_commit_buffer (struct pwayl_present_transaction *tx)
 				damage->rects[i].height);
   wl_surface_commit (out->surface);
 
+  for (int i = 0; i < PWAYL_PRESENT_BUFFERS; ++i)
+    if (out->skia.present_buffers[i] && out->skia.present_buffers[i]->age)
+      out->skia.present_buffers[i]->age++;
+  buffer->age = 1;
   buffer->busy = true;
 }
 
@@ -1529,6 +1600,54 @@ pwayl_draw_cursor_overlay (struct frame *f)
   glDisable (GL_SCISSOR_TEST);
 }
 
+static void
+pwayl_note_copy_area_path (struct pwayl_frame_output *out,
+			const struct pwayl_damage_rect *dst_rect,
+			bool gl_path, bool success)
+{
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  if (!out)
+    return;
+
+  if (success)
+    {
+      if (gl_path)
+	out->copy_area_gl_count++;
+      else
+	out->copy_area_fallback_count++;
+
+      if (dst_rect && dst_rect->valid)
+	{
+	  out->copy_area_last_x = dst_rect->x;
+	  out->copy_area_last_y = dst_rect->y;
+	  out->copy_area_last_width = dst_rect->width;
+	  out->copy_area_last_height = dst_rect->height;
+	}
+    }
+  else
+    out->copy_area_failure_count++;
+#else
+  (void) out;
+  (void) dst_rect;
+  (void) gl_path;
+  (void) success;
+#endif
+}
+
+/* Record a clean copy decline: the copy lay outside the render
+   target, so the caller repaints instead.  Distinct from a copy
+   failure, which is an unexpected GL/Skia error.  */
+static void
+pwayl_note_copy_area_declined (struct pwayl_frame_output *out)
+{
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  if (out)
+    out->copy_area_declined_count++;
+#else
+  (void) out;
+#endif
+}
+
 /* Fill SRC_RECT and DST_RECT for copying WIDTH x HEIGHT device pixels
    from SRC to DST within OUT's render target; false when either lies
    outside it.  */
@@ -1588,6 +1707,9 @@ pwayl_copy_surface_area_gl (struct frame *f, int src_x, int src_y,
 	 scroll copies that happen before normal Skia drawing resumes.  */
       skia_surface_flush (out->skia.surface);
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      out->copy_area_prepare_count++;
+#endif
       if (batched)
 	out->skia.copy_batch_ready = true;
     }
@@ -1640,7 +1762,10 @@ pwayl_copy_surface_area_gl (struct frame *f, int src_x, int src_y,
   if (!ok && batched)
     pwayl_finish_copy_batch (out);
   if (ok)
-    pwayl_note_device_damage_rect (f, &dst_rect);
+    {
+      pwayl_note_device_damage_rect (f, &dst_rect);
+      pwayl_note_copy_area_path (out, &dst_rect, true, true);
+    }
   return ok;
 }
 
@@ -1672,11 +1797,17 @@ pwayl_copy_surface_area (struct frame *f, int src_x, int src_y,
     return true;
 
   if (!pwayl_skia_make_current (f))
-    return false;
+    {
+      pwayl_note_copy_area_path (out, NULL, false, false);
+      return false;
+    }
 
   canvas = pwayl_begin_skia_clip (f);
   if (!canvas)
-    return false;
+    {
+      pwayl_note_copy_area_path (out, NULL, false, false);
+      return false;
+    }
 
   /* Commit pending draws so the snapshot reflects current pixels.  */
   skia_surface_flush (surface);
@@ -1721,11 +1852,21 @@ pwayl_copy_surface_area (struct frame *f, int src_x, int src_y,
 	  pwayl_note_damage (f, dst_left, dst_top,
 				 dst_right - dst_left,
 				 dst_bottom - dst_top);
+	  pwayl_note_copy_area_path (out, &dst_rect, false, true);
 	  copied = true;
 	}
     }
 
   pwayl_end_skia_clip (f);
+  if (!copied)
+    {
+      /* A decline is a clean, intended outcome (the caller repaints);
+	 only an actual snapshot/draw error is a failure.  */
+      if (declined)
+	pwayl_note_copy_area_declined (out);
+      else
+	pwayl_note_copy_area_path (out, NULL, false, false);
+    }
   return copied;
 }
 
@@ -2679,3 +2820,7 @@ pwayl_render_release_display (struct pwayl_display_info *dpyinfo)
     }
   pwayl_close_present_device (dpyinfo);
 }
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+#include "pwaylskia-tests.inc"
+#endif /* PWAYL_SKIA_TEST_HOOKS */

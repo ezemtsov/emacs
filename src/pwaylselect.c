@@ -1497,7 +1497,12 @@ pwayl_selection_handle_pending_dnd (struct pwayl_display_info *dpyinfo)
   pwayl_dnd_clear (dpyinfo);
 
   if (!NILP (value))
-    pwayl_enqueue_drag_n_drop (frame, time, x, y, Fcons (kind, value));
+    {
+#ifdef PWAYL_SKIA_TEST_HOOKS
+      dpyinfo->dnd_drop_count++;
+#endif
+      pwayl_enqueue_drag_n_drop (frame, time, x, y, Fcons (kind, value));
+    }
 }
 
 
@@ -2418,6 +2423,10 @@ the glyph row under the pointer does.  */)
   return unbind_to (count, result);
 }
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+#include "pwaylselect-tests.inc"
+#endif /* PWAYL_SKIA_TEST_HOOKS */
+
 void
 syms_of_pwaylselect (void)
 {
@@ -2438,4 +2447,7 @@ syms_of_pwaylselect (void)
   defsubr (&Spwayl_selection_owner_p);
   defsubr (&Spwayl_selection_exists_p);
   defsubr (&Spwayl_begin_drag);
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  pwayl_defsubr_pwaylselect_tests ();
+#endif
 }

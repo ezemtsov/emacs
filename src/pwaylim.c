@@ -713,6 +713,9 @@ pwayl_text_input_enter (void *data, struct zwp_text_input_v3 *text_input,
   struct frame *f = pwayl_surface_to_frame (dpyinfo, surface);
   struct frame *focus = pwayl_effective_focus_frame (f);
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  dpyinfo->text_input_enter_count++;
+#endif
   if (focus)
     pwayl_text_input_focus_in (dpyinfo, f, focus);
 }
@@ -725,6 +728,9 @@ pwayl_text_input_leave (void *data, struct zwp_text_input_v3 *text_input,
   struct frame *f = pwayl_surface_to_frame (dpyinfo, surface);
   struct frame *focus = pwayl_effective_focus_frame (f);
 
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  dpyinfo->text_input_leave_count++;
+#endif
   pwayl_text_input_focus_out (dpyinfo, f, focus);
 }
 
@@ -742,6 +748,9 @@ pwayl_text_input_preedit_string (void *data,
   dpyinfo->text_input_preedit_cursor_begin = cursor_begin;
   dpyinfo->text_input_preedit_cursor_end = cursor_end;
   dpyinfo->text_input_preedit_pending = true;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  dpyinfo->text_input_preedit_count++;
+#endif
 }
 
 static void
@@ -755,6 +764,9 @@ pwayl_text_input_commit_string (void *data,
   xfree (dpyinfo->text_input_commit);
   dpyinfo->text_input_commit = xstrdup (text ? text : "");
   dpyinfo->text_input_commit_pending = true;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  dpyinfo->text_input_commit_count++;
+#endif
 }
 
 static void
@@ -768,6 +780,9 @@ pwayl_text_input_delete_surrounding_text (void *data,
   pwayl_text_input_note_current_pending_target (dpyinfo);
   dpyinfo->text_input_delete_before = before_length;
   dpyinfo->text_input_delete_after = after_length;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  dpyinfo->text_input_delete_count++;
+#endif
 }
 
 static void
@@ -779,6 +794,9 @@ pwayl_text_input_done (void *data, struct zwp_text_input_v3 *text_input,
   pwayl_text_input_note_current_pending_target (dpyinfo);
   dpyinfo->text_input_done_serial = serial;
   dpyinfo->text_input_pending_done = true;
+#ifdef PWAYL_SKIA_TEST_HOOKS
+  dpyinfo->text_input_done_count++;
+#endif
 }
 
 static const struct zwp_text_input_v3_listener pwayl_text_input_listener = {
@@ -931,3 +949,7 @@ pwayl_text_input_init (void)
 {
   register_textconv_interface (&pwayl_text_conversion_interface);
 }
+
+#ifdef PWAYL_SKIA_TEST_HOOKS
+#include "pwaylim-tests.inc"
+#endif /* PWAYL_SKIA_TEST_HOOKS */
