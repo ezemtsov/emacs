@@ -46,6 +46,7 @@ EXFUN (Fpwayl_skia_test_cursor_state, 1);
 EXFUN (Fpwayl_skia_test_set_cursor, 2);
 EXFUN (Fpwayl_skia_test_pointer_focus_clear, 1);
 EXFUN (Fpwayl_skia_test_focus_ownership, 1);
+EXFUN (Fpwayl_skia_test_key_event, 4);
 EXFUN (Fpwayl_surface_test_state, 1);
 
 /* The event queue, for the input method tests in pwaylim-tests.inc.  */
@@ -1101,6 +1102,92 @@ pwayl_monitor_height (struct pwayl_monitor *monitor)
 	  : monitor->height);
 }
 
+/* The modifier bits pwayl_keyboard_modifiers sets, as a list of symbols.  */
+static Lisp_Object
+pwayl_test_event_modifiers (int modifiers)
+{
+  Lisp_Object result = Qnil;
+
+  if (modifiers & super_modifier)
+    result = Fcons (intern_c_string ("super"), result);
+  if (modifiers & meta_modifier)
+    result = Fcons (intern_c_string ("meta"), result);
+  if (modifiers & ctrl_modifier)
+    result = Fcons (intern_c_string ("control"), result);
+  if (modifiers & shift_modifier)
+    result = Fcons (intern_c_string ("shift"), result);
+  return result;
+}
+
+DEFUN ("pwayl-skia-test-key-event", Fpwayl_skia_test_key_event,
+       Spwayl_skia_test_key_event, 1, 4, 0,
+       doc: /* Return the event for evdev keycode KEY on a scratch keyboard.
+HELD is a list of evdev keycodes held down while KEY is pressed, and
+LAYOUT the xkb layout, "us" by default.  The value is a plist with :kind
+(`ascii-keystroke', `multibyte-char-keystroke' or `non-ascii-keystroke'),
+:code and :modifiers for the event queued on FRAME, or nil if none was.
+This is only available in PWAYL_SKIA_TEST_HOOKS builds.  */)
+  (Lisp_Object key, Lisp_Object held, Lisp_Object layout, Lisp_Object frame)
+{
+  struct frame *f = decode_window_system_frame (frame);
+  struct pwayl_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
+  struct xkb_state *live_state = dpyinfo->xkb_state;
+  struct xkb_compose_state *live_compose = dpyinfo->xkb_compose_state;
+  int start = pwayl_test_evq_count ();
+
+  CHECK_FIXNAT (key);
+  for (Lisp_Object tail = held; CONSP (tail); tail = XCDR (tail))
+    CHECK_FIXNAT (XCAR (tail));
+  if (!NILP (layout))
+    CHECK_STRING (layout);
+  if (!dpyinfo->xkb_context)
+    error ("The display has no xkb context");
+
+  /* The environment must not pick the rules, model or options.  */
+  struct xkb_rule_names names
+    = { .rules = "evdev", .model = "pc105",
+	.layout = NILP (layout) ? "us" : SSDATA (layout), .options = "" };
+  struct xkb_keymap *keymap
+    = xkb_keymap_new_from_names (dpyinfo->xkb_context, &names,
+				 XKB_KEYMAP_COMPILE_NO_FLAGS);
+  if (!keymap)
+    error ("Cannot compile the xkb layout %s", names.layout);
+  struct xkb_state *state = xkb_state_new (keymap);
+  if (!state)
+    {
+      xkb_keymap_unref (keymap);
+      error ("Cannot create an xkb state");
+    }
+
+  /* Wayland/evdev keycodes are offset by 8 from xkb keycodes.  */
+  for (Lisp_Object tail = held; CONSP (tail); tail = XCDR (tail))
+    xkb_state_update_key (state, XFIXNAT (XCAR (tail)) + 8, XKB_KEY_DOWN);
+
+  /* The scratch state stands in for the seat keyboard; compose is left
+     out so a pending sequence cannot swallow KEY.  */
+  dpyinfo->xkb_state = state;
+  dpyinfo->xkb_compose_state = NULL;
+  bool sent = pwayl_send_key_event (dpyinfo, f, XFIXNAT (key), 0);
+  dpyinfo->xkb_state = live_state;
+  dpyinfo->xkb_compose_state = live_compose;
+  xkb_state_unref (state);
+  xkb_keymap_unref (keymap);
+  if (!sent)
+    return Qnil;
+
+  struct input_event ie = pwayl_test_evq_at (start)->ie;
+  pwayl_evq_truncate (start);
+  const char *kind = (ie.kind == NON_ASCII_KEYSTROKE_EVENT
+		      ? "non-ascii-keystroke"
+		      : ie.kind == ASCII_KEYSTROKE_EVENT
+		      ? "ascii-keystroke" : "multibyte-char-keystroke");
+  return CALLN (Flist,
+		intern_c_string (":kind"), intern_c_string (kind),
+		intern_c_string (":code"), make_fixnum (ie.code),
+		intern_c_string (":modifiers"),
+		pwayl_test_event_modifiers (ie.modifiers));
+}
+
 DEFUN ("pwayl-surface-test-state", Fpwayl_surface_test_state,
        Spwayl_surface_test_state, 0, 1, 0,
        doc: /* Return Wayland surface role state for FRAME.  */)
@@ -1315,5 +1402,6 @@ pwayl_defsubr_pwaylterm_tests (void)
   defsubr (&Spwayl_skia_test_set_cursor);
   defsubr (&Spwayl_skia_test_pointer_focus_clear);
   defsubr (&Spwayl_skia_test_focus_ownership);
+  defsubr (&Spwayl_skia_test_key_event);
   defsubr (&Spwayl_surface_test_state);
 }
