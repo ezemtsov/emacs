@@ -96,6 +96,8 @@
                   (spec &optional frame))
 (declare-function pwayl-skia-test-image-resource-keys "pwaylterm.c"
                   (frame first-spec second-spec))
+(declare-function pwayl-skia-test-key-event "pwaylterm.c"
+                  (key &optional held layout frame))
 (declare-function pwayl-skia-test-face-at-buffer-position "pwaylterm.c"
                   (position &optional window))
 (declare-function pwayl-skia-test-framebuffer-color-counts "pwaylterm.c"
@@ -1739,6 +1741,37 @@ Skip unless the compositor supports ext-background-effect-v1."
      (plist-get (pwayl-surface-test-state frame) :keyboard)
      "The seat has no keyboard")
     (should (pwayl-skia-test-focus-ownership frame))))
+
+(ert-deftest pwayl-tests/key-event-shift-tab-is-iso-lefttab ()
+  (let ((frame (pwayl-tests--live-frame 'pwayl-skia-test-key-event)))
+    ;; KEY_TAB is 15 and KEY_LEFTSHIFT is 42.  Tab is the <tab> function
+    ;; key, as under X; Shift selects the ISO_Left_Tab keysym.
+    (should (equal (pwayl-skia-test-key-event 15 nil nil frame)
+                   '(:kind non-ascii-keystroke :code #xff09
+                     :modifiers nil)))
+    (should (equal (pwayl-skia-test-key-event 15 '(42) nil frame)
+                   '(:kind non-ascii-keystroke :code #xfe20
+                     :modifiers (shift))))
+    ;; common-win.el turns the S-iso-lefttab keyboard.c makes of it into
+    ;; the backtab key that terminals send for Shift+Tab.
+    (should (equal (with-selected-frame frame
+                     (lookup-key local-function-key-map [S-iso-lefttab]))
+                   [backtab]))))
+
+(ert-deftest pwayl-tests/key-event-without-character-is-a-function-key ()
+  (let ((frame (pwayl-tests--live-frame 'pwayl-skia-test-key-event)))
+    ;; KEY_HENKAN is 92, Henkan in every layout.
+    (should (equal (pwayl-skia-test-key-event 92 nil nil frame)
+                   '(:kind non-ascii-keystroke :code #xff23
+                     :modifiers nil)))))
+
+(ert-deftest pwayl-tests/key-event-iso-level-shift-is-a-modifier ()
+  (let ((frame (pwayl-tests--live-frame 'pwayl-skia-test-key-event)))
+    ;; KEY_RIGHTALT is 100; the de layout gives it ISO_Level3_Shift,
+    ;; which queues nothing itself and selects @ on KEY_Q (16).
+    (should-not (pwayl-skia-test-key-event 100 nil "de" frame))
+    (should (equal (pwayl-skia-test-key-event 16 '(100) "de" frame)
+                   '(:kind ascii-keystroke :code ?@ :modifiers nil)))))
 
 (ert-deftest pwayl-tests/selection-write-timeout ()
   (pwayl-tests--skip-unless
