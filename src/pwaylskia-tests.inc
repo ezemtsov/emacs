@@ -428,7 +428,7 @@ DEFUN ("pwayl-skia-test-framebuffer-size", Fpwayl_skia_test_framebuffer_size,
        doc: /* Return Skia GL framebuffer size diagnostics for FRAME.
 The value is a list (RENDER-WIDTH RENDER-HEIGHT TEXTURE-WIDTH TEXTURE-HEIGHT
 FRAME-WIDTH FRAME-HEIGHT SCALE).  Sizes are device pixels; SCALE is the
-fractional output scale as a float.  */)
+scale FRAME is laid out at, as a float.  */)
   (Lisp_Object frame)
 {
   struct frame *f = decode_window_system_frame (frame);
@@ -619,8 +619,8 @@ the red pixels in device coordinates, or nil.  */)
 
 DEFUN ("pwayl-skia-test-pixel-at", Fpwayl_skia_test_pixel_at,
        Spwayl_skia_test_pixel_at, 3, 3, 0,
-       doc: /* Return (R G B A) of FRAME's render framebuffer at logical
-X, Y.  */)
+       doc: /* Return (R G B A) of FRAME's render framebuffer at frame
+pixel X, Y.  */)
   (Lisp_Object frame, Lisp_Object x, Lisp_Object y)
 {
   struct frame *f = decode_window_system_frame (frame);

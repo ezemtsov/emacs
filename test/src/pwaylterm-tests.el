@@ -152,6 +152,8 @@
 (declare-function x-display-list "pwaylfns.c" ())
 (declare-function x-display-pixel-width "pwaylfns.c" (&optional terminal))
 (declare-function x-close-connection "pwaylfns.c" (terminal))
+(declare-function dynamic-setting-handle-config-changed-event
+                  "dynamic-setting" (event))
 
 
 (defun pwayl-tests--skip-unless (condition reason)
@@ -201,6 +203,20 @@ the caller."
      "The selected Wayland frame has no live Skia GL surface")
     frame))
 
+(defun pwayl-tests--sit-for (seconds)
+  "Dispatch events and redisplay for SECONDS.
+`sit-for' reads nothing while input is pending, so a queued
+`switch-frame' (a frame gaining focus) or a special event such as the
+`config-changed-event' some tests wait for would leave every wait
+spinning.  Read events instead: special events run their handlers
+inside `read-event', the others are dropped (the tests select frames
+explicitly)."
+  (let ((deadline (+ (float-time) seconds)))
+    (redisplay)
+    (while (< (float-time) deadline)
+      (let ((unread-command-events nil))
+        (read-event nil t (max 0.01 (- deadline (float-time))))))))
+
 (defun pwayl-tests--pump-frame (frame)
   "Force FRAME through redisplay and presentation."
   ;; Dispatch configure events before drawing a newly mapped surface.
@@ -209,7 +225,7 @@ the caller."
   (force-window-update frame)
   (redraw-frame frame)
   (redisplay t)
-  (sit-for 0.05)
+  (pwayl-tests--sit-for 0.05)
   (when (fboundp 'pwayl-skia-test-flush-frame)
     (pwayl-skia-test-flush-frame frame)))
 
@@ -492,6 +508,53 @@ static char *pwayl_tests_xpm[] = {
        '(queue-area-count draw-count present-count present-last-rect
          frame-callback-done-count feedback-supported)))))
 
+(ert-deftest pwayl-tests/skia-deferred-present-waits-for-redraw ()
+  "A deferred present waits while the frame is garbaged.
+The replaced render target holds nothing to show until redisplay
+redraws it, so the frame callback must not present it."
+  (let ((frame (pwayl-tests--live-frame
+                'pwayl-skia-test-force-surface-update
+                'pwayl-skia-test-presentation-stats
+                'pwayl-surface-test-state))
+        (buffer (get-buffer-create " *pwayl-deferred-present*"))
+        (deadline (+ (float-time) 5)))
+    (with-selected-frame frame
+      (switch-to-buffer buffer))
+    (pwayl-tests--pump-frame frame)
+    (unwind-protect
+        (let ((pending (lambda ()
+                         (plist-get (pwayl-surface-test-state frame)
+                                    :pending-present)))
+              (stat (lambda (key)
+                      (alist-get key (pwayl-skia-test-presentation-stats
+                                      frame)))))
+          ;; Redisplay faster than the compositor repaints until a
+          ;; present waits for a frame callback.
+          (while (and (not (funcall pending)) (< (float-time) deadline))
+            (with-current-buffer buffer
+              (insert "line\n"))
+            (redisplay t))
+          (pwayl-tests--skip-unless
+           (funcall pending) "No present was deferred behind a frame callback")
+          (pwayl-skia-test-presentation-stats frame t)
+          (should (pwayl-skia-test-force-surface-update frame))
+          ;; Dispatch the frame callback without redisplaying.
+          (setq deadline (+ (float-time) 2))
+          (while (and (zerop (funcall stat 'frame-callback-done-count))
+                      (< (float-time) deadline))
+            (sleep-for 0.02))
+          (pwayl-tests--skip-unless
+           (cl-plusp (funcall stat 'frame-callback-done-count))
+           "No frame callback arrived")
+          (should (zerop (funcall stat 'draw-count)))
+          (let ((surface (pwayl-surface-test-state frame)))
+            (should (plist-get surface :pending-present))
+            (should (plist-get surface :render-dirty))
+            (should (= (plist-get surface :damage-history-count) 0)))
+          (redisplay t)
+          (should (cl-plusp (funcall stat 'draw-count))))
+      (kill-buffer buffer))))
+
 (ert-deftest pwayl-tests/skia-display-gpu-resource-cache ()
   (let ((parent (pwayl-tests--live-frame
                  'pwayl-skia-test-flush-frame
@@ -689,7 +752,7 @@ static char *pwayl_tests_xpm[] = {
                 (setq step (1+ step))
                 (scroll-up-command step)
                 (redisplay t)
-                (sit-for 0.1)
+                (pwayl-tests--sit-for 0.1)
                 (pwayl-skia-test-flush-frame frame)
                 (let ((stats (pwayl-skia-test-presentation-stats frame nil)))
                   (should (= 0 (alist-get 'copy-fallback-count stats)))
@@ -2317,7 +2380,7 @@ states, and resolves the selected id against its pre-Lisp snapshot."
     (delete-terminal (frame-terminal frame) t)
     (should-not (member name (x-display-list)))
     ;; Poll input with no Wayland terminal left.
-    (sit-for 0.1)
+    (pwayl-tests--sit-for 0.1)
     (let ((new (make-frame-on-display name)))
       ;; Leave a live frame selected for whatever runs next.
       (select-frame new)
@@ -2329,7 +2392,7 @@ states, and resolves the selected id against its pre-Lisp snapshot."
   "Dispatch events until PREDICATE returns non-nil or SECONDS pass."
   (let ((deadline (+ (float-time) seconds)))
     (while (and (not (funcall predicate)) (< (float-time) deadline))
-      (sit-for 0.05))
+      (pwayl-tests--sit-for 0.05))
     (funcall predicate)))
 
 (ert-deftest pwayl-tests/suspended-toplevel-skips-redisplay ()
@@ -2381,6 +2444,733 @@ states, and resolves the selected id against its pre-Lisp snapshot."
            (pwayl-tests--wait-for suspended-p 10)
            "The compositor does not suspend minimized windows"))
       (delete-frame frame))))
+
+;;; Display scale across two outputs.
+;; These tests drive a sway with two outputs of different scales through
+;; swaymsg (SWAYSOCK in the environment) and skip anywhere else.
+
+(defvar pwayl-tests--font-render-count 0
+  "Number of `font-render' config-changed-events seen while counting.")
+
+(defun pwayl-tests--note-config-changed (event)
+  "Count EVENT when it is a `font-render' config-changed-event."
+  (when (eq (nth 1 event) 'font-render)
+    (cl-incf pwayl-tests--font-render-count)))
+
+(defun pwayl-tests--count-font-render-events (thunk)
+  "Return how many `font-render' events were dispatched while running THUNK."
+  (setq pwayl-tests--font-render-count 0)
+  (advice-add 'dynamic-setting-handle-config-changed-event :before
+              #'pwayl-tests--note-config-changed)
+  (unwind-protect
+      (funcall thunk)
+    (advice-remove 'dynamic-setting-handle-config-changed-event
+                   #'pwayl-tests--note-config-changed))
+  pwayl-tests--font-render-count)
+
+(defun pwayl-tests--swaymsg (&rest args)
+  "Run swaymsg with ARGS and return its output; signal an error on failure."
+  (with-temp-buffer
+    (let ((code (apply #'call-process "swaymsg" nil t nil args)))
+      (unless (eq code 0)
+        (error "Command swaymsg %S failed (%S): %s" args code
+               (string-trim (buffer-string))))
+      (buffer-string))))
+
+(defun pwayl-tests--swaymsg-json (type)
+  "Return the parsed JSON of `swaymsg -t TYPE'."
+  (json-parse-string (pwayl-tests--swaymsg "-t" type)
+                     :object-type 'alist :array-type 'list
+                     :null-object nil :false-object nil))
+
+(defun pwayl-tests--sway-outputs ()
+  "Return the active sway outputs as plists.
+Keys: :name, :scale, :x, :y, :width, :height (logical rect), :mode-width,
+:mode-height and :focused."
+  (let (outputs)
+    (dolist (output (pwayl-tests--swaymsg-json "get_outputs"))
+      (when (alist-get 'active output)
+        (let ((rect (alist-get 'rect output))
+              (mode (alist-get 'current_mode output)))
+          (push (list :name (alist-get 'name output)
+                      :scale (float (alist-get 'scale output))
+                      :x (alist-get 'x rect) :y (alist-get 'y rect)
+                      :width (alist-get 'width rect)
+                      :height (alist-get 'height rect)
+                      :mode-width (alist-get 'width mode)
+                      :mode-height (alist-get 'height mode)
+                      :focused (alist-get 'focused output))
+                outputs))))
+    (nreverse outputs)))
+
+(defun pwayl-tests--sway-output (outputs name)
+  "Return the plist of the output called NAME in OUTPUTS."
+  (seq-find (lambda (output) (equal (plist-get output :name) name))
+            outputs))
+
+(defun pwayl-tests--default-font-family (frame)
+  "Return the family of FRAME's default font."
+  (symbol-name (font-get (font-spec :name (frame-parameter frame 'font))
+                         :family)))
+
+(defun pwayl-tests--font-px (frame)
+  "Return the pixel size of FRAME's default font."
+  (aref (font-info (face-font 'default frame) frame) 2))
+
+(defun pwayl-tests--display-scale-fixture ()
+  "Return a plist describing the two-output display-scale fixture, or skip.
+Keys: :frame (the shared test frame), :high and :low (the sway outputs
+with the largest and the smallest scale), :frame-output (the name of the
+output the test frame started on) and :focused (the focused output)."
+  (let ((frame (pwayl-tests--live-frame 'pwayl-surface-test-state
+                                        'pwayl-skia-test-framebuffer-size
+                                        'pwayl-skia-test-flush-frame
+                                        'pwayl-skia-test-pixel-at)))
+    (pwayl-tests--skip-unless (executable-find "swaymsg")
+                              "swaymsg is not in PATH")
+    (pwayl-tests--skip-unless (getenv "SWAYSOCK")
+                              "SWAYSOCK is not set")
+    (let ((state (pwayl-surface-test-state frame)))
+      (pwayl-tests--skip-unless
+       (>= (or (plist-get state :monitor-count) 0) 2)
+       "This test needs two outputs")
+      (pwayl-tests--skip-unless
+       (and (plist-member state :display-scale)
+            (plist-member state :monitor-device-scale))
+       "The test hooks lack :display-scale; rebuild them")
+      (let* ((outputs (condition-case err
+                          (pwayl-tests--sway-outputs)
+                        (error (ert-skip (format "swaymsg failed: %s"
+                                                 (error-message-string err))))))
+             (sorted (sort (copy-sequence outputs)
+                           (lambda (a b) (> (plist-get a :scale)
+                                            (plist-get b :scale))))))
+        (pwayl-tests--skip-unless
+         (pwayl-tests--sway-output outputs (plist-get state :monitor-name))
+         "SWAYSOCK does not name the sway showing the test frame")
+        (pwayl-tests--skip-unless
+         (and (= (length outputs) 2)
+              (> (plist-get (car sorted) :scale)
+                 (plist-get (cadr sorted) :scale)))
+         "This test needs two active outputs with different scales")
+        (list :frame frame
+              :high (car sorted)
+              :low (cadr sorted)
+              :frame-output (plist-get state :monitor-name)
+              :focused (plist-get (seq-find (lambda (output)
+                                              (plist-get output :focused))
+                                            outputs)
+                                  :name))))))
+
+(defun pwayl-tests--frame-output (frame)
+  "Return the name of the output FRAME is on, or nil."
+  (plist-get (pwayl-surface-test-state frame) :monitor-name))
+
+(defun pwayl-tests--display-scale (frame)
+  "Return the display scale as seen through FRAME."
+  (plist-get (pwayl-surface-test-state frame) :display-scale))
+
+(defun pwayl-tests--approx= (a b &optional tolerance)
+  "Return non-nil if numbers A and B differ by at most TOLERANCE."
+  (and (numberp a) (numberp b)
+       (<= (abs (- a b)) (or tolerance 1e-6))))
+
+(defun pwayl-tests--scale-frame-name (tag)
+  "Return a frame name unique to this Emacs for TAG."
+  (format "pwayl-ert-scale-%s-%d" tag (emacs-pid)))
+
+(defun pwayl-tests--make-scale-frame (tag &rest parameters)
+  "Create a top-level frame named after TAG with PARAMETERS and map it."
+  (let ((frame (make-frame
+                (cons (cons 'name (pwayl-tests--scale-frame-name tag))
+                      parameters))))
+    (should (pwayl-tests--wait-for
+             (lambda () (pwayl-tests--frame-output frame)) 10))
+    (pwayl-tests--sit-for 0.3)
+    frame))
+
+(defun pwayl-tests--sway-con-id (frame)
+  "The sway container id of FRAME's toplevel, found by its exact title.
+A title criterion would be a regexp, and the shared test frame's title
+contains `*'."
+  (let ((title (format "%s" (or (frame-parameter frame 'title)
+                                (frame-parameter frame 'name))))
+        (nodes (list (pwayl-tests--swaymsg-json "get_tree")))
+        id)
+    (while (and nodes (not id))
+      (let ((node (pop nodes)))
+        (if (and (equal (alist-get 'name node) title)
+                 (alist-get 'pid node))
+            (setq id (alist-get 'id node))
+          (setq nodes (append (alist-get 'nodes node)
+                              (alist-get 'floating_nodes node)
+                              nodes)))))
+    (or id (error "No sway container titled %S" title))))
+
+(defun pwayl-tests--move-frame-to-output (frame output)
+  "Move FRAME to the sway output named OUTPUT and wait for its surface there."
+  (pwayl-tests--swaymsg "--"
+                        (format "[con_id=%s]" (pwayl-tests--sway-con-id frame))
+                        "move" "output" output)
+  (should (pwayl-tests--wait-for
+           (lambda () (equal (pwayl-tests--frame-output frame) output)) 10))
+  (pwayl-tests--sit-for 0.3))
+
+(defun pwayl-tests--set-output-enabled (fixture output enabled)
+  "Enable or disable OUTPUT, the :high output of FIXTURE, and wait.
+Wait until FIXTURE's frame sees the display scale of the outputs left
+and the `font-render' event that reloads its fonts; return how many of
+those events were dispatched."
+  (let ((frame (plist-get fixture :frame))
+        (scale (plist-get (plist-get fixture (if enabled :high :low)) :scale)))
+    (pwayl-tests--count-font-render-events
+     (lambda ()
+       (pwayl-tests--swaymsg "--" "output" (plist-get output :name)
+                             (if enabled "enable" "disable"))
+       (should (pwayl-tests--wait-for
+                (lambda () (pwayl-tests--approx=
+                            (pwayl-tests--display-scale frame) scale))
+                10))
+       (should (pwayl-tests--wait-for
+                (lambda () (> pwayl-tests--font-render-count 0)) 6))))))
+
+(defun pwayl-tests--restore-sway (fixture frames)
+  "Delete FRAMES and put the sway state recorded in FIXTURE back."
+  (let ((high (plist-get fixture :high)))
+    (ignore-errors
+      (unless (pwayl-tests--sway-output (pwayl-tests--sway-outputs)
+                                        (plist-get high :name))
+        (pwayl-tests--set-output-enabled fixture high t))))
+  (dolist (frame frames)
+    (when (frame-live-p frame)
+      (delete-frame frame)))
+  (let ((frame (plist-get fixture :frame))
+        (wanted (plist-get fixture :frame-output)))
+    (when (and wanted (frame-live-p frame)
+               (not (equal (pwayl-tests--frame-output frame) wanted)))
+      (ignore-errors (pwayl-tests--move-frame-to-output frame wanted))))
+  (when (plist-get fixture :focused)
+    (ignore-errors
+      (pwayl-tests--swaymsg "--" "focus" "output"
+                            (plist-get fixture :focused))))
+  (pwayl-tests--sit-for 0.3))
+
+(defun pwayl-tests--scale-metrics (frame)
+  "Return the scale-dependent metrics of FRAME as a plist."
+  (let ((state (pwayl-surface-test-state frame))
+        (size (pwayl-skia-test-framebuffer-size frame)))
+    (list :char-height (frame-char-height frame)
+          :char-width (frame-char-width frame)
+          :font-px (pwayl-tests--font-px frame)
+          :fringes (list (frame-parameter frame 'left-fringe)
+                         (frame-parameter frame 'right-fringe))
+          :scale (plist-get state :scale)
+          :fb-scale (nth 6 size)
+          :display-scale (plist-get state :display-scale)
+          :display-resx (plist-get state :display-resx)
+          :monitor-device-scale (plist-get state :monitor-device-scale)
+          :monitor-name (plist-get state :monitor-name)
+          :monitor-count (plist-get state :monitor-count)
+          :applied (list (plist-get state :applied-width)
+                         (plist-get state :applied-height))
+          :render (list (nth 0 size) (nth 1 size)))))
+
+(defconst pwayl-tests--layout-metric-keys
+  '(:char-height :char-width :font-px :fringes :scale)
+  "Metrics that must not change when a frame changes output.")
+
+(defun pwayl-tests--grid-consistent-p (frame)
+  "Return non-nil if FRAME's columns and lines match its text area."
+  (and (= (frame-width frame)
+          (/ (frame-text-width frame) (frame-char-width frame)))
+       (= (frame-height frame)
+          (/ (frame-text-height frame) (frame-char-height frame)))))
+
+(defun pwayl-tests--check-layout-at-scale (frame scale)
+  "Assert FRAME is laid out at display SCALE with consistent derived sizes."
+  (let ((metrics (pwayl-tests--scale-metrics frame)))
+    (should (pwayl-tests--approx= (plist-get metrics :display-scale) scale))
+    (should (pwayl-tests--approx= (plist-get metrics :display-resx)
+                                  (* 96 scale) 1e-3))
+    (should (pwayl-tests--approx= (plist-get metrics :scale) scale))
+    (should (pwayl-tests--approx= (plist-get metrics :fb-scale) scale))
+    (should (pwayl-tests--approx=
+             (nth 0 (plist-get metrics :render))
+             (round (* (nth 0 (plist-get metrics :applied)) scale)) 1))
+    (should (pwayl-tests--approx=
+             (nth 1 (plist-get metrics :render))
+             (round (* (nth 1 (plist-get metrics :applied)) scale)) 1))
+    (should (pwayl-tests--grid-consistent-p frame))
+    metrics))
+
+(defun pwayl-tests--check-monitor-attributes (frame scale outputs)
+  "Assert every monitor of FRAME reports SCALE and logical*SCALE geometry.
+OUTPUTS is the current `pwayl-tests--sway-outputs' list."
+  (let ((min-x most-positive-fixnum) (min-y most-positive-fixnum)
+        (max-x 0) (max-y 0))
+    (dolist (output outputs)
+      (let ((x (plist-get output :x)) (y (plist-get output :y)))
+        (setq min-x (min min-x x)
+              min-y (min min-y y)
+              max-x (max max-x (+ x (plist-get output :width)))
+              max-y (max max-y (+ y (plist-get output :height))))))
+    (should (pwayl-tests--approx= (display-pixel-width frame)
+                                  (round (* (- max-x min-x) scale)) 1))
+    (should (pwayl-tests--approx= (display-pixel-height frame)
+                                  (round (* (- max-y min-y) scale)) 1)))
+  (let ((monitors (display-monitor-attributes-list frame)))
+    (should (= (length monitors) (length outputs)))
+    (dolist (monitor monitors)
+      (let* ((geometry (alist-get 'geometry monitor))
+             (scale-factor (alist-get 'scale-factor monitor))
+             (output (pwayl-tests--sway-output outputs
+                                               (alist-get 'name monitor))))
+        (should output)
+        (should (pwayl-tests--approx= scale-factor scale))
+        (cl-loop for key in '(:x :y :width :height)
+                 for value in geometry
+                 do (should (pwayl-tests--approx=
+                             value (round (* (plist-get output key) scale))
+                             1)))))))
+
+(ert-deftest pwayl-tests/display-scale-is-max-of-monitors ()
+  "The display scale is the largest monitor device scale, shared by all frames."
+  (let* ((fixture (pwayl-tests--display-scale-fixture))
+         (frame (plist-get fixture :frame))
+         (high (plist-get fixture :high))
+         (low (plist-get fixture :low))
+         frames)
+    (unwind-protect
+        (let (on-high on-low)
+          (setq on-high (pwayl-tests--make-scale-frame "max-high"))
+          (push on-high frames)
+          (pwayl-tests--move-frame-to-output on-high (plist-get high :name))
+          (setq on-low (pwayl-tests--make-scale-frame "max-low"))
+          (push on-low frames)
+          (pwayl-tests--move-frame-to-output on-low (plist-get low :name))
+          (let* ((high-metrics (pwayl-tests--scale-metrics on-high))
+                 (low-metrics (pwayl-tests--scale-metrics on-low))
+                 (device-scales
+                  (list (plist-get high-metrics :monitor-device-scale)
+                        (plist-get low-metrics :monitor-device-scale)))
+                 (display-scale (plist-get high-metrics :display-scale)))
+            (should (pwayl-tests--approx= (nth 0 device-scales)
+                                          (plist-get high :scale)))
+            (should (pwayl-tests--approx= (nth 1 device-scales)
+                                          (plist-get low :scale)))
+            (should (pwayl-tests--approx= display-scale
+                                          (apply #'max device-scales)))
+            (should (pwayl-tests--approx= display-scale
+                                          (plist-get high :scale)))
+            (dolist (f (list frame on-high on-low))
+              (let ((metrics (pwayl-tests--check-layout-at-scale
+                              f display-scale)))
+                (should (equal (plist-get metrics :fringes)
+                               (list (round (* 8 display-scale))
+                                     (round (* 8 display-scale)))))
+                (should (equal (pwayl-tests--plist-values
+                                metrics pwayl-tests--layout-metric-keys)
+                               (pwayl-tests--plist-values
+                                high-metrics
+                                pwayl-tests--layout-metric-keys)))))))
+      (pwayl-tests--restore-sway fixture frames))))
+
+(ert-deftest pwayl-tests/display-scale-move-keeps-frame-metrics ()
+  "Moving a frame to the other output changes no metric and reloads no font."
+  (let* ((fixture (pwayl-tests--display-scale-fixture))
+         (frame (plist-get fixture :frame))
+         (high (plist-get fixture :high))
+         (low (plist-get fixture :low))
+         frames)
+    (unwind-protect
+        (let ((mover (pwayl-tests--make-scale-frame "mover")))
+          (push mover frames)
+          (pwayl-tests--move-frame-to-output mover (plist-get high :name))
+          (let ((before (pwayl-tests--scale-metrics mover))
+                (shared-before (pwayl-tests--scale-metrics frame))
+                (display-scale (pwayl-tests--display-scale frame)))
+            (should (pwayl-tests--approx= display-scale
+                                          (plist-get high :scale)))
+            (should (= 0 (pwayl-tests--count-font-render-events
+                          (lambda ()
+                            (pwayl-tests--move-frame-to-output
+                             mover (plist-get low :name))))))
+            (let ((after (pwayl-tests--check-layout-at-scale
+                          mover display-scale)))
+              (should (equal (plist-get after :monitor-name)
+                             (plist-get low :name)))
+              (should (pwayl-tests--approx=
+                       (plist-get after :monitor-device-scale)
+                       (plist-get low :scale)))
+              (should (equal (pwayl-tests--plist-values
+                              after pwayl-tests--layout-metric-keys)
+                             (pwayl-tests--plist-values
+                              before pwayl-tests--layout-metric-keys)))
+              ;; The buffer is still rendered at the display scale although
+              ;; the output's own scale is lower.
+              (should (> (nth 0 (plist-get after :render))
+                         (nth 0 (plist-get after :applied)))))
+            (should (equal (pwayl-tests--plist-values
+                            (pwayl-tests--scale-metrics frame)
+                            pwayl-tests--layout-metric-keys)
+                           (pwayl-tests--plist-values
+                            shared-before pwayl-tests--layout-metric-keys)))
+            (should (= 0 (pwayl-tests--count-font-render-events
+                          (lambda ()
+                            (pwayl-tests--move-frame-to-output
+                             mover (plist-get high :name))))))
+            (should (equal (pwayl-tests--plist-values
+                            (pwayl-tests--scale-metrics mover)
+                            pwayl-tests--layout-metric-keys)
+                           (pwayl-tests--plist-values
+                            before pwayl-tests--layout-metric-keys)))))
+      (pwayl-tests--restore-sway fixture frames))))
+
+(ert-deftest pwayl-tests/display-scale-frame-created-on-low-output ()
+  "A frame created on the lower-scale output opens at the display scale."
+  (let* ((fixture (pwayl-tests--display-scale-fixture))
+         (frame (plist-get fixture :frame))
+         (low (plist-get fixture :low))
+         frames)
+    (unwind-protect
+        (let ((reference (pwayl-tests--scale-metrics frame))
+              created)
+          (pwayl-tests--swaymsg "--" "focus" "output" (plist-get low :name))
+          (pwayl-tests--sit-for 0.3)
+          (should (= 0 (pwayl-tests--count-font-render-events
+                        (lambda ()
+                          (setq created
+                                (pwayl-tests--make-scale-frame "lowborn"))
+                          (push created frames)))))
+          (should (equal (pwayl-tests--frame-output created)
+                         (plist-get low :name)))
+          (let ((metrics (pwayl-tests--check-layout-at-scale
+                          created (plist-get reference :display-scale))))
+            (should (equal (pwayl-tests--plist-values
+                            metrics pwayl-tests--layout-metric-keys)
+                           (pwayl-tests--plist-values
+                            reference pwayl-tests--layout-metric-keys)))
+            (should (pwayl-tests--approx=
+                     (plist-get metrics :monitor-device-scale)
+                     (plist-get low :scale)))))
+      (pwayl-tests--restore-sway fixture frames))))
+
+(ert-deftest pwayl-tests/display-scale-monitor-attributes ()
+  "Every monitor reports the display scale and logical*scale geometry."
+  (let* ((fixture (pwayl-tests--display-scale-fixture))
+         (frame (plist-get fixture :frame))
+         (high (plist-get fixture :high)))
+    (pwayl-tests--check-monitor-attributes frame (plist-get high :scale)
+                                           (pwayl-tests--sway-outputs))
+    (should (pwayl-tests--approx= (pwayl-tests--display-scale frame)
+                                  (plist-get high :scale)))))
+
+(ert-deftest pwayl-tests/display-scale-output-disable-enable ()
+  "Losing and regaining the largest output reloads fonts exactly once each."
+  (let* ((fixture (pwayl-tests--display-scale-fixture))
+         (frame (plist-get fixture :frame))
+         (high (plist-get fixture :high))
+         (low (plist-get fixture :low))
+         (high-scale (plist-get high :scale))
+         (low-scale (plist-get low :scale))
+         frames)
+    (unwind-protect
+        (let* ((fringed (pwayl-tests--make-scale-frame
+                         "fringe" '(left-fringe . 10)))
+               (pixel-font (pwayl-tests--make-scale-frame "px16"))
+               (family (pwayl-tests--default-font-family frame))
+               before)
+          (push fringed frames)
+          (push pixel-font frames)
+          ;; An explicit `font' frame parameter is what `reconsider-frame-fonts'
+          ;; replays; a font set through the `default' face is not.
+          (modify-frame-parameters
+           pixel-font (list (cons 'font (format "%s:pixelsize=16" family))))
+          (pwayl-tests--sit-for 0.3)
+          (setq before (mapcar #'pwayl-tests--scale-metrics
+                               (list frame fringed pixel-font)))
+          (should (= 16 (plist-get (nth 2 before) :font-px)))
+          (should (pwayl-tests--approx= (pwayl-tests--display-scale frame)
+                                        high-scale))
+          ;; Disable: a decrease, applied after the debounce.
+          (should (= 1 (pwayl-tests--set-output-enabled fixture high nil)))
+          (let ((after (mapcar (lambda (f)
+                                 (pwayl-tests--check-layout-at-scale
+                                  f low-scale))
+                               (list frame fringed pixel-font)))
+                (fringe (round (* 8 low-scale))))
+            (dolist (metrics after)
+              (should (= 1 (plist-get metrics :monitor-count))))
+            (should (< (plist-get (nth 0 after) :char-height)
+                       (plist-get (nth 0 before) :char-height)))
+            (should (equal (plist-get (nth 0 after) :fringes)
+                           (list fringe fringe)))
+            (should (equal (plist-get (nth 1 after) :fringes) (list 10 fringe)))
+            (should (= 16 (plist-get (nth 2 after) :font-px))))
+          (pwayl-tests--check-monitor-attributes frame low-scale
+                                                 (pwayl-tests--sway-outputs))
+          ;; Enable: an increase, applied at once, although no frame is there.
+          (should (= 1 (pwayl-tests--set-output-enabled fixture high t)))
+          (cl-loop for f in (list frame fringed pixel-font)
+                   for old in before
+                   do (let ((new (pwayl-tests--check-layout-at-scale
+                                  f high-scale)))
+                        (should (equal (pwayl-tests--plist-values
+                                        new pwayl-tests--layout-metric-keys)
+                                       (pwayl-tests--plist-values
+                                        old pwayl-tests--layout-metric-keys)))
+                        (should (= 2 (plist-get new :monitor-count)))))
+          (let ((outputs (pwayl-tests--sway-outputs)))
+            (pwayl-tests--check-monitor-attributes frame high-scale outputs)
+            ;; The re-enabled output is sized from its xdg-output ratio, not
+            ;; from its integer wl_output scale.
+            (let* ((monitor (seq-find
+                             (lambda (m) (equal (alist-get 'name m)
+                                                (plist-get high :name)))
+                             (display-monitor-attributes-list frame)))
+                   (geometry (alist-get 'geometry monitor)))
+              (should monitor)
+              (should (pwayl-tests--approx= (nth 2 geometry)
+                                            (plist-get high :mode-width) 1))
+              (should (pwayl-tests--approx= (nth 3 geometry)
+                                            (plist-get high :mode-height) 1)))))
+      (pwayl-tests--restore-sway fixture frames))))
+
+(defun pwayl-tests--set-output-scale (fixture output scale expected)
+  "Give OUTPUT, a `pwayl-tests--sway-outputs' plist, SCALE in place.
+Wait until FIXTURE's frame sees display scale EXPECTED; return the number
+of `font-render' events dispatched and every display scale seen meanwhile."
+  (let ((frame (plist-get fixture :frame))
+        seen)
+    (list (pwayl-tests--count-font-render-events
+           (lambda ()
+             (pwayl-tests--swaymsg "--" "output" (plist-get output :name)
+                                   "scale" (format "%s" scale))
+             (should (pwayl-tests--wait-for
+                      (lambda ()
+                        (let ((now (pwayl-tests--display-scale frame)))
+                          (cl-pushnew now seen :test #'pwayl-tests--approx=)
+                          (pwayl-tests--approx= now expected)))
+                      10))
+             ;; The scale settles once; a wrong intermediate would show here.
+             (pwayl-tests--sit-for 2)))
+          seen)))
+
+(ert-deftest pwayl-tests/display-scale-rescale-applies-once ()
+  "An output rescaled in place changes the display scale at most once.
+sway sends a frame's new preferred scale before its output's logical
+size; a recompute in between sees the new integer scale with the old
+logical size, the signature of a physical layout, when the old scale
+was 1."
+  (let* ((fixture (pwayl-tests--display-scale-fixture))
+         (frame (plist-get fixture :frame))
+         (high (plist-get fixture :high))
+         (low (plist-get fixture :low))
+         (high-scale (plist-get high :scale))
+         (low-scale (plist-get low :scale))
+         (higher (+ high-scale 0.25)))
+    (pwayl-tests--skip-unless (= low-scale 1.0) "The smaller output is not at scale 1")
+    (unwind-protect
+        (progn
+          (pwayl-tests--move-frame-to-output frame (plist-get low :name))
+          (should (pwayl-tests--approx= (pwayl-tests--display-scale frame)
+                                        high-scale))
+          ;; The frame's output grows but stays below the display scale.
+          (pcase-let ((`(,renders ,seen)
+                       (pwayl-tests--set-output-scale
+                        fixture low (+ low-scale 0.25) high-scale)))
+            (should (= 0 renders))
+            (should (equal seen (list high-scale))))
+          ;; It grows past the other output: one reload, straight to its scale.
+          (pcase-let ((`(,renders ,seen)
+                       (pwayl-tests--set-output-scale fixture low higher
+                                                      higher)))
+            (should (= 1 renders))
+            (should (cl-subsetp seen (list high-scale higher)
+                                :test #'pwayl-tests--approx=)))
+          (pwayl-tests--check-layout-at-scale frame higher)
+          (pwayl-tests--check-monitor-attributes frame higher
+                                                 (pwayl-tests--sway-outputs)))
+      (ignore-errors
+        (pwayl-tests--set-output-scale fixture low low-scale high-scale))
+      (pwayl-tests--restore-sway fixture nil))))
+
+(defun pwayl-tests--show-tip (parent text)
+  "Show TEXT as a tooltip of PARENT and return the mapped tooltip frame."
+  (x-show-tip text parent nil 60)
+  (should (frame-live-p pwayl--tip-frame))
+  (should (pwayl-tests--wait-for
+           (lambda () (plist-get (pwayl-surface-test-state pwayl--tip-frame)
+                                 :surface-mapped))
+           10))
+  (pwayl-tests--sit-for 0.3)
+  pwayl--tip-frame)
+
+(defun pwayl-tests--tip-metrics (tip)
+  "Return the scale-dependent metrics of tooltip frame TIP as a plist."
+  (let ((state (pwayl-surface-test-state tip)))
+    (list :scale (plist-get state :scale)
+          :display-scale (plist-get state :display-scale)
+          :font-px (pwayl-tests--font-px tip)
+          :applied (list (plist-get state :applied-width)
+                         (plist-get state :applied-height))
+          :popup (list (plist-get state :popup-x) (plist-get state :popup-y))
+          :pixel (list (frame-pixel-width tip) (frame-pixel-height tip))
+          :grid (list (frame-width tip) (frame-height tip))
+          :left (frame-parameter tip 'left)
+          :top (frame-parameter tip 'top))))
+
+(defun pwayl-tests--check-tip-at-scale (metrics scale reference)
+  "Assert tooltip METRICS are laid out at SCALE with REFERENCE's device size."
+  (should (pwayl-tests--approx= (plist-get metrics :display-scale) scale))
+  (should (pwayl-tests--approx= (plist-get metrics :scale) scale))
+  ;; A pixel-sized font keeps the tooltip's device size and grid.
+  (should (equal (plist-get metrics :pixel) (plist-get reference :pixel)))
+  (should (equal (plist-get metrics :grid) (plist-get reference :grid)))
+  (should (equal (plist-get metrics :applied)
+                 (mapcar (lambda (px) (round (/ px scale)))
+                         (plist-get metrics :pixel))))
+  (should (pwayl-tests--approx= (nth 0 (plist-get metrics :popup))
+                                (round (/ (plist-get metrics :left) scale)) 1))
+  (should (pwayl-tests--approx= (nth 1 (plist-get metrics :popup))
+                                (round (/ (plist-get metrics :top) scale)) 1)))
+
+(ert-deftest pwayl-tests/display-scale-cached-tooltip-follows-display ()
+  "A tooltip shown after a display scale change is laid out at the new scale."
+  (let* ((fixture (pwayl-tests--display-scale-fixture))
+         (frame (plist-get fixture :frame))
+         (high (plist-get fixture :high))
+         (high-scale (plist-get high :scale))
+         (low-scale (plist-get (plist-get fixture :low) :scale))
+         (text "display scale tooltip")
+         frames)
+    (unwind-protect
+        (let* ((family (pwayl-tests--default-font-family frame))
+               (parent (pwayl-tests--make-scale-frame
+                        "tip-parent"
+                        (cons 'font (format "%s:pixelsize=16" family))))
+               tip before)
+          (push parent frames)
+          (should (pwayl-tests--approx= (pwayl-tests--display-scale frame)
+                                        high-scale))
+          (when (frame-live-p pwayl--tip-frame)
+            (delete-frame pwayl--tip-frame t))
+          ;; The reference is the cached frame as a second show sizes
+          ;; it, not the fresh frame of the first.
+          (setq tip (pwayl-tests--show-tip parent text))
+          (x-hide-tip)
+          (should (eq (pwayl-tests--show-tip parent text) tip))
+          (setq before (pwayl-tests--tip-metrics tip))
+          (x-hide-tip)
+          (pwayl-tests--check-tip-at-scale before high-scale before)
+          ;; Decrease: the cached frame was laid out at the old scale,
+          ;; so the tooltip shown now is a frame laid out at the new one.
+          (pwayl-tests--set-output-enabled fixture high nil)
+          (setq tip (pwayl-tests--show-tip parent text))
+          (let ((after (pwayl-tests--tip-metrics tip)))
+            (x-hide-tip)
+            (pwayl-tests--check-tip-at-scale after low-scale before)
+            (should (= (plist-get after :font-px)
+                       (pwayl-tests--font-px parent))))
+          ;; At the same scale the frame is reused and keeps its layout.
+          (should (eq (pwayl-tests--show-tip parent text) tip))
+          (let ((again (pwayl-tests--tip-metrics tip)))
+            (x-hide-tip)
+            (pwayl-tests--check-tip-at-scale again low-scale before))
+          ;; Increase.
+          (pwayl-tests--set-output-enabled fixture high t)
+          (setq tip (pwayl-tests--show-tip parent (concat text " again")))
+          (let ((back (pwayl-tests--tip-metrics tip)))
+            (x-hide-tip)
+            (should (pwayl-tests--approx= (plist-get back :scale) high-scale))
+            (should (pwayl-tests--approx= (plist-get back :display-scale)
+                                          high-scale))
+            (should (= (plist-get back :font-px) (pwayl-tests--font-px parent)))
+            (should (equal (plist-get back :applied)
+                           (mapcar (lambda (px) (round (/ px high-scale)))
+                                   (plist-get back :pixel))))))
+      (x-hide-tip)
+      ;; The cached tooltip frame outlives its parent and keeps that
+      ;; frame's image cache alive; later tests count its textures.
+      (when (frame-live-p pwayl--tip-frame)
+        (delete-frame pwayl--tip-frame t))
+      (pwayl-tests--restore-sway fixture frames))))
+
+(defun pwayl-tests--insert-sliced-image (char-height)
+  "Insert a red 60x120 image as 12 slices of CHAR-HEIGHT rows each."
+  (let ((spec (list 'image :type 'pbm
+                    :data (concat "P6\n60 120\n255\n"
+                                  (apply #'concat (make-list 7200 "\377\0\0")))
+                    :height (cons 12 'ch) :ascent 'center)))
+    (setq cursor-type nil
+          truncate-lines t
+          mode-line-format nil
+          header-line-format nil
+          line-spacing nil)
+    (dotimes (i 12)
+      (insert (propertize " " 'display
+                          (list (list 'slice 0 (* i char-height)
+                                      1.0 char-height)
+                                spec))
+              "\n"))
+    (goto-char (point-min))))
+
+(defun pwayl-tests--image-band-samples (frame window char-height)
+  "Sample FRAME's render down the middle of the image band in WINDOW.
+Return one (R G B) per device row over 12 * CHAR-HEIGHT rows; the source
+image is 60x120, so the band is 6 * CHAR-HEIGHT wide."
+  (let* ((body (window-body-pixel-edges window))
+         (x (+ (nth 0 body) (* 3 char-height) -1))
+         (y (nth 1 body))
+         samples)
+    (dotimes (i (* 12 char-height))
+      (push (butlast (pwayl-skia-test-pixel-at frame x (+ y i))) samples))
+    (nreverse samples)))
+
+(defun pwayl-tests--red-p (sample)
+  "Return non-nil if SAMPLE (R G B) is the red of the sliced image."
+  (and sample
+       (> (nth 0 sample) 200) (< (nth 1 sample) 60) (< (nth 2 sample) 60)))
+
+(ert-deftest pwayl-tests/display-scale-sliced-image-across-outputs ()
+  "Image slices sized on one output render gap-free on the other output."
+  (let* ((fixture (pwayl-tests--display-scale-fixture))
+         (high (plist-get fixture :high))
+         (low (plist-get fixture :low))
+         frames)
+    (unwind-protect
+        (let ((on-high (pwayl-tests--make-scale-frame "slices-high"))
+              (on-low (pwayl-tests--make-scale-frame "slices-low"))
+              char-height)
+          (push on-high frames)
+          (push on-low frames)
+          (pwayl-tests--move-frame-to-output on-high (plist-get high :name))
+          (pwayl-tests--move-frame-to-output on-low (plist-get low :name))
+          (setq char-height (frame-char-height on-high))
+          (should (= char-height (frame-char-height on-low)))
+          (ert-with-test-buffer ()
+            (pwayl-tests--insert-sliced-image char-height)
+            (let (samples)
+              (dolist (f (list on-high on-low))
+                (let ((window (frame-selected-window f)))
+                  (set-window-buffer window (current-buffer))
+                  (set-window-start window (point-min))
+                  (pwayl-tests--pump-frame f)
+                  (pwayl-tests--pump-frame f)
+                  (let ((band (pwayl-tests--image-band-samples
+                               f window char-height))
+                        (body (window-body-pixel-edges window)))
+                    (should (= (length band) (* 12 char-height)))
+                    (should (cl-every #'pwayl-tests--red-p band))
+                    ;; Just below the band the text area shows background.
+                    (should-not (pwayl-tests--red-p
+                                 (butlast
+                                  (pwayl-skia-test-pixel-at
+                                   f (+ (nth 0 body) (* 3 char-height) -1)
+                                   (+ (nth 1 body) (* 12 char-height) 2)))))
+                    (push band samples))))
+              (should (equal (nth 0 samples) (nth 1 samples))))))
+      (pwayl-tests--restore-sway fixture frames))))
 
 
 (provide 'pwaylterm-tests)

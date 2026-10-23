@@ -610,7 +610,7 @@ the counters after reading them.  */)
   Lisp_Object stats = Qnil;
 
   block_input ();
-  wl_display_roundtrip (dpyinfo->display);
+  pwayl_roundtrip (dpyinfo);
   unblock_input ();
 
   feedback_sync_output_count = out->presentation_feedback_sync_output_count;
@@ -1208,11 +1208,11 @@ DEFUN ("pwayl-surface-test-state", Fpwayl_surface_test_state,
   if (out->display_info->activation_tokens)
     {
       block_input ();
-      wl_display_roundtrip (out->display_info->display);
+      pwayl_roundtrip (out->display_info);
       unblock_input ();
     }
 
-  return listn (140,
+  return listn (148,
 		intern_c_string (":surface"),
 		out->surface ? Qt : Qnil,
 		intern_c_string (":surface-mapped"),
@@ -1290,6 +1290,12 @@ DEFUN ("pwayl-surface-test-state", Fpwayl_surface_test_state,
 		make_fixnum (out->subsurface_y),
 		intern_c_string (":scale"),
 		make_float (out->scale),
+		intern_c_string (":display-scale"),
+		make_float (out->display_info->scale),
+		intern_c_string (":display-resx"),
+		make_float (out->display_info->resx),
+		intern_c_string (":frame-preferred-scale"),
+		make_float (out->preferred_scale),
 		intern_c_string (":frame-alpha"),
 		make_float (pwayl_frame_alpha (f)),
 		intern_c_string (":render-alpha"),
@@ -1329,6 +1335,8 @@ DEFUN ("pwayl-surface-test-state", Fpwayl_surface_test_state,
 		(monitor && monitor->xdg_done) ? Qt : Qnil,
 		intern_c_string (":monitor-scale"),
 		make_fixnum (monitor ? monitor->scale : 0),
+		intern_c_string (":monitor-device-scale"),
+		make_float (monitor ? pwayl_monitor_device_scale (monitor) : 0.0),
 		intern_c_string (":monitor-count"),
 		make_fixnum (out->display_info->n_monitors),
 		intern_c_string (":keyboard"),
