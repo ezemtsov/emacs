@@ -1,0 +1,28 @@
+This directory holds the smoke test of the Wayland (pwayl) port.  It
+runs on a live frame of a running Emacs and reports one PASS, FAIL or
+SKIP line per check, grouped by subject (rendering, alpha, presenting,
+selections, cursors, text input, surfaces, child frames, menus and the
+display scale).
+
+wl-skia-smoke.el is the test.  From a session with a GUI frame:
+
+  emacsclient --eval '(progn (load "…/wl-skia-smoke.el") (wl-skia-smoke))'
+
+wl-skia-smoke.sh runs it for you: by default in a fresh daemon of the
+Emacs tree or binary given on its command line, on the current Wayland
+display; with --session=SOCKET inside a running daemon; with
+--headless[=N] under a private headless sway with N outputs, and with
+--headless=mutter under a private headless mutter in its physical
+layout at scale 2.  See the comment at the top of the script for the
+options, the environment variables and the tools it needs (grim for
+pixels, wl-paste for the clipboard, sway or mutter, wtype for a
+keyboard on a headless seat; each is looked up on PATH, else through
+nix-shell).  pwayl-live-lib.sh holds the mechanisms the runners share.
+
+The checks observe the frame from the outside: pixels through the
+compositor's screencopy, the clipboard through another client, metrics
+through standard Lisp, and frame moves and output scale changes through
+the compositor (swaymsg under sway, EWM's own commands when it hosts the
+Emacs).  A build with test hooks can hand them to the smoke through the
+variable `wl-skia-smoke-hooks'; the checks then also read the frame's
+own framebuffer and protocol state.
