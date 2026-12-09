@@ -109,6 +109,20 @@ struct pwayl_bitmap_record
   skia_image_t *skia_image;
 };
 
+/* A touch sequence in progress on a frame, from wl_touch.down until
+   wl_touch.up or wl_touch.cancel.  */
+struct pwayl_touch_point
+{
+  struct pwayl_touch_point *next;
+  /* The wl_touch sequence id.  */
+  int32_t id;
+  /* The identifier of this sequence reported to Lisp.  */
+  EMACS_INT local_detail;
+  /* The last position, in frame pixels.  */
+  int x, y;
+  struct frame *frame;
+};
+
 /* Display-level state.  One per Wayland connection (the Display_Info
    for this backend).  */
 struct pwayl_display_info
@@ -311,6 +325,10 @@ struct pwayl_display_info
   int last_mouse_motion_x, last_mouse_motion_y;
   XRectangle last_mouse_glyph;
   Time last_mouse_movement_time;
+
+  /* Touch screen (wl_touch) input and the sequences in progress.  */
+  struct wl_touch *touch;
+  struct pwayl_touch_point *touchpoints;
 
   /* Pointer (wl_pointer / mouse) input.  Pointer focus is tracked
      separately from kbd_focus (independent surfaces on Wayland), and
