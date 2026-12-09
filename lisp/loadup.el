@@ -362,6 +362,7 @@
       (load "term/pgtk-win")))
 (if (featurep 'pwayl)
     (progn
+      (load "touch-screen")
       (load "term/common-win")
       (load "term/pwayl-win")))
 (if (fboundp 'x-create-frame)
