@@ -3538,6 +3538,208 @@ static const struct wl_pointer_listener pwayl_pointer_listener = {
   .axis_value120 = pwayl_pointer_axis_value120,
 };
 
+/* Touch screen input.  Each wl_touch sequence is reported to Lisp as
+   TOUCHSCREEN_BEGIN_EVENT, TOUCHSCREEN_UPDATE_EVENT and
+   TOUCHSCREEN_END_EVENT, as pgtkterm.c does for GTK touch events, and
+   touch-screen.el turns them into clicks, scrolling and gestures.  */
+
+static struct pwayl_touch_point *
+pwayl_find_touch_point (struct pwayl_display_info *dpyinfo, int32_t id)
+{
+  struct pwayl_touch_point *point;
+
+  for (point = dpyinfo->touchpoints; point; point = point->next)
+    if (point->id == id)
+      return point;
+
+  return NULL;
+}
+
+/* Remove the touch sequence ID from DPYINFO and return it, or NULL if
+   there is none.  The caller frees it.  */
+static struct pwayl_touch_point *
+pwayl_unlink_touch_point (struct pwayl_display_info *dpyinfo, int32_t id)
+{
+  struct pwayl_touch_point **next, *point;
+
+  for (next = &dpyinfo->touchpoints; (point = *next); next = &point->next)
+    if (point->id == id)
+      {
+	*next = point->next;
+	return point;
+      }
+
+  return NULL;
+}
+
+/* Forget the touch sequences on F, or all of them if F is NULL, as
+   their frame or the seat goes away.  */
+static void
+pwayl_unlink_touch_points (struct pwayl_display_info *dpyinfo,
+			   struct frame *f)
+{
+  struct pwayl_touch_point **next, *point;
+
+  for (next = &dpyinfo->touchpoints; (point = *next);)
+    if (!f || point->frame == f)
+      {
+	*next = point->next;
+	xfree (point);
+      }
+    else
+      next = &point->next;
+}
+
+/* Report the end of the touch sequence POINT at TIME; CANCEL means the
+   compositor took the sequence over.  */
+static void
+pwayl_enqueue_touch_end_event (struct pwayl_touch_point *point,
+			       uint32_t time, bool cancel)
+{
+  union buffered_input_event inev;
+
+  EVENT_INIT (inev.ie);
+  inev.ie.kind = TOUCHSCREEN_END_EVENT;
+  inev.ie.timestamp = time;
+  inev.ie.modifiers = cancel;
+  XSETFRAME (inev.ie.frame_or_window, point->frame);
+  XSETINT (inev.ie.x, point->x);
+  XSETINT (inev.ie.y, point->y);
+  XSETINT (inev.ie.arg, point->local_detail);
+  pwayl_evq_enqueue (&inev);
+}
+
+static void
+pwayl_touch_down (void *data, struct wl_touch *touch, uint32_t serial,
+		  uint32_t time, struct wl_surface *surface, int32_t id,
+		  wl_fixed_t x, wl_fixed_t y)
+{
+  struct pwayl_display_info *dpyinfo = data;
+  struct frame *f = pwayl_surface_to_frame (dpyinfo, surface);
+  struct pwayl_touch_point *point;
+  union buffered_input_event inev;
+  static EMACS_INT local_detail;
+
+  dpyinfo->last_user_time = time;
+  dpyinfo->last_serial = serial;
+  /* A touch down starts an implicit grab, as a button press does.  */
+  dpyinfo->last_implicit_grab_serial = serial;
+
+  if (!f || dpyinfo->dnd_source || pwayl_find_touch_point (dpyinfo, id))
+    return;
+
+  if (FIXNUM_OVERFLOW_P (local_detail))
+    local_detail = 0;
+
+  point = xmalloc (sizeof *point);
+  point->next = dpyinfo->touchpoints;
+  point->id = id;
+  point->local_detail = local_detail++;
+  point->x = pwayl_frame_coord_from_fixed (f, x);
+  point->y = pwayl_frame_coord_from_fixed (f, y);
+  point->frame = f;
+  dpyinfo->touchpoints = point;
+
+  EVENT_INIT (inev.ie);
+  inev.ie.kind = TOUCHSCREEN_BEGIN_EVENT;
+  inev.ie.timestamp = time;
+  XSETFRAME (inev.ie.frame_or_window, f);
+  XSETINT (inev.ie.x, point->x);
+  XSETINT (inev.ie.y, point->y);
+  XSETINT (inev.ie.arg, point->local_detail);
+  pwayl_evq_enqueue (&inev);
+}
+
+static void
+pwayl_touch_up (void *data, struct wl_touch *touch, uint32_t serial,
+		uint32_t time, int32_t id)
+{
+  struct pwayl_display_info *dpyinfo = data;
+  struct pwayl_touch_point *point = pwayl_unlink_touch_point (dpyinfo, id);
+
+  dpyinfo->last_user_time = time;
+  if (!point)
+    return;
+
+  pwayl_enqueue_touch_end_event (point, time, false);
+  xfree (point);
+}
+
+static void
+pwayl_touch_motion (void *data, struct wl_touch *touch, uint32_t time,
+		    int32_t id, wl_fixed_t x, wl_fixed_t y)
+{
+  struct pwayl_display_info *dpyinfo = data;
+  struct pwayl_touch_point *point = pwayl_find_touch_point (dpyinfo, id);
+  union buffered_input_event inev;
+  Lisp_Object arg = Qnil;
+  int nx, ny;
+
+  dpyinfo->last_user_time = time;
+  if (!point)
+    return;
+
+  nx = pwayl_frame_coord_from_fixed (point->frame, x);
+  ny = pwayl_frame_coord_from_fixed (point->frame, y);
+  if (nx == point->x && ny == point->y)
+    return;
+  point->x = nx;
+  point->y = ny;
+
+  /* An update lists every sequence on the frame, as in pgtkterm.c.  */
+  for (struct pwayl_touch_point *p = dpyinfo->touchpoints; p; p = p->next)
+    if (p->frame == point->frame)
+      arg = Fcons (list3i (p->x, p->y, p->local_detail), arg);
+
+  EVENT_INIT (inev.ie);
+  inev.ie.kind = TOUCHSCREEN_UPDATE_EVENT;
+  inev.ie.timestamp = time;
+  XSETFRAME (inev.ie.frame_or_window, point->frame);
+  inev.ie.arg = arg;
+  pwayl_evq_enqueue (&inev);
+}
+
+static void
+pwayl_touch_frame (void *data, struct wl_touch *touch)
+{
+}
+
+static void
+pwayl_touch_cancel (void *data, struct wl_touch *touch)
+{
+  struct pwayl_display_info *dpyinfo = data;
+  struct pwayl_touch_point *point;
+
+  while ((point = dpyinfo->touchpoints))
+    {
+      dpyinfo->touchpoints = point->next;
+      pwayl_enqueue_touch_end_event (point, dpyinfo->last_user_time, true);
+      xfree (point);
+    }
+}
+
+static void
+pwayl_touch_shape (void *data, struct wl_touch *touch, int32_t id,
+		   wl_fixed_t major, wl_fixed_t minor)
+{
+}
+
+static void
+pwayl_touch_orientation (void *data, struct wl_touch *touch, int32_t id,
+			 wl_fixed_t orientation)
+{
+}
+
+static const struct wl_touch_listener pwayl_touch_listener = {
+  .down = pwayl_touch_down,
+  .up = pwayl_touch_up,
+  .motion = pwayl_touch_motion,
+  .frame = pwayl_touch_frame,
+  .cancel = pwayl_touch_cancel,
+  .shape = pwayl_touch_shape,
+  .orientation = pwayl_touch_orientation,
+};
+
 /* Drop the wl_keyboard: clear focus/repeat state first, then release
    the proxy (release is a v3 request).  */
 static void
@@ -3575,6 +3777,21 @@ pwayl_release_pointer_device (struct pwayl_display_info *dpyinfo)
   dpyinfo->grabbed = 0;
 }
 
+/* Drop the wl_touch and the sequences it left in progress.  */
+static void
+pwayl_release_touch_device (struct pwayl_display_info *dpyinfo)
+{
+  if (!dpyinfo->touch)
+    return;
+
+  pwayl_unlink_touch_points (dpyinfo, NULL);
+  if (wl_touch_get_version (dpyinfo->touch) >= WL_TOUCH_RELEASE_SINCE_VERSION)
+    wl_touch_release (dpyinfo->touch);
+  else
+    wl_touch_destroy (dpyinfo->touch);
+  dpyinfo->touch = NULL;
+}
+
 static void
 pwayl_seat_handle_capabilities (void *data, struct wl_seat *seat,
 				uint32_t caps)
@@ -3599,6 +3816,14 @@ pwayl_seat_handle_capabilities (void *data, struct wl_seat *seat,
     }
   else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && dpyinfo->pointer)
     pwayl_release_pointer_device (dpyinfo);
+
+  if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !dpyinfo->touch)
+    {
+      dpyinfo->touch = wl_seat_get_touch (seat);
+      wl_touch_add_listener (dpyinfo->touch, &pwayl_touch_listener, dpyinfo);
+    }
+  else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && dpyinfo->touch)
+    pwayl_release_touch_device (dpyinfo);
 }
 
 static void
@@ -3625,6 +3850,7 @@ pwayl_release_seat (struct pwayl_display_info *dpyinfo)
 
   pwayl_release_keyboard_device (dpyinfo);
   pwayl_release_pointer_device (dpyinfo);
+  pwayl_release_touch_device (dpyinfo);
   /* Serials from the dead seat must not be passed to grab-serial
      consumers (start_drag, xdg_popup.grab) after a re-bind.  */
   dpyinfo->last_mouse_button_serial = 0;
@@ -4793,6 +5019,7 @@ pwayl_destroy_window (struct frame *f)
 	}
       if (dpyinfo->pointer_focus == f)
 	dpyinfo->pointer_focus = NULL;
+      pwayl_unlink_touch_points (dpyinfo, f);
       if (dpyinfo->highlight_frame == f)
 	dpyinfo->highlight_frame = NULL;
       if (dpyinfo->last_mouse_frame == f)
