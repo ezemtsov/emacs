@@ -83,7 +83,6 @@ struct pwayl_skia_display
   void *egl_dpy;
   void *egl_config;
   void *egl_context;
-  bool egl_surfaceless_context;
   bool egl_swap_buffers_with_damage_ext;
   bool egl_swap_buffers_with_damage_khr;
   skia_gl_context_t *gl_context;
@@ -140,15 +139,10 @@ struct pwayl_skia_frame
   int alpha_blit_u_tex_scale;
 
   struct pwayl_skia_render_target_desc target_desc;
-  /* Whether eglSwapInterval 0 has been applied to the current EGL
+  /* Whether eglSwapInterval 0 has been applied to this frame's EGL
      surface (present pacing is done with frame callbacks; swaps must
      never block).  */
   bool swap_interval_set;
-  /* Whether the EGL window and EGL surface sizes have been verified to
-     match the render size, so presents can skip the wl_egl_window and
-     eglQuerySurface round trips.  Cleared by the resize and
-     surface-recreation paths.  */
-  bool egl_size_valid;
 };
 
 /* A cached GPU image in the display-wide resource cache.  The cache
@@ -197,7 +191,8 @@ extern void pwayl_render_release_display (struct pwayl_display_info *dpyinfo);
 extern bool pwayl_render_create_frame_target (struct frame *f,
 					      int width, int height);
 extern void pwayl_render_destroy_frame_target (struct frame *f);
-extern bool pwayl_render_make_current_and_size (struct frame *f);
+extern bool pwayl_render_begin_present (struct frame *f);
+extern void pwayl_render_end_present (struct frame *f);
 extern bool pwayl_resize_surface (struct frame *f, int width, int height);
 extern bool
 pwayl_recreate_skia_surface_for_render_target (struct pwayl_frame_output *out);

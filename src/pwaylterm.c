@@ -1368,18 +1368,18 @@ pwayl_present_frame (struct frame *f)
   if (out->surface_role != PWAYL_SURFACE_ROLE_SUBSURFACE && !out->configured)
     return false;
 
-  if (!pwayl_render_make_current_and_size (f))
-    return false;
-
   if (!pwayl_current_frame_damage (f, &frame_damage))
-    {
-      return true;
-    }
+    return true;
+
+  if (!pwayl_render_begin_present (f))
+    return false;
 
   pwayl_present_transaction_init (&tx, f, &frame_damage);
   pwayl_present_transaction_draw_back_buffer (&tx);
   pwayl_present_transaction_prepare_commit (&tx);
-  if (!pwayl_present_transaction_swap (&tx))
+  bool swapped = pwayl_present_transaction_swap (&tx);
+  pwayl_render_end_present (f);
+  if (!swapped)
     {
       pwayl_present_transaction_rollback (&tx);
       return false;

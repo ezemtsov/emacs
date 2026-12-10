@@ -187,6 +187,22 @@ pwayl_create_skia_surface_for_render_target (struct pwayl_frame_output *out,
   return surface;
 }
 
+/* Make the display's context current without a window surface, which only
+   a present binds.  The checks are cheap reads, eglMakeCurrent locks.  */
+static bool
+pwayl_make_display_context_current (struct pwayl_display_info *dpyinfo)
+{
+  if (!dpyinfo || dpyinfo->skia.egl_dpy == EGL_NO_DISPLAY
+      || dpyinfo->skia.egl_context == EGL_NO_CONTEXT)
+    return false;
+  if (eglGetCurrentDisplay () == dpyinfo->skia.egl_dpy
+      && eglGetCurrentContext () == dpyinfo->skia.egl_context
+      && eglGetCurrentSurface (EGL_DRAW) == EGL_NO_SURFACE)
+    return true;
+  return eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE,
+			 EGL_NO_SURFACE, dpyinfo->skia.egl_context);
+}
+
 bool
 pwayl_recreate_skia_surface_for_render_target (struct pwayl_frame_output *out)
 {
@@ -194,7 +210,6 @@ pwayl_recreate_skia_surface_for_render_target (struct pwayl_frame_output *out)
   skia_surface_t *old_surface, *new_surface;
 
   if (!out || !out->display_info || !out->skia.render_fbo
-      || !out->skia.egl_surface
       || out->render_width <= 0 || out->render_height <= 0)
     return false;
 
@@ -213,8 +228,7 @@ pwayl_recreate_skia_surface_for_render_target (struct pwayl_frame_output *out)
     }
 
   dpyinfo = out->display_info;
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-		       out->skia.egl_surface, dpyinfo->skia.egl_context))
+  if (!pwayl_make_display_context_current (dpyinfo))
     return false;
 
   old_surface = out->skia.surface;
@@ -343,7 +357,7 @@ pwayl_update_frame_buffer_alpha (struct frame *f)
   bool old_has_alpha, new_has_alpha;
   skia_surface_t *old_surface, *new_surface;
 
-  if (!out || !out->skia.render_fbo || !out->skia.egl_surface)
+  if (!out || !out->skia.render_fbo)
     return true;
 
   new_has_alpha = pwayl_frame_needs_buffer_alpha (f);
@@ -351,8 +365,7 @@ pwayl_update_frame_buffer_alpha (struct frame *f)
     return true;
 
   dpyinfo = out->display_info;
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-		       out->skia.egl_surface, dpyinfo->skia.egl_context))
+  if (!pwayl_make_display_context_current (dpyinfo))
     return false;
 
   old_fbo = out->skia.render_fbo;
@@ -458,76 +471,6 @@ struct pwayl_gpu_resource_cache
   size_t max_bytes;
   ptrdiff_t count;
 };
-
-struct pwayl_egl_current_state
-{
-  EGLDisplay display;
-  EGLSurface draw_surface;
-  EGLSurface read_surface;
-  EGLContext context;
-};
-
-static struct pwayl_egl_current_state
-pwayl_egl_save_current (void)
-{
-  struct pwayl_egl_current_state state;
-
-  state.display = eglGetCurrentDisplay ();
-  state.draw_surface = eglGetCurrentSurface (EGL_DRAW);
-  state.read_surface = eglGetCurrentSurface (EGL_READ);
-  state.context = eglGetCurrentContext ();
-  return state;
-}
-
-/* Whether this binding is already current.  The eglGetCurrent*
-   queries are client-side thread-local reads, while a same-context
-   eglMakeCurrent still takes Mesa's display lock and revalidates the
-   surface's buffers.  */
-static bool
-pwayl_egl_current_p (EGLDisplay display, EGLSurface draw, EGLSurface read,
-		     EGLContext context)
-{
-  return (eglGetCurrentDisplay () == display
-	  && eglGetCurrentContext () == context
-	  && eglGetCurrentSurface (EGL_DRAW) == draw
-	  && eglGetCurrentSurface (EGL_READ) == read);
-}
-
-static bool
-pwayl_egl_restore_current (struct pwayl_display_info *dpyinfo,
-			   const struct pwayl_egl_current_state *state)
-{
-  if (state->display != EGL_NO_DISPLAY)
-    {
-      if (pwayl_egl_current_p (state->display, state->draw_surface,
-			       state->read_surface, state->context))
-	return true;
-      return eglMakeCurrent (state->display, state->draw_surface,
-			     state->read_surface, state->context);
-    }
-
-  if (dpyinfo && dpyinfo->skia.egl_dpy != EGL_NO_DISPLAY)
-    return eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE,
-			   EGL_NO_SURFACE, EGL_NO_CONTEXT);
-
-  return true;
-}
-
-/* Make the display's context current on any surface it is not already
-   current on; without a surface this needs surfaceless contexts.  */
-static bool
-pwayl_make_display_context_current (struct pwayl_display_info *dpyinfo)
-{
-  if (!dpyinfo || dpyinfo->skia.egl_dpy == EGL_NO_DISPLAY
-      || dpyinfo->skia.egl_context == EGL_NO_CONTEXT)
-    return false;
-  if (eglGetCurrentDisplay () == dpyinfo->skia.egl_dpy
-      && eglGetCurrentContext () == dpyinfo->skia.egl_context)
-    return true;
-  return (dpyinfo->skia.egl_surfaceless_context
-	  && eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE,
-			     EGL_NO_SURFACE, dpyinfo->skia.egl_context));
-}
 
 static ptrdiff_t
 pwayl_gpu_resource_cache_bucket_index (enum pwayl_gpu_resource_kind kind,
@@ -712,17 +655,12 @@ pwayl_gpu_resource_cache_clear (struct pwayl_gpu_resource_cache *cache)
     pwayl_gpu_resource_cache_remove (cache, cache->head);
 }
 
-/* The cache needs the display context current without a window
-   surface (uploads outside a draw, eviction of a dead image), hence
-   surfaceless contexts.  */
 static void
 pwayl_display_gpu_resource_cache_init (struct pwayl_display_info *dpyinfo)
 {
   struct pwayl_gpu_resource_cache *cache;
 
-  if (!dpyinfo || dpyinfo->skia.gpu_resource_cache
-      || dpyinfo->skia.egl_context == EGL_NO_CONTEXT
-      || !dpyinfo->skia.egl_surfaceless_context)
+  if (dpyinfo->skia.gpu_resource_cache)
     return;
 
   cache = xzalloc (sizeof *cache);
@@ -734,16 +672,11 @@ pwayl_display_gpu_resource_cache_init (struct pwayl_display_info *dpyinfo)
 static void
 pwayl_display_gpu_resource_cache_destroy (struct pwayl_display_info *dpyinfo)
 {
-  struct pwayl_egl_current_state current;
-  bool context_current;
-
-  if (!dpyinfo
-      || (!dpyinfo->skia.gpu_resource_cache && !dpyinfo->skia.gl_context))
+  if (!dpyinfo->skia.gpu_resource_cache && !dpyinfo->skia.gl_context)
     return;
 
-  current = pwayl_egl_save_current ();
-  context_current = pwayl_make_display_context_current (dpyinfo);
-  if (!context_current && dpyinfo->skia.gl_context)
+  if (!pwayl_make_display_context_current (dpyinfo)
+      && dpyinfo->skia.gl_context)
     skia_gl_context_abandon (dpyinfo->skia.gl_context);
   pwayl_gpu_resource_cache_clear (dpyinfo->skia.gpu_resource_cache);
   if (dpyinfo->skia.gl_context)
@@ -751,8 +684,6 @@ pwayl_display_gpu_resource_cache_destroy (struct pwayl_display_info *dpyinfo)
       skia_gl_context_destroy (dpyinfo->skia.gl_context);
       dpyinfo->skia.gl_context = NULL;
     }
-  if (context_current)
-    pwayl_egl_restore_current (dpyinfo, &current);
 
   xfree (dpyinfo->skia.gpu_resource_cache);
   dpyinfo->skia.gpu_resource_cache = NULL;
@@ -774,25 +705,13 @@ static void
 pwayl_display_gpu_resource_cache_forget_image
   (struct pwayl_display_info *dpyinfo, struct image *image)
 {
-  struct pwayl_egl_current_state current;
-  bool context_current;
-  uintmax_t key;
-
-  if (!dpyinfo || !dpyinfo->skia.gpu_resource_cache || !image)
+  if (!dpyinfo || !dpyinfo->skia.gpu_resource_cache || !image
+      || !pwayl_make_display_context_current (dpyinfo))
     return;
 
-  key = pwayl_gpu_resource_image_key (image);
-  current = pwayl_egl_save_current ();
-  context_current = pwayl_make_display_context_current (dpyinfo);
-  if (!context_current)
-    {
-      pwayl_egl_restore_current (dpyinfo, &current);
-      return;
-    }
-
   pwayl_gpu_resource_cache_remove_key (dpyinfo->skia.gpu_resource_cache,
-				    PWAYL_GPU_RESOURCE_IMAGE_TEXTURE, key);
-  pwayl_egl_restore_current (dpyinfo, &current);
+				    PWAYL_GPU_RESOURCE_IMAGE_TEXTURE,
+				    pwayl_gpu_resource_image_key (image));
 }
 
 struct pwayl_gpu_resource_cache_entry *
@@ -802,7 +721,6 @@ pwayl_display_gpu_resource_cache_image_texture (struct frame *f,
   struct pwayl_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
   struct pwayl_gpu_resource_cache *cache;
   struct pwayl_gpu_resource_cache_entry *entry;
-  struct pwayl_egl_current_state current;
   skia_image_t *source;
   skia_image_t *gpu_image;
   size_t bytes;
@@ -842,32 +760,25 @@ pwayl_display_gpu_resource_cache_image_texture (struct frame *f,
   if (bytes > cache->max_bytes)
     return NULL;
 
-  current = pwayl_egl_save_current ();
   if (!pwayl_make_display_context_current (dpyinfo))
-    {
-      pwayl_egl_restore_current (dpyinfo, &current);
-      return NULL;
-    }
+    return NULL;
 
   pwayl_clear_gl_errors ();
   gpu_image = skia_image_make_gpu (dpyinfo->skia.gl_context, source,
 				   mipmapped);
   if (!gpu_image)
-    goto out;
+    return NULL;
 
   if (pwayl_check_gl_error ())
     {
       skia_image_destroy (gpu_image);
-      goto out;
+      return NULL;
     }
 
-  entry = pwayl_gpu_resource_cache_insert (cache,
-					  PWAYL_GPU_RESOURCE_IMAGE_TEXTURE,
-					  key, gpu_image, source_width,
-					  source_height, bytes);
- out:
-  pwayl_egl_restore_current (dpyinfo, &current);
-  return entry;
+  return pwayl_gpu_resource_cache_insert (cache,
+					 PWAYL_GPU_RESOURCE_IMAGE_TEXTURE,
+					 key, gpu_image, source_width,
+					 source_height, bytes);
 }
 
 bool
@@ -1249,144 +1160,6 @@ pwayl_swap_buffers (struct pwayl_frame_output *out,
   return eglSwapBuffers (egl_dpy, out->skia.egl_surface);
 }
 
-static bool
-pwayl_egl_surface_size (struct pwayl_frame_output *out, EGLint *width,
-			EGLint *height)
-{
-  EGLDisplay egl_dpy;
-
-  if (!out || !out->display_info || out->skia.egl_surface == EGL_NO_SURFACE)
-    return false;
-
-  egl_dpy = out->display_info->skia.egl_dpy;
-  return (eglQuerySurface (egl_dpy, out->skia.egl_surface, EGL_WIDTH, width)
-	  && eglQuerySurface (egl_dpy, out->skia.egl_surface, EGL_HEIGHT,
-			      height));
-}
-
-static bool
-pwayl_recreate_egl_surface_for_render_target (struct pwayl_frame_output *);
-
-static bool
-pwayl_ensure_egl_window_size (struct pwayl_frame_output *out)
-{
-  int attached_width = 0;
-  int attached_height = 0;
-  EGLint egl_width = 0;
-  EGLint egl_height = 0;
-  bool egl_size_known;
-
-  if (!out || !out->skia.egl_window
-      || out->render_width <= 0 || out->render_height <= 0)
-    return true;
-
-  /* The EGL window/surface size can only change through the backend's
-     own resize and surface-recreation paths, which clear this flag;
-     once validated, the wl_egl_window and eglQuerySurface round trips
-     below are skipped on every subsequent present.  */
-  if (out->skia.egl_size_valid)
-    return true;
-
-  wl_egl_window_get_attached_size (out->skia.egl_window, &attached_width,
-				   &attached_height);
-  egl_size_known = pwayl_egl_surface_size (out, &egl_width, &egl_height);
-  if (attached_width == out->render_width
-      && attached_height == out->render_height
-      && egl_size_known
-      && egl_width == out->render_width
-      && egl_height == out->render_height)
-    {
-      out->skia.egl_size_valid = true;
-      return true;
-    }
-
-  /* wl_egl_window_resize does not always update an already-created window
-     EGLSurface before the next swap.  If the EGL drawable itself is stale,
-     refresh the native window surface so this present posts a correctly
-     sized buffer.  */
-  if (!egl_size_known
-      || egl_width != out->render_width
-      || egl_height != out->render_height)
-    {
-      if (!pwayl_recreate_egl_surface_for_render_target (out))
-	return false;
-      out->skia.egl_size_valid = true;
-      return true;
-    }
-
-  wl_egl_window_resize (out->skia.egl_window, out->render_width,
-			out->render_height, 0, 0);
-  pwayl_invalidate_presented_state (out);
-  out->skia.egl_size_valid = true;
-  return true;
-}
-
-static bool
-pwayl_recreate_egl_surface_for_render_target (struct pwayl_frame_output *out)
-{
-  struct pwayl_display_info *dpyinfo;
-  struct wl_egl_window *old_window;
-  struct wl_egl_window *new_window = NULL;
-  EGLSurface old_surface;
-  EGLSurface new_surface = EGL_NO_SURFACE;
-
-  if (!out || !out->display_info || !out->surface
-      || out->display_info->skia.egl_context == EGL_NO_CONTEXT
-      || out->render_width <= 0 || out->render_height <= 0)
-    return false;
-
-  dpyinfo = out->display_info;
-  old_window = out->skia.egl_window;
-  old_surface = out->skia.egl_surface;
-
-  /* Stage the replacement before publishing it, so allocation or EGL
-     failures leave the previous drawable usable.  */
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE,
-		       EGL_NO_CONTEXT))
-    return false;
-
-  new_window = wl_egl_window_create (out->surface, out->render_width,
-				     out->render_height);
-  if (!new_window)
-    goto fail;
-
-  new_surface
-    = eglCreateWindowSurface (dpyinfo->skia.egl_dpy, dpyinfo->skia.egl_config,
-			      (EGLNativeWindowType) new_window, NULL);
-  if (new_surface == EGL_NO_SURFACE)
-    goto fail;
-
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, new_surface, new_surface,
-		       dpyinfo->skia.egl_context))
-    goto fail;
-
-  out->skia.egl_window = new_window;
-  out->skia.egl_surface = new_surface;
-  out->skia.swap_interval_set = false;
-  out->skia.egl_size_valid = false;
-  new_window = NULL;
-  new_surface = EGL_NO_SURFACE;
-
-  if (old_surface != EGL_NO_SURFACE)
-    eglDestroySurface (dpyinfo->skia.egl_dpy, old_surface);
-  if (old_window)
-    wl_egl_window_destroy (old_window);
-
-  pwayl_invalidate_presented_state (out);
-  pwayl_mark_skia_gl_state_dirty (out);
-  return true;
-
- fail:
-  if (new_surface != EGL_NO_SURFACE)
-    eglDestroySurface (dpyinfo->skia.egl_dpy, new_surface);
-  if (new_window)
-    wl_egl_window_destroy (new_window);
-  if (old_surface != EGL_NO_SURFACE)
-    eglMakeCurrent (dpyinfo->skia.egl_dpy, old_surface, old_surface,
-		    dpyinfo->skia.egl_context);
-  return false;
-}
-
 void
 pwayl_present_transaction_draw_back_buffer
   (struct pwayl_present_transaction *tx)
@@ -1435,32 +1208,30 @@ pwayl_present_transaction_swap (struct pwayl_present_transaction *tx)
   return pwayl_swap_buffers (out, &tx->swap_damage, false);
 }
 
-/* Make F's EGL context current on its window surface and ensure the
-   EGL window matches the frame's device-pixel render size.  The
-   renderer half of pwayl_present_frame.  */
+/* Bind F's window surface for one present, until pwayl_render_end_present.
+   A window bound any earlier keeps a buffer of its old size.  */
 bool
-pwayl_render_make_current_and_size (struct frame *f)
+pwayl_render_begin_present (struct frame *f)
 {
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
 
-  if (!pwayl_egl_current_p (out->display_info->skia.egl_dpy,
-			    out->skia.egl_surface, out->skia.egl_surface,
-			    out->display_info->skia.egl_context)
-      && !eglMakeCurrent (out->display_info->skia.egl_dpy,
-			  out->skia.egl_surface, out->skia.egl_surface,
-			  out->display_info->skia.egl_context))
+  if (!eglMakeCurrent (out->display_info->skia.egl_dpy,
+		       out->skia.egl_surface, out->skia.egl_surface,
+		       out->display_info->skia.egl_context))
     return false;
 
-  if (!pwayl_ensure_egl_window_size (out))
-    return false;
+  /* A context first made current without a surface draws to no buffer
+     of the window, and NVIDIA keeps that, so draw to the back buffer.  */
+  GLint draw_fbo;
+  glGetIntegerv (GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, 0);
+  glDrawBuffer (GL_BACK);
+  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, draw_fbo);
 
   /* Present pacing belongs to the frame-callback logic in pwaylterm.c,
      not to EGL: with the default swap interval of 1, eglSwapBuffers
      blocks until the compositor consumes a buffer, which stalls
-     redisplay whenever the compositor throttles an occluded surface.
-     Apply the interval after the window sizing above, which may have
-     recreated the EGL surface (a fresh surface reverts to interval 1
-     and would block on its first swap).  */
+     redisplay whenever the compositor throttles an occluded surface.  */
   if (!out->skia.swap_interval_set)
     {
       eglSwapInterval (out->display_info->skia.egl_dpy, 0);
@@ -1468,6 +1239,12 @@ pwayl_render_make_current_and_size (struct frame *f)
     }
 
   return true;
+}
+
+void
+pwayl_render_end_present (struct frame *f)
+{
+  pwayl_make_display_context_current (FRAME_PWAYL_OUTPUT (f)->display_info);
 }
 
 void
@@ -1487,13 +1264,10 @@ pwayl_skia_make_current (struct frame *f)
 {
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
 
-  if (!out || !out->skia.egl_surface || !out->skia.surface
-      || !out->skia.canvas)
+  if (!out || !out->skia.surface || !out->skia.canvas)
     return false;
 
-  if (!eglMakeCurrent (out->display_info->skia.egl_dpy,
-		       out->skia.egl_surface, out->skia.egl_surface,
-		       out->display_info->skia.egl_context))
+  if (!pwayl_make_display_context_current (out->display_info))
     return false;
 
   if (out->display_info->skia.gl_state_dirty)
@@ -1631,7 +1405,6 @@ pwayl_copy_surface_area_gl (struct frame *f, int src_x, int src_y,
 			    int dst_x, int dst_y, int width, int height)
 {
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
-  struct pwayl_display_info *dpyinfo;
   struct pwayl_fbo_bindings saved_fbo;
   struct pwayl_damage_rect src_rect, dst_rect;
   bool batched;
@@ -1640,8 +1413,7 @@ pwayl_copy_surface_area_gl (struct frame *f, int src_x, int src_y,
   if (width <= 0 || height <= 0)
     return true;
 
-  if (!out || !out->skia.surface || !out->skia.render_fbo
-      || !out->skia.egl_surface)
+  if (!out || !out->skia.surface || !out->skia.render_fbo)
     return false;
 
   /* A copy outside the render target must not happen; the caller
@@ -1650,23 +1422,11 @@ pwayl_copy_surface_area_gl (struct frame *f, int src_x, int src_y,
 			 &src_rect, &dst_rect))
     return false;
 
-  dpyinfo = out->display_info;
   batched = out->skia.copy_batch_active;
   if (!batched || !out->skia.copy_batch_ready)
     {
-      if (!pwayl_egl_current_p (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-				out->skia.egl_surface,
-				dpyinfo->skia.egl_context)
-	  && !eglMakeCurrent (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-			      out->skia.egl_surface,
-			      dpyinfo->skia.egl_context))
+      if (!pwayl_skia_make_current (f))
 	return false;
-
-      if (dpyinfo->skia.gl_state_dirty)
-	{
-	  skia_gl_context_reset (dpyinfo->skia.gl_context);
-	  dpyinfo->skia.gl_state_dirty = false;
-	}
 
       /* Commit pending Skia draws before touching the render target
 	 directly.  A window-update copy batch pays this once for all
@@ -1756,13 +1516,7 @@ pwayl_copy_surface_area (struct frame *f, int src_x, int src_y,
 			       width, height))
     return true;
 
-  if (!surface)
-    return false;
-
-  if (!out || !out->skia.egl_surface
-      || !eglMakeCurrent (out->display_info->skia.egl_dpy,
-			  out->skia.egl_surface, out->skia.egl_surface,
-			  out->display_info->skia.egl_context))
+  if (!pwayl_skia_make_current (f))
     return false;
 
   canvas = pwayl_begin_skia_clip (f);
@@ -1916,7 +1670,7 @@ pwayl_resize_surface (struct frame *f, int width, int height)
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
   struct pwayl_display_info *dpyinfo;
 
-  if (!out || !out->display_info || !out->skia.egl_surface
+  if (!out || !out->display_info || !out->skia.egl_window
       || width <= 0 || height <= 0)
     return false;
 
@@ -1927,8 +1681,7 @@ pwayl_resize_surface (struct frame *f, int width, int height)
   if (width == out->render_width && height == out->render_height)
     return true;
 
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-		       out->skia.egl_surface, dpyinfo->skia.egl_context))
+  if (!pwayl_make_display_context_current (dpyinfo))
     return false;
 
   /* Build the new framebuffer and Skia surface before deleting the old
@@ -1955,9 +1708,6 @@ pwayl_resize_surface (struct frame *f, int width, int height)
 		&& width <= old_tex_width && height <= old_tex_height);
 
   wl_egl_window_resize (out->skia.egl_window, width, height, 0, 0);
-  /* Revalidate the EGL drawable size at the next present, also when a
-     failure below rolls the render target back to the old size.  */
-  out->skia.egl_size_valid = false;
   out->render_has_alpha = new_has_alpha;
 
   if (reuse)
@@ -2048,10 +1798,9 @@ pwayl_resize_surface (struct frame *f, int width, int height)
   return true;
 }
 
-/* Create the EGL window, EGL surface/context, persistent render
-   framebuffer and Skia surface for F at WIDTH x HEIGHT device
-   pixels.  The renderer half of pwayl_make_surface; the wl_surface/xdg
-   wiring stays in pwaylfns.c.  */
+/* Create the EGL window and surface, persistent render framebuffer and
+   Skia surface for F at WIDTH x HEIGHT device pixels.  The renderer half
+   of pwayl_make_surface; the wl_surface/xdg wiring stays in pwaylfns.c.  */
 bool
 pwayl_render_create_frame_target (struct frame *f, int width, int height)
 {
@@ -2073,8 +1822,7 @@ pwayl_render_create_frame_target (struct frame *f, int width, int height)
 			      NULL);
   if (out->skia.egl_surface == EGL_NO_SURFACE)
     return false;
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-		       out->skia.egl_surface, dpyinfo->skia.egl_context))
+  if (!pwayl_make_display_context_current (dpyinfo))
     return false;
 
   if (!dpyinfo->skia.gl_context)
@@ -2121,26 +1869,18 @@ pwayl_render_destroy_frame_target (struct frame *f)
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
   struct pwayl_display_info *dpyinfo = out->display_info;
 
-  bool have_current = (out->skia.egl_surface != EGL_NO_SURFACE
-		       && eglMakeCurrent (dpyinfo->skia.egl_dpy,
-					  out->skia.egl_surface,
-					  out->skia.egl_surface,
-					  dpyinfo->skia.egl_context));
-  bool share_current = false;
-
-  if (!have_current)
-    share_current = pwayl_make_display_context_current (dpyinfo);
+  bool have_current = pwayl_make_display_context_current (dpyinfo);
 
   if (out->skia.surface)
     {
-      if (have_current || share_current)
+      if (have_current)
 	skia_surface_flush (out->skia.surface);
       skia_surface_destroy (out->skia.surface);
     }
   /* The canvas is owned by the surface just destroyed.  */
   out->skia.surface = NULL;
   out->skia.canvas = NULL;
-  if (have_current || share_current)
+  if (have_current)
     {
       pwayl_destroy_alpha_blit (out);
       pwayl_destroy_copy_scratch (out);
@@ -2149,9 +1889,6 @@ pwayl_render_destroy_frame_target (struct frame *f)
   if (out->skia.paint)
     skia_paint_destroy (out->skia.paint);
   out->skia.paint = NULL;
-  if (have_current || share_current)
-    eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE,
-		    EGL_NO_CONTEXT);
 
   if (out->skia.egl_surface)
     eglDestroySurface (dpyinfo->skia.egl_dpy, out->skia.egl_surface);
@@ -2503,9 +2240,11 @@ pwayl_init_egl (struct pwayl_display_info *dpyinfo)
 			&dpyinfo->skia.egl_config, 1, &n)
       || n < 1)
     goto fail;
-  dpyinfo->skia.egl_surfaceless_context
-    = epoxy_has_egl_extension (dpyinfo->skia.egl_dpy,
-			       "EGL_KHR_surfaceless_context");
+  /* Frames draw and upload without their window surface, which only a
+     present binds.  */
+  if (!epoxy_has_egl_extension (dpyinfo->skia.egl_dpy,
+				"EGL_KHR_surfaceless_context"))
+    goto fail;
   dpyinfo->skia.egl_swap_buffers_with_damage_ext
     = epoxy_has_egl_extension (dpyinfo->skia.egl_dpy,
 			       "EGL_EXT_swap_buffers_with_damage");
@@ -2533,10 +2272,10 @@ pwayl_render_release_display (struct pwayl_display_info *dpyinfo)
 {
   if (dpyinfo->skia.egl_dpy != EGL_NO_DISPLAY)
     {
+      pwayl_display_gpu_resource_cache_destroy (dpyinfo);
       if (eglGetCurrentDisplay () == dpyinfo->skia.egl_dpy)
 	eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE,
 			EGL_NO_SURFACE, EGL_NO_CONTEXT);
-      pwayl_display_gpu_resource_cache_destroy (dpyinfo);
       if (dpyinfo->skia.egl_context != EGL_NO_CONTEXT)
 	{
 	  eglDestroyContext (dpyinfo->skia.egl_dpy,
