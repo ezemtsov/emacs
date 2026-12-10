@@ -108,6 +108,9 @@ struct pwayl_touch_point
   /* The last position, in frame pixels.  */
   int x, y;
   struct frame *frame;
+  /* Whether the sequence began on the tool bar, which handles it
+     instead of Lisp.  */
+  bool tool_bar_p;
 };
 
 /* Scrolling along one pointer axis.  */
