@@ -1135,7 +1135,7 @@ locate_and_save_position_in_field (struct frame *f, struct window *w,
 {
   Lisp_Object pos, window, c1, c2;
   specpdl_ref count;
-  ptrdiff_t beg, end, cstart, cend, newstart, newend;
+  ptrdiff_t beg, end, cstart, cend, newstart, newend, beg_limit, end_limit;
 
   /* Set the current buffer to W's.  */
   count = SPECPDL_INDEX ();
@@ -1150,7 +1150,22 @@ locate_and_save_position_in_field (struct frame *f, struct window *w,
   /* Search for a field around the current editing position; this should
      also serve to confine text conversion to the visible region.  */
   XSETFASTINT (pos, min (max (w->ephemeral_last_point, BEGV), ZV));
-  find_field (pos, Qnil, Qnil, &beg, Qnil, &end);
+  /* Only look for the edges of the field in the text W displays; a
+     field which extends beyond that is taken to reach BEGV or ZV.
+     The limits lie one character outside that text, as find_field
+     returns a limit whether or not an edge is there.  */
+  beg_limit = max (BEGV,
+		   min (marker_position (w->start), XFIXNAT (pos)) - 1);
+  end_limit = (w->window_end_valid
+	       ? min (ZV, max (Z - w->window_end_pos, XFIXNAT (pos)) + 1)
+	       : ZV);
+  find_field (pos, Qnil, make_fixed_natnum (beg_limit), &beg,
+	      make_fixed_natnum (end_limit), &end);
+
+  if (beg == beg_limit)
+    beg = BEGV;
+  if (end == end_limit)
+    end = ZV;
 
   /* If beg is 1 and end is ZV, disable the active field entirely.  */
   if (beg == 1 && end == ZV)
