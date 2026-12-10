@@ -18382,6 +18382,15 @@ mark_window_display_accurate_1 (struct window *w, bool accurate_p)
       else
 	w->last_mark = -1;
 
+      struct glyph_row *row;
+      /* These conditions should be consistent with CHECK_WINDOW_END.  */
+      if (w->window_end_vpos < w->current_matrix->nrows
+	  && ((row = MATRIX_ROW (w->current_matrix, w->window_end_vpos),
+	       !row->enabled_p
+	       || MATRIX_ROW_DISPLAYS_TEXT_P (row)
+	       || MATRIX_ROW_VPOS (row, w->current_matrix) == 0)))
+	w->window_end_valid = true;
+
 #ifdef HAVE_TEXT_CONVERSION
       /* See the description of this field in struct window.  */
       w->ephemeral_last_point = w->last_point;
@@ -18408,14 +18417,6 @@ mark_window_display_accurate_1 (struct window *w, bool accurate_p)
 	report_point_change (WINDOW_XFRAME (w), w, b);
 #endif /* HAVE_TEXT_CONVERSION */
 
-      struct glyph_row *row;
-      /* These conditions should be consistent with CHECK_WINDOW_END.  */
-      if (w->window_end_vpos < w->current_matrix->nrows
-	  && ((row = MATRIX_ROW (w->current_matrix, w->window_end_vpos),
-	       !row->enabled_p
-	       || MATRIX_ROW_DISPLAYS_TEXT_P (row)
-	       || MATRIX_ROW_VPOS (row, w->current_matrix) == 0)))
-	w->window_end_valid = true;
       w->update_mode_line = false;
       w->preserve_vscroll_p = false;
     }
