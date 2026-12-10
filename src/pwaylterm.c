@@ -3553,7 +3553,8 @@ static const struct wl_pointer_listener wl_pointer_listener = {
 /* Touch screen input.  Each wl_touch sequence is reported to Lisp as
    TOUCHSCREEN_BEGIN_EVENT, TOUCHSCREEN_UPDATE_EVENT and
    TOUCHSCREEN_END_EVENT, as pgtkterm.c does for GTK touch events, and
-   touch-screen.el turns them into clicks, scrolling and gestures.  */
+   touch-screen.el turns them into clicks, scrolling and gestures.  A
+   sequence that begins on the tool bar presses its item instead.  */
 
 static struct pwayl_touch_point *
 pwayl_find_touch_point (struct pwayl_display_info *dpyinfo, int32_t id)
@@ -3602,19 +3603,31 @@ pwayl_unlink_touch_points (struct pwayl_display_info *dpyinfo,
       next = &point->next;
 }
 
-/* Report the end of the touch sequence POINT at TIME; CANCEL means the
-   compositor took the sequence over.  */
+/* End the touch sequence POINT at TIME; CANCEL means the compositor
+   took the sequence over.  A sequence on the tool bar releases the
+   item it pressed, others are reported to Lisp.  */
 static void
-pwayl_enqueue_touch_end_event (struct pwayl_touch_point *point,
-			       uint32_t time, bool cancel)
+pwayl_end_touch_point (struct pwayl_touch_point *point, uint32_t time,
+		       bool cancel)
 {
+  struct frame *f = point->frame;
   union buffered_input_event inev;
+
+  if (point->tool_bar_p)
+    {
+      if (!cancel && f->last_tool_bar_item != -1)
+	handle_tool_bar_click (f, point->x, point->y, false, 0);
+      f->last_tool_bar_item = -1;
+      note_mouse_highlight (f, -1, -1);
+      pwayl_present_event_drawing (f);
+      return;
+    }
 
   EVENT_INIT (inev.ie);
   inev.ie.kind = TOUCHSCREEN_END_EVENT;
   inev.ie.timestamp = time;
   inev.ie.modifiers = cancel;
-  XSETFRAME (inev.ie.frame_or_window, point->frame);
+  XSETFRAME (inev.ie.frame_or_window, f);
   XSETINT (inev.ie.x, point->x);
   XSETINT (inev.ie.y, point->y);
   XSETINT (inev.ie.arg, point->local_detail);
@@ -3650,7 +3663,28 @@ pwayl_touch_down (void *data, struct wl_touch *touch, uint32_t serial,
   point->x = pwayl_frame_coord_from_fixed (f, x);
   point->y = pwayl_frame_coord_from_fixed (f, y);
   point->frame = f;
+  point->tool_bar_p
+    = (WINDOWP (f->tool_bar_window)
+       && WINDOW_TOTAL_LINES (XWINDOW (f->tool_bar_window))
+       && EQ (window_from_coordinates (f, point->x, point->y, 0,
+				       true, true, true),
+	      f->tool_bar_window));
   dpyinfo->touchpoints = point;
+
+  if (point->tool_bar_p)
+    {
+      if (!NILP (Vmouse_highlight))
+	{
+	  f->pointer_invisible = false;
+	  note_mouse_highlight (f, point->x, point->y);
+	  memset (&dpyinfo->last_mouse_glyph, 0,
+		  sizeof dpyinfo->last_mouse_glyph);
+	  dpyinfo->last_mouse_glyph_frame = f;
+	}
+      handle_tool_bar_click (f, point->x, point->y, true, 0);
+      pwayl_present_event_drawing (f);
+      return;
+    }
 
   EVENT_INIT (inev.ie);
   inev.ie.kind = TOUCHSCREEN_BEGIN_EVENT;
@@ -3673,7 +3707,7 @@ pwayl_touch_up (void *data, struct wl_touch *touch, uint32_t serial,
   if (!point)
     return;
 
-  pwayl_enqueue_touch_end_event (point, time, false);
+  pwayl_end_touch_point (point, time, false);
   xfree (point);
 }
 
@@ -3688,7 +3722,7 @@ pwayl_touch_motion (void *data, struct wl_touch *touch, uint32_t time,
   int nx, ny;
 
   dpyinfo->last_user_time = time;
-  if (!point)
+  if (!point || point->tool_bar_p)
     return;
 
   nx = pwayl_frame_coord_from_fixed (point->frame, x);
@@ -3700,7 +3734,7 @@ pwayl_touch_motion (void *data, struct wl_touch *touch, uint32_t time,
 
   /* An update lists every sequence on the frame, as in pgtkterm.c.  */
   for (struct pwayl_touch_point *p = dpyinfo->touchpoints; p; p = p->next)
-    if (p->frame == point->frame)
+    if (p->frame == point->frame && !p->tool_bar_p)
       arg = Fcons (list3i (p->x, p->y, p->local_detail), arg);
 
   EVENT_INIT (inev.ie);
@@ -3725,7 +3759,7 @@ pwayl_touch_cancel (void *data, struct wl_touch *touch)
   while ((point = dpyinfo->touchpoints))
     {
       dpyinfo->touchpoints = point->next;
-      pwayl_enqueue_touch_end_event (point, dpyinfo->last_user_time, true);
+      pwayl_end_touch_point (point, dpyinfo->last_user_time, true);
       xfree (point);
     }
 }
