@@ -47,6 +47,7 @@ EXFUN (Fpwayl_skia_test_set_cursor, 2);
 EXFUN (Fpwayl_skia_test_pointer_focus_clear, 1);
 EXFUN (Fpwayl_skia_test_focus_ownership, 1);
 EXFUN (Fpwayl_skia_test_key_event, 4);
+EXFUN (Fpwayl_skia_test_touch, 5);
 EXFUN (Fpwayl_surface_test_state, 1);
 
 /* The event queue, for the input method tests in pwaylim-tests.inc.  */
@@ -1188,6 +1189,72 @@ This is only available in PWAYL_SKIA_TEST_HOOKS builds.  */)
 		pwayl_test_event_modifiers (ie.modifiers));
 }
 
+DEFUN ("pwayl-skia-test-touch", Fpwayl_skia_test_touch,
+       Spwayl_skia_test_touch, 2, 5, 0,
+       doc: /* Feed the wl_touch event KIND of the sequence ID to FRAME.
+KIND is `down', `motion', `up' or `cancel'; X and Y give the position
+of a `down' or `motion' in frame pixels.  The value lists the events
+the handler queued: (begin X Y DETAIL), (update POINTS) with a
+(X Y DETAIL) per sequence in POINTS, or (end X Y DETAIL CANCEL).
+This is only available in PWAYL_SKIA_TEST_HOOKS builds.  */)
+  (Lisp_Object kind, Lisp_Object id, Lisp_Object x, Lisp_Object y,
+   Lisp_Object frame)
+{
+  struct frame *f = decode_window_system_frame (frame);
+  struct pwayl_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
+  double scale = pwayl_frame_output_scale (FRAME_PWAYL_OUTPUT (f));
+  uint32_t serial = dpyinfo->last_serial;
+  uint32_t grab_serial = dpyinfo->last_implicit_grab_serial;
+  uint32_t time = dpyinfo->last_user_time;
+  bool down = EQ (kind, intern_c_string ("down"));
+  bool motion = EQ (kind, intern_c_string ("motion"));
+  wl_fixed_t fx = 0, fy = 0;
+  int start = pwayl_test_evq_count ();
+  Lisp_Object events = Qnil;
+
+  CHECK_FIXNUM (id);
+  if (down || motion)
+    {
+      CHECK_FIXNUM (x);
+      CHECK_FIXNUM (y);
+      fx = wl_fixed_from_double (XFIXNUM (x) / scale);
+      fy = wl_fixed_from_double (XFIXNUM (y) / scale);
+    }
+
+  if (down)
+    pwayl_touch_down (dpyinfo, NULL, serial, time, FRAME_PWAYL_SURFACE (f),
+		      XFIXNUM (id), fx, fy);
+  else if (motion)
+    pwayl_touch_motion (dpyinfo, NULL, time, XFIXNUM (id), fx, fy);
+  else if (EQ (kind, intern_c_string ("up")))
+    pwayl_touch_up (dpyinfo, NULL, serial, time, XFIXNUM (id));
+  else if (EQ (kind, intern_c_string ("cancel")))
+    pwayl_touch_cancel (dpyinfo, NULL);
+  else
+    signal_error ("Unknown Wayland touch test kind", kind);
+
+  /* The injected sequence must not hand out a grab serial.  */
+  dpyinfo->last_implicit_grab_serial = grab_serial;
+
+  for (int i = pwayl_test_evq_count () - 1; i >= start; i--)
+    {
+      struct input_event ie = pwayl_test_evq_at (i)->ie;
+
+      if (ie.kind == TOUCHSCREEN_BEGIN_EVENT)
+	events = Fcons (list4 (intern_c_string ("begin"), ie.x, ie.y,
+			       ie.arg),
+			events);
+      else if (ie.kind == TOUCHSCREEN_UPDATE_EVENT)
+	events = Fcons (list2 (intern_c_string ("update"), ie.arg), events);
+      else if (ie.kind == TOUCHSCREEN_END_EVENT)
+	events = Fcons (list5 (intern_c_string ("end"), ie.x, ie.y, ie.arg,
+			       ie.modifiers ? Qt : Qnil),
+			events);
+    }
+  pwayl_evq_truncate (start);
+  return events;
+}
+
 DEFUN ("pwayl-surface-test-state", Fpwayl_surface_test_state,
        Spwayl_surface_test_state, 0, 1, 0,
        doc: /* Return Wayland surface role state for FRAME.  */)
@@ -1411,5 +1478,6 @@ pwayl_defsubr_pwaylterm_tests (void)
   defsubr (&Spwayl_skia_test_pointer_focus_clear);
   defsubr (&Spwayl_skia_test_focus_ownership);
   defsubr (&Spwayl_skia_test_key_event);
+  defsubr (&Spwayl_skia_test_touch);
   defsubr (&Spwayl_surface_test_state);
 }
