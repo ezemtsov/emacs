@@ -26,7 +26,6 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "frame.h"
 #include "pwaylrender.h"
 
-struct wl_egl_window;
 struct zwp_linux_dmabuf_v1;
 struct xdg_wm_base;
 struct xdg_surface;
@@ -542,9 +541,9 @@ struct pwayl_frame_output
   bool pending_present;
 
   /* Transient text cursor overlay.  Rectangle cursors are composited into
-     the volatile EGL back buffer during pwayl_present_frame, after the
-     persistent content framebuffer has been blitted, which keeps cursor
-     pixels out of the content backing store.  */
+     the window buffer during pwayl_present_frame, after the persistent
+     content framebuffer has been blitted, which keeps cursor pixels out
+     of the content backing store.  */
   bool cursor_overlay_visible;
   bool cursor_overlay_presented_visible;
   enum text_cursor_kinds cursor_overlay_type;
