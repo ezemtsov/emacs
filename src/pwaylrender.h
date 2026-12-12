@@ -230,6 +230,7 @@ extern Lisp_Object pwayl_skia_export_frames (Lisp_Object frames,
 /* Interface implemented by the neutral core (pwaylterm.c) for the
    renderer.  */
 
+extern void pwayl_present_pending_frame (struct frame *f);
 extern void pwayl_note_full_damage (struct frame *f);
 extern bool pwayl_damage_rect_clip (struct pwayl_frame_output *out,
 				    struct pwayl_damage_rect *rect,
