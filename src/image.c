@@ -2170,7 +2170,7 @@ four_corners_best (Emacs_Pix_Context pimg, int *corners,
   RGB_PIXEL_COLOR best UNINIT;
   int i, best_count;
 
-#ifdef USE_CAIRO
+#if defined USE_CAIRO || defined USE_SKIA
   /* Sometimes the Cairo codepath calls this function *after* the image
      sizes have been modified by native-transforms, so the pimg
      dimensions don't match WIDTH and HEIGHT.  */
