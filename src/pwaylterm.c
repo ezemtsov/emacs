@@ -55,7 +55,6 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "pwaylterm.h"
 #include <epoxy/egl.h>
 #include <epoxy/gl.h>
-#include <wayland-egl.h>
 #include <wayland-cursor.h>
 #include "xdg-shell-client-protocol.h"
 #include "viewporter-client-protocol.h"
@@ -781,7 +780,8 @@ pwayl_destroy_frame_callback (struct pwayl_frame_output *out)
     }
 }
 
-/* Present F if what held its present back is gone.  */
+/* Present F if what held its present back is gone: a frame callback, or
+   the compositor holding all its window buffers.  */
 void
 pwayl_present_pending_frame (struct frame *f)
 {
@@ -1184,10 +1184,8 @@ pwayl_present_transaction_init (struct pwayl_present_transaction *tx,
   tx->out = FRAME_PWAYL_OUTPUT (f);
   tx->alpha = pwayl_frame_alpha (f);
   tx->frame_damage = *frame_damage;
-  pwayl_damage_region_clear (&tx->repair_damage);
-  pwayl_damage_region_clear (&tx->swap_damage);
+  pwayl_damage_region_clear (&tx->surface_damage);
   tx->frame_callback = NULL;
-  tx->use_swap_damage = false;
 }
 
 static void
@@ -1203,39 +1201,16 @@ pwayl_present_transaction_prepare_commit (struct pwayl_present_transaction *tx)
 				  &pwayl_frame_callback_listener, tx->frame);
     }
 
-  /* Swap damage tells the compositor what changed relative to the
-     previous present of this surface: the accumulated frame damage.
-     Pass rects whenever a swap-with-damage entry point exists; fall
-     back to full damage for the first present of a surface or when the
-     damage region overflowed.  */
-  tx->swap_damage = tx->frame_damage;
-  tx->use_swap_damage
-    = ((out->display_info->skia.egl_swap_buffers_with_damage_ext
-	|| out->display_info->skia.egl_swap_buffers_with_damage_khr)
-       && out->surface_mapped
-       && !out->present_needs_full_damage
-       && !pwayl_damage_region_is_full (&tx->swap_damage)
-       && tx->swap_damage.nrects > 0);
-  if (!tx->use_swap_damage)
-    pwayl_damage_region_set_full (&tx->swap_damage);
+  /* The compositor learns what changed since the surface's last
+     present, all of it on the first one.  */
+  tx->surface_damage = tx->frame_damage;
+  if (!out->surface_mapped || out->present_needs_full_damage
+      || tx->surface_damage.nrects == 0)
+    pwayl_damage_region_set_full (&tx->surface_damage);
 }
 
 static void
-pwayl_present_transaction_rollback (struct pwayl_present_transaction *tx)
-{
-  if (tx->frame_callback)
-    {
-      wl_callback_destroy (tx->frame_callback);
-      tx->frame_callback = NULL;
-    }
-
-  /* The back-buffer draw touched GL state behind Skia's back even
-     though the swap failed; resync before Skia's next draw.  */
-  pwayl_mark_skia_gl_state_dirty (tx->out);
-}
-
-static void
-pwayl_present_transaction_commit (struct pwayl_present_transaction *tx)
+pwayl_present_transaction_finish (struct pwayl_present_transaction *tx)
 {
   struct pwayl_frame_output *out = tx->out;
 
@@ -1351,8 +1326,8 @@ pwayl_prepare_xdg_popup_for_present (struct frame *f)
   return pwayl_commit_surface_wait_for_configure (out);
 }
 
-/* Flush Skia, blit the persistent framebuffer onto the window's back
-   buffer, and post it to the compositor.  */
+/* Flush Skia, blit the persistent framebuffer to a window buffer, and
+   hand it to the compositor.  */
 bool
 pwayl_present_frame (struct frame *f)
 {
@@ -1360,11 +1335,10 @@ pwayl_present_frame (struct frame *f)
   struct pwayl_damage_region frame_damage;
   struct pwayl_present_transaction tx;
 
-  if (!out || !out->skia.egl_surface || !out->skia.surface)
+  if (!out || !out->skia.surface)
     return false;
 
-  /* A swap on a failed connection blocks in the EGL implementation,
-     which waits for a buffer release that can no longer arrive.  */
+  /* Nothing reaches the compositor on a failed connection.  */
   if (pwayl_display_failed_p (out->display_info))
     return false;
 
@@ -1380,24 +1354,15 @@ pwayl_present_frame (struct frame *f)
   if (out->surface_role != PWAYL_SURFACE_ROLE_SUBSURFACE && !out->configured)
     return false;
 
-  if (!pwayl_render_make_current_and_size (f))
-    return false;
-
   if (!pwayl_current_frame_damage (f, &frame_damage))
-    {
-      return true;
-    }
+    return true;
 
   pwayl_present_transaction_init (&tx, f, &frame_damage);
-  pwayl_present_transaction_draw_back_buffer (&tx);
+  if (!pwayl_present_transaction_draw_buffer (&tx))
+    return false;
   pwayl_present_transaction_prepare_commit (&tx);
-  if (!pwayl_present_transaction_swap (&tx))
-    {
-      pwayl_present_transaction_rollback (&tx);
-      return false;
-    }
-
-  pwayl_present_transaction_commit (&tx);
+  pwayl_present_transaction_commit_buffer (&tx);
+  pwayl_present_transaction_finish (&tx);
   return true;
 }
 
@@ -4402,7 +4367,7 @@ pwayl_update_begin (struct frame *f)
 
   /* Refilling the border strips on every update would generate
      near-full-frame damage whenever internal-border-width > 0 (and
-     defeat partial swap damage); repaint them only when they were
+     defeat partial presents).  Repaint them only when they were
      invalidated -- the frame was cleared or the border regions were
      overwritten.  Frame-parameter changes repaint them directly.  */
   if (!out || out->internal_border_dirty)
@@ -4830,6 +4795,7 @@ pwayl_make_frame_invisible (struct frame *f)
 	 late configures of this mapping land on a dead proxy.  */
       wl_surface_attach (out->surface, NULL, 0, 0);
       wl_surface_commit (out->surface);
+      pwayl_render_drop_present_buffers (out);
       pwayl_destroy_xdg_role (out);
       out->surface_mapped = false;
 
@@ -8482,7 +8448,6 @@ pwayl_term_init (Lisp_Object display_name)
   struct terminal *terminal;
   char *name;
   const char *failure;
-  bool egl_initialized = false;
 
   /* Load the X11 color-name database before allocating Wayland state, so a
      non-local exit here cannot orphan the connection, its fds, or dpyinfo.  */
@@ -8549,12 +8514,22 @@ pwayl_term_init (Lisp_Object display_name)
       goto fail;
     }
 
-  if (!pwayl_init_egl (dpyinfo))
+  /* Presents damage their buffer, which version 4 added.  */
+  if (wl_proxy_get_version ((struct wl_proxy *) dpyinfo->compositor) < 4)
     {
-      failure = "Failed to initialize EGL on the Wayland display";
+      failure = "Wayland compositor lacks wl_compositor version 4";
       goto fail;
     }
-  egl_initialized = true;
+
+  if (!dpyinfo->linux_dmabuf)
+    {
+      failure = "Wayland compositor lacks linux-dmabuf version 4";
+      goto fail;
+    }
+
+  failure = pwayl_init_egl (dpyinfo);
+  if (failure)
+    goto fail;
 
   terminal = pwayl_create_terminal (dpyinfo);
   gui_init_fringe (terminal->rif);
@@ -8596,8 +8571,7 @@ pwayl_term_init (Lisp_Object display_name)
   if (dpyinfo->repeat_timer_fd >= 0)
     close (dpyinfo->repeat_timer_fd);
   pwayl_destroy_display_globals (dpyinfo);
-  if (egl_initialized)
-    pwayl_render_release_display (dpyinfo);
+  pwayl_render_release_display (dpyinfo);
   if (dpyinfo->xkb_keymap)
     xkb_keymap_unref (dpyinfo->xkb_keymap);
   if (dpyinfo->xkb_state)
