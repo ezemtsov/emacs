@@ -8537,6 +8537,14 @@ pwayl_term_init (Lisp_Object display_name)
   dpyinfo->scale = 1.0;
   dpyinfo->resx = dpyinfo->resy = 96.0;
 
+  /* A roundtrip can bring the keymap, which is dropped without a context.  */
+  dpyinfo->xkb_context = xkb_context_new (XKB_CONTEXT_NO_FLAGS);
+  if (!dpyinfo->xkb_context)
+    {
+      failure = "Failed to create an xkbcommon context";
+      goto fail;
+    }
+
   dpyinfo->registry = wl_display_get_registry (display);
   wl_registry_add_listener (dpyinfo->registry, &registry_listener, dpyinfo);
   wl_display_roundtrip (display);
@@ -8556,15 +8564,6 @@ pwayl_term_init (Lisp_Object display_name)
       goto fail;
     }
   egl_initialized = true;
-
-  /* A NULL xkb_context (OOM or missing xkeyboard-config) would crash in
-     xkb_keymap_new_from_string on the first keymap event; refuse now.  */
-  dpyinfo->xkb_context = xkb_context_new (XKB_CONTEXT_NO_FLAGS);
-  if (!dpyinfo->xkb_context)
-    {
-      failure = "Failed to create an xkbcommon context";
-      goto fail;
-    }
 
   terminal = pwayl_create_terminal (dpyinfo);
   gui_init_fringe (terminal->rif);
@@ -8608,6 +8607,12 @@ pwayl_term_init (Lisp_Object display_name)
   pwayl_destroy_display_globals (dpyinfo);
   if (egl_initialized)
     pwayl_render_release_display (dpyinfo);
+  if (dpyinfo->xkb_keymap)
+    xkb_keymap_unref (dpyinfo->xkb_keymap);
+  if (dpyinfo->xkb_state)
+    xkb_state_unref (dpyinfo->xkb_state);
+  if (dpyinfo->xkb_context)
+    xkb_context_unref (dpyinfo->xkb_context);
   wl_display_disconnect (display);
   xfree (dpyinfo);
   unblock_input ();
