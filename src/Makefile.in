@@ -703,7 +703,8 @@ ifneq ($(PWAYL_OBJ),)
 WAYLAND_PROTOCOLS = stable/xdg-shell stable/viewporter \
   staging/fractional-scale unstable/primary-selection \
   unstable/text-input unstable/xdg-decoration unstable/xdg-output \
-  staging/xdg-activation staging/ext-background-effect
+  staging/xdg-activation staging/ext-background-effect \
+  stable/linux-dmabuf
 vpath %.xml $(addprefix $(WAYLAND_PROTOCOLS_DIR)/,$(WAYLAND_PROTOCOLS))
 
 %-client-protocol.h: %.xml

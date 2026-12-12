@@ -27,6 +27,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "pwaylrender.h"
 
 struct wl_egl_window;
+struct zwp_linux_dmabuf_v1;
 struct xdg_wm_base;
 struct xdg_surface;
 struct xdg_toplevel;
@@ -155,6 +156,7 @@ struct pwayl_display_info
   struct ext_background_effect_manager_v1 *background_effect_manager;
   struct zxdg_output_manager_v1 *xdg_output_manager;
   struct xdg_activation_v1 *activation;
+  struct zwp_linux_dmabuf_v1 *linux_dmabuf;
   struct pwayl_activation_token_record *activation_tokens;
   struct wl_data_device_manager *data_device_manager;
   struct wl_seat *seat;
