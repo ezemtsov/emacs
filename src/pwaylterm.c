@@ -780,6 +780,24 @@ pwayl_destroy_frame_callback (struct pwayl_frame_output *out)
     }
 }
 
+/* Present F if what held its present back is gone.  */
+void
+pwayl_present_pending_frame (struct frame *f)
+{
+  struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
+
+  block_input ();
+  /* The render target of a garbaged frame was replaced after the
+     present was deferred and is empty.  Redisplay presents it.  */
+  if (out && out->pending_present && !buffer_flipping_blocked_p ()
+      && !FRAME_GARBAGED_P (f))
+    {
+      pwayl_sync_cursor_overlay (f);
+      pwayl_present_or_defer_frame (f);
+    }
+  unblock_input ();
+}
+
 static void
 pwayl_frame_callback_done (void *data, struct wl_callback *callback,
 			   uint32_t callback_data)
@@ -795,14 +813,7 @@ pwayl_frame_callback_done (void *data, struct wl_callback *callback,
       out->frame_callback = NULL;
       wl_callback_destroy (callback);
 
-      /* The render target of a garbaged frame was replaced after the
-	 present was deferred and is empty; redisplay presents it.  */
-      if (out->pending_present && !buffer_flipping_blocked_p ()
-	  && !FRAME_GARBAGED_P (f))
-	{
-	  pwayl_sync_cursor_overlay (f);
-	  pwayl_present_or_defer_frame (f);
-	}
+      pwayl_present_pending_frame (f);
     }
   else
     wl_callback_destroy (callback);
