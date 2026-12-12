@@ -23,8 +23,10 @@ with a prefix argument or by typing 'C-u C-h C-n'.
 The new configure option '--with-pwayl' builds Emacs for Wayland
 compositors without GTK or any other toolkit.  It draws with Skia
 over EGL and needs Skia, libepoxy, wayland-client, wayland-cursor,
-wayland-egl, xkbcommon and wayland-protocols 1.45 or later.  The
-'window-system' of its frames is 'pwayl'.
+xkbcommon, gbm, libdrm and wayland-protocols 1.45 or later.  At run
+time it needs a DRM device and a compositor that supports the
+linux-dmabuf protocol, version 4 or later.  The 'window-system' of
+its frames is 'pwayl'.
 
 The compositor places windows, so on this port 'set-frame-position'
 has no effect and 'frame-position' does not report the position of a
