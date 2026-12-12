@@ -33,15 +33,37 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "pwaylterm.h"
 #include <epoxy/egl.h>
 #include <epoxy/gl.h>
-#include <wayland-egl.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <gbm.h>
+#include <xf86drm.h>
+#include <drm_fourcc.h>
+#include "linux-dmabuf-v1-client-protocol.h"
 
 /* This file implements the renderer side of the seam declared in
-   pwaylrender.h: EGL display/context/window management, the persistent
+   pwaylrender.h: EGL display and context management, the persistent
    render framebuffer each frame draws into, the Skia surfaces bound to
    it, the display-wide GPU resource cache, GL copy/blit machinery, and
    frame export.  The renderer-neutral core (event loop, damage
    tracking, redisplay hooks) lives in pwaylterm.c and pwaylfns.c and calls
    into this file only through pwaylrender.h.  */
+
+/* The formats of a window buffer, without alpha and with.  */
+static const uint32_t pwayl_present_fourcc[2]
+  = { DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888 };
+
+struct pwayl_present_buffer
+{
+  struct frame *frame;
+  struct gbm_bo *bo;
+  struct wl_buffer *wl_buffer;
+  EGLImageKHR image;
+  unsigned int fbo, tex;
+  int width, height;
+  bool has_alpha;
+  /* The compositor holds it.  */
+  bool busy;
+};
 
 static void pwayl_destroy_render_target (struct pwayl_frame_output *);
 static void pwayl_draw_cursor_overlay (struct frame *);
@@ -187,6 +209,21 @@ pwayl_create_skia_surface_for_render_target (struct pwayl_frame_output *out,
   return surface;
 }
 
+/* Make the display's context current, which has no surface.  The checks
+   are cheap reads, eglMakeCurrent locks.  */
+static bool
+pwayl_make_display_context_current (struct pwayl_display_info *dpyinfo)
+{
+  if (!dpyinfo || dpyinfo->skia.egl_dpy == EGL_NO_DISPLAY
+      || dpyinfo->skia.egl_context == EGL_NO_CONTEXT)
+    return false;
+  if (eglGetCurrentDisplay () == dpyinfo->skia.egl_dpy
+      && eglGetCurrentContext () == dpyinfo->skia.egl_context)
+    return true;
+  return eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE,
+			 EGL_NO_SURFACE, dpyinfo->skia.egl_context);
+}
+
 bool
 pwayl_recreate_skia_surface_for_render_target (struct pwayl_frame_output *out)
 {
@@ -194,7 +231,6 @@ pwayl_recreate_skia_surface_for_render_target (struct pwayl_frame_output *out)
   skia_surface_t *old_surface, *new_surface;
 
   if (!out || !out->display_info || !out->skia.render_fbo
-      || !out->skia.egl_surface
       || out->render_width <= 0 || out->render_height <= 0)
     return false;
 
@@ -213,8 +249,7 @@ pwayl_recreate_skia_surface_for_render_target (struct pwayl_frame_output *out)
     }
 
   dpyinfo = out->display_info;
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-		       out->skia.egl_surface, dpyinfo->skia.egl_context))
+  if (!pwayl_make_display_context_current (dpyinfo))
     return false;
 
   old_surface = out->skia.surface;
@@ -343,7 +378,7 @@ pwayl_update_frame_buffer_alpha (struct frame *f)
   bool old_has_alpha, new_has_alpha;
   skia_surface_t *old_surface, *new_surface;
 
-  if (!out || !out->skia.render_fbo || !out->skia.egl_surface)
+  if (!out || !out->skia.render_fbo)
     return true;
 
   new_has_alpha = pwayl_frame_needs_buffer_alpha (f);
@@ -351,8 +386,7 @@ pwayl_update_frame_buffer_alpha (struct frame *f)
     return true;
 
   dpyinfo = out->display_info;
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-		       out->skia.egl_surface, dpyinfo->skia.egl_context))
+  if (!pwayl_make_display_context_current (dpyinfo))
     return false;
 
   old_fbo = out->skia.render_fbo;
@@ -458,76 +492,6 @@ struct pwayl_gpu_resource_cache
   size_t max_bytes;
   ptrdiff_t count;
 };
-
-struct pwayl_egl_current_state
-{
-  EGLDisplay display;
-  EGLSurface draw_surface;
-  EGLSurface read_surface;
-  EGLContext context;
-};
-
-static struct pwayl_egl_current_state
-pwayl_egl_save_current (void)
-{
-  struct pwayl_egl_current_state state;
-
-  state.display = eglGetCurrentDisplay ();
-  state.draw_surface = eglGetCurrentSurface (EGL_DRAW);
-  state.read_surface = eglGetCurrentSurface (EGL_READ);
-  state.context = eglGetCurrentContext ();
-  return state;
-}
-
-/* Whether this binding is already current.  The eglGetCurrent*
-   queries are client-side thread-local reads, while a same-context
-   eglMakeCurrent still takes Mesa's display lock and revalidates the
-   surface's buffers.  */
-static bool
-pwayl_egl_current_p (EGLDisplay display, EGLSurface draw, EGLSurface read,
-		     EGLContext context)
-{
-  return (eglGetCurrentDisplay () == display
-	  && eglGetCurrentContext () == context
-	  && eglGetCurrentSurface (EGL_DRAW) == draw
-	  && eglGetCurrentSurface (EGL_READ) == read);
-}
-
-static bool
-pwayl_egl_restore_current (struct pwayl_display_info *dpyinfo,
-			   const struct pwayl_egl_current_state *state)
-{
-  if (state->display != EGL_NO_DISPLAY)
-    {
-      if (pwayl_egl_current_p (state->display, state->draw_surface,
-			       state->read_surface, state->context))
-	return true;
-      return eglMakeCurrent (state->display, state->draw_surface,
-			     state->read_surface, state->context);
-    }
-
-  if (dpyinfo && dpyinfo->skia.egl_dpy != EGL_NO_DISPLAY)
-    return eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE,
-			   EGL_NO_SURFACE, EGL_NO_CONTEXT);
-
-  return true;
-}
-
-/* Make the display's context current on any surface it is not already
-   current on; without a surface this needs surfaceless contexts.  */
-static bool
-pwayl_make_display_context_current (struct pwayl_display_info *dpyinfo)
-{
-  if (!dpyinfo || dpyinfo->skia.egl_dpy == EGL_NO_DISPLAY
-      || dpyinfo->skia.egl_context == EGL_NO_CONTEXT)
-    return false;
-  if (eglGetCurrentDisplay () == dpyinfo->skia.egl_dpy
-      && eglGetCurrentContext () == dpyinfo->skia.egl_context)
-    return true;
-  return (dpyinfo->skia.egl_surfaceless_context
-	  && eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE,
-			     EGL_NO_SURFACE, dpyinfo->skia.egl_context));
-}
 
 static ptrdiff_t
 pwayl_gpu_resource_cache_bucket_index (enum pwayl_gpu_resource_kind kind,
@@ -712,17 +676,12 @@ pwayl_gpu_resource_cache_clear (struct pwayl_gpu_resource_cache *cache)
     pwayl_gpu_resource_cache_remove (cache, cache->head);
 }
 
-/* The cache needs the display context current without a window
-   surface (uploads outside a draw, eviction of a dead image), hence
-   surfaceless contexts.  */
 static void
 pwayl_display_gpu_resource_cache_init (struct pwayl_display_info *dpyinfo)
 {
   struct pwayl_gpu_resource_cache *cache;
 
-  if (!dpyinfo || dpyinfo->skia.gpu_resource_cache
-      || dpyinfo->skia.egl_context == EGL_NO_CONTEXT
-      || !dpyinfo->skia.egl_surfaceless_context)
+  if (dpyinfo->skia.gpu_resource_cache)
     return;
 
   cache = xzalloc (sizeof *cache);
@@ -734,16 +693,11 @@ pwayl_display_gpu_resource_cache_init (struct pwayl_display_info *dpyinfo)
 static void
 pwayl_display_gpu_resource_cache_destroy (struct pwayl_display_info *dpyinfo)
 {
-  struct pwayl_egl_current_state current;
-  bool context_current;
-
-  if (!dpyinfo
-      || (!dpyinfo->skia.gpu_resource_cache && !dpyinfo->skia.gl_context))
+  if (!dpyinfo->skia.gpu_resource_cache && !dpyinfo->skia.gl_context)
     return;
 
-  current = pwayl_egl_save_current ();
-  context_current = pwayl_make_display_context_current (dpyinfo);
-  if (!context_current && dpyinfo->skia.gl_context)
+  if (!pwayl_make_display_context_current (dpyinfo)
+      && dpyinfo->skia.gl_context)
     skia_gl_context_abandon (dpyinfo->skia.gl_context);
   pwayl_gpu_resource_cache_clear (dpyinfo->skia.gpu_resource_cache);
   if (dpyinfo->skia.gl_context)
@@ -751,8 +705,6 @@ pwayl_display_gpu_resource_cache_destroy (struct pwayl_display_info *dpyinfo)
       skia_gl_context_destroy (dpyinfo->skia.gl_context);
       dpyinfo->skia.gl_context = NULL;
     }
-  if (context_current)
-    pwayl_egl_restore_current (dpyinfo, &current);
 
   xfree (dpyinfo->skia.gpu_resource_cache);
   dpyinfo->skia.gpu_resource_cache = NULL;
@@ -774,25 +726,13 @@ static void
 pwayl_display_gpu_resource_cache_forget_image
   (struct pwayl_display_info *dpyinfo, struct image *image)
 {
-  struct pwayl_egl_current_state current;
-  bool context_current;
-  uintmax_t key;
-
-  if (!dpyinfo || !dpyinfo->skia.gpu_resource_cache || !image)
+  if (!dpyinfo || !dpyinfo->skia.gpu_resource_cache || !image
+      || !pwayl_make_display_context_current (dpyinfo))
     return;
 
-  key = pwayl_gpu_resource_image_key (image);
-  current = pwayl_egl_save_current ();
-  context_current = pwayl_make_display_context_current (dpyinfo);
-  if (!context_current)
-    {
-      pwayl_egl_restore_current (dpyinfo, &current);
-      return;
-    }
-
   pwayl_gpu_resource_cache_remove_key (dpyinfo->skia.gpu_resource_cache,
-				    PWAYL_GPU_RESOURCE_IMAGE_TEXTURE, key);
-  pwayl_egl_restore_current (dpyinfo, &current);
+				    PWAYL_GPU_RESOURCE_IMAGE_TEXTURE,
+				    pwayl_gpu_resource_image_key (image));
 }
 
 struct pwayl_gpu_resource_cache_entry *
@@ -802,7 +742,6 @@ pwayl_display_gpu_resource_cache_image_texture (struct frame *f,
   struct pwayl_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
   struct pwayl_gpu_resource_cache *cache;
   struct pwayl_gpu_resource_cache_entry *entry;
-  struct pwayl_egl_current_state current;
   skia_image_t *source;
   skia_image_t *gpu_image;
   uint32_t *canvas_pixels;
@@ -844,12 +783,8 @@ pwayl_display_gpu_resource_cache_image_texture (struct frame *f,
   if (bytes > cache->max_bytes)
     return NULL;
 
-  current = pwayl_egl_save_current ();
   if (!pwayl_make_display_context_current (dpyinfo))
-    {
-      pwayl_egl_restore_current (dpyinfo, &current);
-      return NULL;
-    }
+    return NULL;
 
   pwayl_clear_gl_errors ();
   if (entry)
@@ -873,12 +808,12 @@ pwayl_display_gpu_resource_cache_image_texture (struct frame *f,
 	       : skia_image_make_gpu (dpyinfo->skia.gl_context, source,
 				      mipmapped));
   if (!gpu_image)
-    goto out;
+    return NULL;
 
   if (pwayl_check_gl_error ())
     {
       skia_image_destroy (gpu_image);
-      goto out;
+      return NULL;
     }
 
   entry = pwayl_gpu_resource_cache_insert (cache,
@@ -888,7 +823,6 @@ pwayl_display_gpu_resource_cache_image_texture (struct frame *f,
   if (entry)
     entry->refresh = img->refresh;
  out:
-  pwayl_egl_restore_current (dpyinfo, &current);
   return entry;
 }
 
@@ -1093,11 +1027,12 @@ pwayl_ensure_alpha_blit (struct pwayl_frame_output *out)
     "  vec4 color = texture(u_texture, v_texcoord * u_tex_scale);\n"
     "  out_color = vec4(color.rgb * u_alpha, color.a * u_alpha);\n"
     "}\n";
+  /* The texture rows run bottom up, the window buffer's top down.  */
   static const GLfloat vertices[] = {
-    -1.0f, -1.0f, 0.0f, 0.0f,
-     1.0f, -1.0f, 1.0f, 0.0f,
-    -1.0f,  1.0f, 0.0f, 1.0f,
-     1.0f,  1.0f, 1.0f, 1.0f,
+    -1.0f, -1.0f, 0.0f, 1.0f,
+     1.0f, -1.0f, 1.0f, 1.0f,
+    -1.0f,  1.0f, 0.0f, 0.0f,
+     1.0f,  1.0f, 1.0f, 0.0f,
   };
   unsigned int vertex_shader, fragment_shader, program;
   GLint ok = GL_FALSE;
@@ -1178,8 +1113,7 @@ pwayl_alpha_blit_framebuffer (struct frame *f, double alpha)
   if (!pwayl_ensure_alpha_blit (out))
     return false;
 
-  glBindFramebuffer (GL_READ_FRAMEBUFFER, 0);
-  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, 0);
+  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, out->skia.present_buffer->fbo);
   glViewport (0, 0, out->render_width, out->render_height);
   glDisable (GL_SCISSOR_TEST);
   glDisable (GL_BLEND);
@@ -1205,6 +1139,212 @@ pwayl_alpha_blit_framebuffer (struct frame *f, double alpha)
   return true;
 }
 
+
+/* Window buffers: dmabufs a frame allocates and hands to the compositor.
+   The EGL Wayland platform would leave that to the driver, and NVIDIA
+   does it inside EGL calls that block on the compositor.  */
+
+/* Free BUFFER.  The compositor keeps the storage of one it still holds.  */
+static void
+pwayl_free_present_buffer (struct pwayl_present_buffer *buffer)
+{
+  struct pwayl_display_info *dpyinfo = FRAME_DISPLAY_INFO (buffer->frame);
+
+  if (buffer->wl_buffer)
+    wl_buffer_destroy (buffer->wl_buffer);
+  if (pwayl_make_display_context_current (dpyinfo))
+    {
+      glDeleteFramebuffers (1, &buffer->fbo);
+      glDeleteTextures (1, &buffer->tex);
+    }
+  if (buffer->image != EGL_NO_IMAGE_KHR)
+    eglDestroyImageKHR (dpyinfo->skia.egl_dpy, buffer->image);
+  if (buffer->bo)
+    gbm_bo_destroy (buffer->bo);
+  xfree (buffer);
+}
+
+static void
+pwayl_present_buffer_release (void *data, struct wl_buffer *wl_buffer)
+{
+  struct pwayl_present_buffer *buffer = data;
+
+  buffer->busy = false;
+  /* A present may have found them all held.  */
+  pwayl_present_pending_frame (buffer->frame);
+}
+
+static const struct wl_buffer_listener pwayl_present_buffer_listener = {
+  pwayl_present_buffer_release,
+};
+
+static struct pwayl_present_buffer *
+pwayl_create_present_buffer (struct frame *f, int width, int height,
+			     bool has_alpha)
+{
+  static const EGLint plane_attribs[4][5] = {
+    { EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+      EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+      EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT },
+    { EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+      EGL_DMA_BUF_PLANE1_PITCH_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+      EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT },
+    { EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT,
+      EGL_DMA_BUF_PLANE2_PITCH_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
+      EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT },
+    { EGL_DMA_BUF_PLANE3_FD_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT,
+      EGL_DMA_BUF_PLANE3_PITCH_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+      EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT },
+  };
+  struct pwayl_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
+  struct pwayl_present_modifiers *mods
+    = &dpyinfo->skia.present_modifiers[has_alpha];
+  struct pwayl_present_buffer *buffer = xzalloc (sizeof *buffer);
+  struct zwp_linux_buffer_params_v1 *params;
+  struct pwayl_fbo_bindings saved;
+  uint32_t fourcc = pwayl_present_fourcc[has_alpha];
+  EGLint attribs[6 + 4 * 10 + 1];
+  int fds[4];
+  int n = 0, planes;
+  uint64_t modifier;
+
+  buffer->frame = f;
+  buffer->image = EGL_NO_IMAGE_KHR;
+  buffer->width = width;
+  buffer->height = height;
+  buffer->has_alpha = has_alpha;
+
+  /* A modifier the compositor did not offer is a protocol error.  A
+     compositor that only takes implicit ones gets the driver's choice.  */
+  if (mods->n)
+    buffer->bo
+      = gbm_bo_create_with_modifiers2 (dpyinfo->skia.gbm, width, height,
+				       fourcc, mods->modifiers, mods->n,
+				       GBM_BO_USE_RENDERING);
+  else if (mods->implicit)
+    buffer->bo = gbm_bo_create (dpyinfo->skia.gbm, width, height, fourcc,
+				GBM_BO_USE_RENDERING);
+  if (!buffer->bo)
+    goto fail;
+
+  modifier = (mods->n
+	      ? gbm_bo_get_modifier (buffer->bo) : DRM_FORMAT_MOD_INVALID);
+  planes = min (gbm_bo_get_plane_count (buffer->bo), 4);
+  params = zwp_linux_dmabuf_v1_create_params (dpyinfo->linux_dmabuf);
+  attribs[n++] = EGL_WIDTH;
+  attribs[n++] = width;
+  attribs[n++] = EGL_HEIGHT;
+  attribs[n++] = height;
+  attribs[n++] = EGL_LINUX_DRM_FOURCC_EXT;
+  attribs[n++] = fourcc;
+  for (int i = 0; i < planes; ++i)
+    {
+      uint32_t offset = gbm_bo_get_offset (buffer->bo, i);
+      uint32_t stride = gbm_bo_get_stride_for_plane (buffer->bo, i);
+
+      fds[i] = gbm_bo_get_fd_for_plane (buffer->bo, i);
+      if (fds[i] < 0)
+	{
+	  planes = i;
+	  break;
+	}
+      zwp_linux_buffer_params_v1_add (params, fds[i], i, offset, stride,
+				      modifier >> 32, modifier & 0xffffffff);
+      attribs[n++] = plane_attribs[i][0];
+      attribs[n++] = fds[i];
+      attribs[n++] = plane_attribs[i][1];
+      attribs[n++] = offset;
+      attribs[n++] = plane_attribs[i][2];
+      attribs[n++] = stride;
+      if (modifier != DRM_FORMAT_MOD_INVALID)
+	{
+	  attribs[n++] = plane_attribs[i][3];
+	  attribs[n++] = modifier & 0xffffffff;
+	  attribs[n++] = plane_attribs[i][4];
+	  attribs[n++] = modifier >> 32;
+	}
+    }
+  attribs[n] = EGL_NONE;
+
+  /* PLANES is short of the buffer's when a plane had no descriptor.  */
+  if (planes == gbm_bo_get_plane_count (buffer->bo))
+    {
+      buffer->wl_buffer
+	= zwp_linux_buffer_params_v1_create_immed (params, width, height,
+						   fourcc, 0);
+      wl_buffer_add_listener (buffer->wl_buffer,
+			      &pwayl_present_buffer_listener, buffer);
+      buffer->image = eglCreateImageKHR (dpyinfo->skia.egl_dpy,
+					 EGL_NO_CONTEXT,
+					 EGL_LINUX_DMA_BUF_EXT, NULL, attribs);
+    }
+  zwp_linux_buffer_params_v1_destroy (params);
+  for (int i = 0; i < planes; ++i)
+    emacs_close (fds[i]);
+  if (buffer->image == EGL_NO_IMAGE_KHR)
+    goto fail;
+
+  pwayl_save_fbo_bindings (&saved);
+  glGenTextures (1, &buffer->tex);
+  glBindTexture (GL_TEXTURE_2D, buffer->tex);
+  glEGLImageTargetTexture2DOES (GL_TEXTURE_2D, buffer->image);
+  glGenFramebuffers (1, &buffer->fbo);
+  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, buffer->fbo);
+  glFramebufferTexture2D (GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			  GL_TEXTURE_2D, buffer->tex, 0);
+  bool complete = (glCheckFramebufferStatus (GL_DRAW_FRAMEBUFFER)
+		   == GL_FRAMEBUFFER_COMPLETE);
+  pwayl_restore_fbo_bindings (FRAME_PWAYL_OUTPUT (f), &saved);
+  if (complete)
+    return buffer;
+
+ fail:
+  pwayl_free_present_buffer (buffer);
+  return NULL;
+}
+
+void
+pwayl_render_drop_present_buffers (struct pwayl_frame_output *out)
+{
+  for (int i = 0; i < PWAYL_PRESENT_BUFFERS; ++i)
+    if (out->skia.present_buffers[i])
+      {
+	pwayl_free_present_buffer (out->skia.present_buffers[i]);
+	out->skia.present_buffers[i] = NULL;
+      }
+  out->skia.present_buffer = NULL;
+}
+
+/* A window buffer of F's size and format the compositor does not hold,
+   or NULL.  */
+static struct pwayl_present_buffer *
+pwayl_acquire_present_buffer (struct frame *f)
+{
+  struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
+  struct pwayl_present_buffer **buffers = out->skia.present_buffers;
+
+  for (int i = 0; i < PWAYL_PRESENT_BUFFERS; ++i)
+    if (buffers[i] && (buffers[i]->width != out->render_width
+		       || buffers[i]->height != out->render_height
+		       || buffers[i]->has_alpha != out->render_has_alpha))
+      {
+	pwayl_render_drop_present_buffers (out);
+	break;
+      }
+
+  for (int i = 0; i < PWAYL_PRESENT_BUFFERS; ++i)
+    if (buffers[i] && !buffers[i]->busy)
+      return buffers[i];
+
+  for (int i = 0; i < PWAYL_PRESENT_BUFFERS; ++i)
+    if (!buffers[i])
+      return buffers[i] = pwayl_create_present_buffer (f, out->render_width,
+						       out->render_height,
+						       out->render_has_alpha);
+  /* The compositor holds them all, the next release presents.  */
+  return NULL;
+}
+
 static void
 pwayl_blit_damage_rect (struct pwayl_frame_output *out,
 			const struct pwayl_damage_rect *damage)
@@ -1214,9 +1354,11 @@ pwayl_blit_damage_rect (struct pwayl_frame_output *out,
   int x2 = damage->x + damage->width;
   int y2 = out->render_height - damage->y;
 
+  /* The window buffer's first row is its top one, GL's is the bottom.  */
   glBindFramebuffer (GL_READ_FRAMEBUFFER, out->skia.render_fbo);
-  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, 0);
-  glBlitFramebuffer (x1, y1, x2, y2, x1, y1, x2, y2,
+  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, out->skia.present_buffer->fbo);
+  glBlitFramebuffer (x1, y1, x2, y2,
+		     x1, damage->y + damage->height, x2, damage->y,
 		     GL_COLOR_BUFFER_BIT, GL_NEAREST);
 }
 
@@ -1236,260 +1378,60 @@ pwayl_blit_damage_region (struct pwayl_frame_output *out,
     pwayl_blit_damage_rect (out, &damage->rects[i]);
 }
 
-static bool
-pwayl_swap_buffers (struct pwayl_frame_output *out,
-		    const struct pwayl_damage_region *damage, bool use_damage)
-{
-  EGLDisplay egl_dpy = out->display_info->skia.egl_dpy;
-
-  if (use_damage)
-    {
-      EGLint rects[PWAYL_DAMAGE_REGION_MAX_RECTS * 4];
-
-      eassert (!damage->full);
-      eassert (damage->nrects > 0);
-      for (int i = 0; i < damage->nrects; ++i)
-	{
-	  const struct pwayl_damage_rect *rect = &damage->rects[i];
-	  rects[i * 4] = rect->x;
-	  rects[i * 4 + 1] = out->render_height - rect->y - rect->height;
-	  rects[i * 4 + 2] = rect->width;
-	  rects[i * 4 + 3] = rect->height;
-	}
-
-      if (out->display_info->skia.egl_swap_buffers_with_damage_ext
-	  && eglSwapBuffersWithDamageEXT (egl_dpy, out->skia.egl_surface,
-					  rects, damage->nrects))
-	return true;
-      if (out->display_info->skia.egl_swap_buffers_with_damage_khr
-	  && eglSwapBuffersWithDamageKHR (egl_dpy, out->skia.egl_surface,
-					  rects, damage->nrects))
-	return true;
-      return false;
-    }
-
-  return eglSwapBuffers (egl_dpy, out->skia.egl_surface);
-}
-
-static bool
-pwayl_egl_surface_size (struct pwayl_frame_output *out, EGLint *width,
-			EGLint *height)
-{
-  EGLDisplay egl_dpy;
-
-  if (!out || !out->display_info || out->skia.egl_surface == EGL_NO_SURFACE)
-    return false;
-
-  egl_dpy = out->display_info->skia.egl_dpy;
-  return (eglQuerySurface (egl_dpy, out->skia.egl_surface, EGL_WIDTH, width)
-	  && eglQuerySurface (egl_dpy, out->skia.egl_surface, EGL_HEIGHT,
-			      height));
-}
-
-static bool
-pwayl_recreate_egl_surface_for_render_target (struct pwayl_frame_output *);
-
-static bool
-pwayl_ensure_egl_window_size (struct pwayl_frame_output *out)
-{
-  int attached_width = 0;
-  int attached_height = 0;
-  EGLint egl_width = 0;
-  EGLint egl_height = 0;
-  bool egl_size_known;
-
-  if (!out || !out->skia.egl_window
-      || out->render_width <= 0 || out->render_height <= 0)
-    return true;
-
-  /* The EGL window/surface size can only change through the backend's
-     own resize and surface-recreation paths, which clear this flag;
-     once validated, the wl_egl_window and eglQuerySurface round trips
-     below are skipped on every subsequent present.  */
-  if (out->skia.egl_size_valid)
-    return true;
-
-  wl_egl_window_get_attached_size (out->skia.egl_window, &attached_width,
-				   &attached_height);
-  egl_size_known = pwayl_egl_surface_size (out, &egl_width, &egl_height);
-  if (attached_width == out->render_width
-      && attached_height == out->render_height
-      && egl_size_known
-      && egl_width == out->render_width
-      && egl_height == out->render_height)
-    {
-      out->skia.egl_size_valid = true;
-      return true;
-    }
-
-  /* wl_egl_window_resize does not always update an already-created window
-     EGLSurface before the next swap.  If the EGL drawable itself is stale,
-     refresh the native window surface so this present posts a correctly
-     sized buffer.  */
-  if (!egl_size_known
-      || egl_width != out->render_width
-      || egl_height != out->render_height)
-    {
-      if (!pwayl_recreate_egl_surface_for_render_target (out))
-	return false;
-      out->skia.egl_size_valid = true;
-      return true;
-    }
-
-  wl_egl_window_resize (out->skia.egl_window, out->render_width,
-			out->render_height, 0, 0);
-  pwayl_invalidate_presented_state (out);
-  out->skia.egl_size_valid = true;
-  return true;
-}
-
-static bool
-pwayl_recreate_egl_surface_for_render_target (struct pwayl_frame_output *out)
-{
-  struct pwayl_display_info *dpyinfo;
-  struct wl_egl_window *old_window;
-  struct wl_egl_window *new_window = NULL;
-  EGLSurface old_surface;
-  EGLSurface new_surface = EGL_NO_SURFACE;
-
-  if (!out || !out->display_info || !out->surface
-      || out->display_info->skia.egl_context == EGL_NO_CONTEXT
-      || out->render_width <= 0 || out->render_height <= 0)
-    return false;
-
-  dpyinfo = out->display_info;
-  old_window = out->skia.egl_window;
-  old_surface = out->skia.egl_surface;
-
-  /* Stage the replacement before publishing it, so allocation or EGL
-     failures leave the previous drawable usable.  */
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE,
-		       EGL_NO_CONTEXT))
-    return false;
-
-  new_window = wl_egl_window_create (out->surface, out->render_width,
-				     out->render_height);
-  if (!new_window)
-    goto fail;
-
-  new_surface
-    = eglCreateWindowSurface (dpyinfo->skia.egl_dpy, dpyinfo->skia.egl_config,
-			      (EGLNativeWindowType) new_window, NULL);
-  if (new_surface == EGL_NO_SURFACE)
-    goto fail;
-
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, new_surface, new_surface,
-		       dpyinfo->skia.egl_context))
-    goto fail;
-
-  out->skia.egl_window = new_window;
-  out->skia.egl_surface = new_surface;
-  out->skia.swap_interval_set = false;
-  out->skia.egl_size_valid = false;
-  new_window = NULL;
-  new_surface = EGL_NO_SURFACE;
-
-  if (old_surface != EGL_NO_SURFACE)
-    eglDestroySurface (dpyinfo->skia.egl_dpy, old_surface);
-  if (old_window)
-    wl_egl_window_destroy (old_window);
-
-  pwayl_invalidate_presented_state (out);
-  pwayl_mark_skia_gl_state_dirty (out);
-  return true;
-
- fail:
-  if (new_surface != EGL_NO_SURFACE)
-    eglDestroySurface (dpyinfo->skia.egl_dpy, new_surface);
-  if (new_window)
-    wl_egl_window_destroy (new_window);
-  if (old_surface != EGL_NO_SURFACE)
-    eglMakeCurrent (dpyinfo->skia.egl_dpy, old_surface, old_surface,
-		    dpyinfo->skia.egl_context);
-  return false;
-}
-
-void
-pwayl_present_transaction_draw_back_buffer
-  (struct pwayl_present_transaction *tx)
+/* Draw TX's frame into a window buffer.  Return false when the
+   compositor holds them all.  */
+bool
+pwayl_present_transaction_draw_buffer (struct pwayl_present_transaction *tx)
 {
   struct pwayl_frame_output *out = tx->out;
 
-  /* Render any pending Skia ops into our persistent framebuffer.  A
-     present whose only change is the cursor overlay has recorded no
-     canvas ops since the previous flush, and the flush is a GL sync
-     point even when empty.  */
+  if (!pwayl_make_display_context_current (out->display_info))
+    return false;
+
+  /* A present that only moves the cursor overlay drew nothing.  Skia
+     flushes before a new window buffer rebinds its texture.  */
   if (out->render_dirty)
     skia_surface_flush (out->skia.surface);
 
-  pwayl_damage_region_set_full (&tx->repair_damage);
+  out->skia.present_buffer = pwayl_acquire_present_buffer (tx->frame);
+  if (!out->skia.present_buffer)
+    return false;
 
-  /* Copy the persistent framebuffer to the window's (volatile) back
-     buffer, then post.  This decouples Emacs's incremental redisplay from
-     the swapchain, whose back buffer is undefined after each swap.  Skia
-     leaves the scissor test enabled with the last glyph string's clip
-     box; glBlitFramebuffer honours the scissor on the destination, so it
-     must be disabled or only that box would be copied.  */
+  struct pwayl_damage_region repair_damage;
+  pwayl_damage_region_set_full (&repair_damage);
+
+  /* Skia leaves the scissor test on with its last clip box, which a blit
+     honors on the destination.  */
   glDisable (GL_SCISSOR_TEST);
   if (!(tx->alpha < 1.0
 	&& pwayl_alpha_blit_framebuffer (tx->frame, tx->alpha)))
-    pwayl_blit_damage_region (out, &tx->repair_damage);
+    pwayl_blit_damage_region (out, &repair_damage);
 
   pwayl_draw_cursor_overlay (tx->frame);
+  return true;
 }
 
-bool
-pwayl_present_transaction_swap (struct pwayl_present_transaction *tx)
+/* Hand the drawn window buffer to the compositor.  */
+void
+pwayl_present_transaction_commit_buffer (struct pwayl_present_transaction *tx)
 {
   struct pwayl_frame_output *out = tx->out;
+  struct pwayl_present_buffer *buffer = out->skia.present_buffer;
+  const struct pwayl_damage_region *damage = &tx->surface_damage;
 
-  if (pwayl_swap_buffers (out, &tx->swap_damage, tx->use_swap_damage))
-    return true;
+  /* The compositor reads the buffer once the queued drawing has run.  */
+  glFlush ();
+  wl_surface_attach (out->surface, buffer->wl_buffer, 0, 0);
+  if (damage->full)
+    wl_surface_damage_buffer (out->surface, 0, 0, INT32_MAX, INT32_MAX);
+  else
+    for (int i = 0; i < damage->nrects; ++i)
+      wl_surface_damage_buffer (out->surface, damage->rects[i].x,
+				damage->rects[i].y, damage->rects[i].width,
+				damage->rects[i].height);
+  wl_surface_commit (out->surface);
 
-  if (!tx->use_swap_damage)
-    return false;
-
-  pwayl_damage_region_set_full (&tx->repair_damage);
-  pwayl_damage_region_set_full (&tx->swap_damage);
-  glDisable (GL_SCISSOR_TEST);
-  pwayl_blit_damage_region (out, &tx->repair_damage);
-  pwayl_draw_cursor_overlay (tx->frame);
-  return pwayl_swap_buffers (out, &tx->swap_damage, false);
-}
-
-/* Make F's EGL context current on its window surface and ensure the
-   EGL window matches the frame's device-pixel render size.  The
-   renderer half of pwayl_present_frame.  */
-bool
-pwayl_render_make_current_and_size (struct frame *f)
-{
-  struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
-
-  if (!pwayl_egl_current_p (out->display_info->skia.egl_dpy,
-			    out->skia.egl_surface, out->skia.egl_surface,
-			    out->display_info->skia.egl_context)
-      && !eglMakeCurrent (out->display_info->skia.egl_dpy,
-			  out->skia.egl_surface, out->skia.egl_surface,
-			  out->display_info->skia.egl_context))
-    return false;
-
-  if (!pwayl_ensure_egl_window_size (out))
-    return false;
-
-  /* Present pacing belongs to the frame-callback logic in pwaylterm.c,
-     not to EGL: with the default swap interval of 1, eglSwapBuffers
-     blocks until the compositor consumes a buffer, which stalls
-     redisplay whenever the compositor throttles an occluded surface.
-     Apply the interval after the window sizing above, which may have
-     recreated the EGL surface (a fresh surface reverts to interval 1
-     and would block on its first swap).  */
-  if (!out->skia.swap_interval_set)
-    {
-      eglSwapInterval (out->display_info->skia.egl_dpy, 0);
-      out->skia.swap_interval_set = true;
-    }
-
-  return true;
+  buffer->busy = true;
 }
 
 void
@@ -1509,13 +1451,10 @@ pwayl_skia_make_current (struct frame *f)
 {
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
 
-  if (!out || !out->skia.egl_surface || !out->skia.surface
-      || !out->skia.canvas)
+  if (!out || !out->skia.surface || !out->skia.canvas)
     return false;
 
-  if (!eglMakeCurrent (out->display_info->skia.egl_dpy,
-		       out->skia.egl_surface, out->skia.egl_surface,
-		       out->display_info->skia.egl_context))
+  if (!pwayl_make_display_context_current (out->display_info))
     return false;
 
   if (out->display_info->skia.gl_state_dirty)
@@ -1569,8 +1508,7 @@ pwayl_gl_clear_rect (struct frame *f, unsigned long color,
   if (!pwayl_damage_rect_clip (out, &rect, rx, ry, rw, rh))
     return;
 
-  glScissor (rect.x, out->render_height - rect.y - rect.height,
-	     rect.width, rect.height);
+  glScissor (rect.x, rect.y, rect.width, rect.height);
   GLfloat alpha = (GLfloat) pwayl_frame_alpha (f);
   glClearColor ((RED_FROM_ULONG (color) / 255.0f) * alpha,
 		(GREEN_FROM_ULONG (color) / 255.0f) * alpha,
@@ -1592,7 +1530,7 @@ pwayl_draw_cursor_overlay (struct frame *f)
   int height = out->cursor_overlay_height;
   unsigned long color = out->cursor_overlay_color;
 
-  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, 0);
+  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, out->skia.present_buffer->fbo);
   glDisable (GL_BLEND);
   glDisable (GL_DEPTH_TEST);
   glDisable (GL_STENCIL_TEST);
@@ -1653,7 +1591,6 @@ pwayl_copy_surface_area_gl (struct frame *f, int src_x, int src_y,
 			    int dst_x, int dst_y, int width, int height)
 {
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
-  struct pwayl_display_info *dpyinfo;
   struct pwayl_fbo_bindings saved_fbo;
   struct pwayl_damage_rect src_rect, dst_rect;
   bool batched;
@@ -1662,8 +1599,7 @@ pwayl_copy_surface_area_gl (struct frame *f, int src_x, int src_y,
   if (width <= 0 || height <= 0)
     return true;
 
-  if (!out || !out->skia.surface || !out->skia.render_fbo
-      || !out->skia.egl_surface)
+  if (!out || !out->skia.surface || !out->skia.render_fbo)
     return false;
 
   /* A copy outside the render target must not happen; the caller
@@ -1672,23 +1608,11 @@ pwayl_copy_surface_area_gl (struct frame *f, int src_x, int src_y,
 			 &src_rect, &dst_rect))
     return false;
 
-  dpyinfo = out->display_info;
   batched = out->skia.copy_batch_active;
   if (!batched || !out->skia.copy_batch_ready)
     {
-      if (!pwayl_egl_current_p (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-				out->skia.egl_surface,
-				dpyinfo->skia.egl_context)
-	  && !eglMakeCurrent (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-			      out->skia.egl_surface,
-			      dpyinfo->skia.egl_context))
+      if (!pwayl_skia_make_current (f))
 	return false;
-
-      if (dpyinfo->skia.gl_state_dirty)
-	{
-	  skia_gl_context_reset (dpyinfo->skia.gl_context);
-	  dpyinfo->skia.gl_state_dirty = false;
-	}
 
       /* Commit pending Skia draws before touching the render target
 	 directly.  A window-update copy batch pays this once for all
@@ -1778,13 +1702,7 @@ pwayl_copy_surface_area (struct frame *f, int src_x, int src_y,
 			       width, height))
     return true;
 
-  if (!surface)
-    return false;
-
-  if (!out || !out->skia.egl_surface
-      || !eglMakeCurrent (out->display_info->skia.egl_dpy,
-			  out->skia.egl_surface, out->skia.egl_surface,
-			  out->display_info->skia.egl_context))
+  if (!pwayl_skia_make_current (f))
     return false;
 
   canvas = pwayl_begin_skia_clip (f);
@@ -1930,15 +1848,15 @@ pwayl_preserve_resize_contents (struct frame *f, unsigned int old_fbo,
   glBindFramebuffer (GL_DRAW_FRAMEBUFFER, saved_draw_fbo);
 }
 
-/* Resize the EGL window, persistent framebuffer and Skia surface of F to
-   WIDTH x HEIGHT device pixels.  No-op if already that size.  */
+/* Resize the persistent framebuffer and Skia surface of F to WIDTH x
+   HEIGHT device pixels.  No-op if already that size.  */
 bool
 pwayl_resize_surface (struct frame *f, int width, int height)
 {
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
   struct pwayl_display_info *dpyinfo;
 
-  if (!out || !out->display_info || !out->skia.egl_surface
+  if (!out || !out->display_info || !out->skia.surface
       || width <= 0 || height <= 0)
     return false;
 
@@ -1949,8 +1867,7 @@ pwayl_resize_surface (struct frame *f, int width, int height)
   if (width == out->render_width && height == out->render_height)
     return true;
 
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-		       out->skia.egl_surface, dpyinfo->skia.egl_context))
+  if (!pwayl_make_display_context_current (dpyinfo))
     return false;
 
   /* Build the new framebuffer and Skia surface before deleting the old
@@ -1976,10 +1893,6 @@ pwayl_resize_surface (struct frame *f, int width, int height)
 		&& old_has_alpha == new_has_alpha
 		&& width <= old_tex_width && height <= old_tex_height);
 
-  wl_egl_window_resize (out->skia.egl_window, width, height, 0, 0);
-  /* Revalidate the EGL drawable size at the next present, also when a
-     failure below rolls the render target back to the old size.  */
-  out->skia.egl_size_valid = false;
   out->render_has_alpha = new_has_alpha;
 
   if (reuse)
@@ -2070,10 +1983,9 @@ pwayl_resize_surface (struct frame *f, int width, int height)
   return true;
 }
 
-/* Create the EGL window, EGL surface/context, persistent render
-   framebuffer and Skia surface for F at WIDTH x HEIGHT device
-   pixels.  The renderer half of pwayl_make_surface; the wl_surface/xdg
-   wiring stays in pwaylfns.c.  */
+/* Create the persistent render framebuffer and Skia surface for F at
+   WIDTH x HEIGHT device pixels.  The renderer half of pwayl_make_surface,
+   the wl_surface/xdg wiring stays in pwaylfns.c.  */
 bool
 pwayl_render_create_frame_target (struct frame *f, int width, int height)
 {
@@ -2082,21 +1994,10 @@ pwayl_render_create_frame_target (struct frame *f, int width, int height)
 
   if (dpyinfo->skia.egl_context == EGL_NO_CONTEXT)
     return false;
-  out->skia.egl_window = wl_egl_window_create (out->surface, width, height);
-  if (!out->skia.egl_window)
-    return false;
 
   out->render_has_alpha = pwayl_frame_needs_buffer_alpha (f);
   pwayl_update_surface_regions (out);
-  out->skia.egl_surface
-    = eglCreateWindowSurface (dpyinfo->skia.egl_dpy,
-			      dpyinfo->skia.egl_config,
-			      (EGLNativeWindowType) out->skia.egl_window,
-			      NULL);
-  if (out->skia.egl_surface == EGL_NO_SURFACE)
-    return false;
-  if (!eglMakeCurrent (dpyinfo->skia.egl_dpy, out->skia.egl_surface,
-		       out->skia.egl_surface, dpyinfo->skia.egl_context))
+  if (!pwayl_make_display_context_current (dpyinfo))
     return false;
 
   if (!dpyinfo->skia.gl_context)
@@ -2113,11 +2014,10 @@ pwayl_render_create_frame_target (struct frame *f, int width, int height)
     {
       width = pwayl_clamp_render_target_size (dpyinfo, width);
       height = pwayl_clamp_render_target_size (dpyinfo, height);
-      wl_egl_window_resize (out->skia.egl_window, width, height, 0, 0);
     }
 
-  /* Render into a persistent framebuffer we own, not the volatile window
-     back buffer; pwayl_present_frame blits it to the window on each swap.  */
+  /* Render into a persistent framebuffer, which pwayl_present_frame
+     blits to a window buffer.  */
   out->render_width = width;
   out->render_height = height;
   if (!pwayl_create_render_target (out, width, height))
@@ -2132,37 +2032,28 @@ pwayl_render_create_frame_target (struct frame *f, int width, int height)
   return true;
 }
 
-/* Tear down F's EGL/Skia rendering objects: surfaces, the EGL window
-   and the persistent render framebuffer; the EGL and Skia contexts are
-   the display's and live on.  The renderer half of pwayl_destroy_window;
-   the order of operations relative to the surrounding neutral teardown
-   must be preserved.  */
+/* Tear down F's rendering objects: the Skia surface, the persistent
+   render framebuffer and the window buffers.  The EGL and Skia contexts
+   are the display's and live on.  The renderer half of
+   pwayl_destroy_window, whose order of operations must be preserved.  */
 void
 pwayl_render_destroy_frame_target (struct frame *f)
 {
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
   struct pwayl_display_info *dpyinfo = out->display_info;
 
-  bool have_current = (out->skia.egl_surface != EGL_NO_SURFACE
-		       && eglMakeCurrent (dpyinfo->skia.egl_dpy,
-					  out->skia.egl_surface,
-					  out->skia.egl_surface,
-					  dpyinfo->skia.egl_context));
-  bool share_current = false;
-
-  if (!have_current)
-    share_current = pwayl_make_display_context_current (dpyinfo);
+  bool have_current = pwayl_make_display_context_current (dpyinfo);
 
   if (out->skia.surface)
     {
-      if (have_current || share_current)
+      if (have_current)
 	skia_surface_flush (out->skia.surface);
       skia_surface_destroy (out->skia.surface);
     }
   /* The canvas is owned by the surface just destroyed.  */
   out->skia.surface = NULL;
   out->skia.canvas = NULL;
-  if (have_current || share_current)
+  if (have_current)
     {
       pwayl_destroy_alpha_blit (out);
       pwayl_destroy_copy_scratch (out);
@@ -2171,16 +2062,8 @@ pwayl_render_destroy_frame_target (struct frame *f)
   if (out->skia.paint)
     skia_paint_destroy (out->skia.paint);
   out->skia.paint = NULL;
-  if (have_current || share_current)
-    eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE,
-		    EGL_NO_CONTEXT);
 
-  if (out->skia.egl_surface)
-    eglDestroySurface (dpyinfo->skia.egl_dpy, out->skia.egl_surface);
-  out->skia.egl_surface = EGL_NO_SURFACE;
-  if (out->skia.egl_window)
-    wl_egl_window_destroy (out->skia.egl_window);
-  out->skia.egl_window = NULL;
+  pwayl_render_drop_present_buffers (out);
 }
 
 struct pwayl_skia_input_block_state
@@ -2490,75 +2373,332 @@ pwayl_skia_export_frames (Lisp_Object frames, Lisp_Object type)
   return unbind_to (count, result);
 }
 
-/* Select an EGL config with 8 stencil bits (Skia clip masks need it).  */
-bool
+/* What the compositor's dmabuf feedback says about window buffers.  */
+struct pwayl_dmabuf_feedback
+{
+  struct { uint32_t format, pad; uint64_t modifier; } *table;
+  size_t table_size;
+  dev_t main_device;
+  /* The tranche being read: its device, and its modifiers of the
+     window buffer formats.  */
+  dev_t tranche_device;
+  struct pwayl_present_modifiers tranche[2];
+  struct pwayl_display_info *dpyinfo;
+  bool done;
+};
+
+/* Whether A and B are nodes of one DRM device.  */
+static bool
+pwayl_same_drm_device (dev_t a, dev_t b)
+{
+  drmDevice *device_a, *device_b;
+  bool same = a == b;
+
+  if (!same && drmGetDeviceFromDevId (a, 0, &device_a) == 0)
+    {
+      if (drmGetDeviceFromDevId (b, 0, &device_b) == 0)
+	{
+	  same = drmDevicesEqual (device_a, device_b);
+	  drmFreeDevice (&device_b);
+	}
+      drmFreeDevice (&device_a);
+    }
+  return same;
+}
+
+static void
+pwayl_add_modifier (struct pwayl_present_modifiers *mods, uint64_t modifier)
+{
+  for (int i = 0; i < mods->n; ++i)
+    if (mods->modifiers[i] == modifier)
+      return;
+  mods->modifiers = xrealloc (mods->modifiers,
+			      (mods->n + 1) * sizeof *mods->modifiers);
+  mods->modifiers[mods->n++] = modifier;
+}
+
+static void
+pwayl_dmabuf_feedback_done
+  (void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback)
+{
+  ((struct pwayl_dmabuf_feedback *) data)->done = true;
+}
+
+static void
+pwayl_dmabuf_feedback_format_table
+  (void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback,
+   int32_t fd, uint32_t size)
+{
+  struct pwayl_dmabuf_feedback *fb = data;
+  void *table = mmap (NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+
+  emacs_close (fd);
+  if (table == MAP_FAILED)
+    return;
+  if (fb->table)
+    munmap (fb->table, fb->table_size);
+  fb->table = table;
+  fb->table_size = size;
+}
+
+static void
+pwayl_dmabuf_feedback_main_device
+  (void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback,
+   struct wl_array *device)
+{
+  struct pwayl_dmabuf_feedback *fb = data;
+
+  if (device->size == sizeof (dev_t))
+    memcpy (&fb->main_device, device->data, sizeof (dev_t));
+}
+
+static void
+pwayl_dmabuf_feedback_tranche_target_device
+  (void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback,
+   struct wl_array *device)
+{
+  struct pwayl_dmabuf_feedback *fb = data;
+
+  if (device->size == sizeof (dev_t))
+    memcpy (&fb->tranche_device, device->data, sizeof (dev_t));
+}
+
+static void
+pwayl_dmabuf_feedback_tranche_formats
+  (void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback,
+   struct wl_array *indices)
+{
+  struct pwayl_dmabuf_feedback *fb = data;
+  uint16_t *index;
+
+  if (!fb->table)
+    return;
+  wl_array_for_each (index, indices)
+    if ((*index + 1) * sizeof *fb->table <= fb->table_size)
+      for (int i = 0; i < 2; ++i)
+	if (fb->table[*index].format == pwayl_present_fourcc[i])
+	  pwayl_add_modifier (&fb->tranche[i], fb->table[*index].modifier);
+}
+
+/* Keep the tranche when its buffers are for the device frames draw on.  */
+static void
+pwayl_dmabuf_feedback_tranche_done
+  (void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback)
+{
+  struct pwayl_dmabuf_feedback *fb = data;
+  bool keep = pwayl_same_drm_device (fb->tranche_device, fb->main_device);
+
+  for (int i = 0; i < 2; ++i)
+    {
+      for (int j = 0; keep && j < fb->tranche[i].n; ++j)
+	pwayl_add_modifier (&fb->dpyinfo->skia.present_modifiers[i],
+			    fb->tranche[i].modifiers[j]);
+      fb->tranche[i].n = 0;
+    }
+}
+
+static void
+pwayl_dmabuf_feedback_tranche_flags
+  (void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback,
+   uint32_t flags)
+{
+}
+
+static const struct zwp_linux_dmabuf_feedback_v1_listener
+pwayl_dmabuf_feedback_listener = {
+  pwayl_dmabuf_feedback_done,
+  pwayl_dmabuf_feedback_format_table,
+  pwayl_dmabuf_feedback_main_device,
+  pwayl_dmabuf_feedback_tranche_done,
+  pwayl_dmabuf_feedback_tranche_target_device,
+  pwayl_dmabuf_feedback_tranche_formats,
+  pwayl_dmabuf_feedback_tranche_flags,
+};
+
+/* Open the device the compositor wants window buffers on, and keep the
+   modifiers it takes for them.  */
+static bool
+pwayl_open_present_device (struct pwayl_display_info *dpyinfo)
+{
+  struct pwayl_dmabuf_feedback fb = { .dpyinfo = dpyinfo };
+  struct wl_event_queue *queue = wl_display_create_queue (dpyinfo->display);
+  struct zwp_linux_dmabuf_v1 *dmabuf
+    = wl_proxy_create_wrapper (dpyinfo->linux_dmabuf);
+  struct zwp_linux_dmabuf_feedback_v1 *feedback;
+  drmDevice *device;
+  int fd = -1;
+
+  /* A queue of its own keeps the roundtrip from dispatching the events
+     of a display that is not set up yet.  */
+  wl_proxy_set_queue ((struct wl_proxy *) dmabuf, queue);
+  feedback = zwp_linux_dmabuf_v1_get_default_feedback (dmabuf);
+  wl_proxy_wrapper_destroy (dmabuf);
+  zwp_linux_dmabuf_feedback_v1_add_listener (feedback,
+					     &pwayl_dmabuf_feedback_listener,
+					     &fb);
+  /* The compositor answers the request with the whole feedback.  */
+  wl_display_roundtrip_queue (dpyinfo->display, queue);
+  zwp_linux_dmabuf_feedback_v1_destroy (feedback);
+  wl_event_queue_destroy (queue);
+  if (fb.table)
+    munmap (fb.table, fb.table_size);
+  xfree (fb.tranche[0].modifiers);
+  xfree (fb.tranche[1].modifiers);
+
+  if (fb.done && drmGetDeviceFromDevId (fb.main_device, 0, &device) == 0)
+    {
+      int type = (device->available_nodes & (1 << DRM_NODE_RENDER)
+		  ? DRM_NODE_RENDER : DRM_NODE_PRIMARY);
+
+      fd = emacs_open (device->nodes[type], O_RDWR, 0);
+      drmFreeDevice (&device);
+    }
+  if (fd >= 0)
+    {
+      dpyinfo->skia.gbm = gbm_create_device (fd);
+      if (!dpyinfo->skia.gbm)
+	emacs_close (fd);
+    }
+  return dpyinfo->skia.gbm != NULL;
+}
+
+/* Drop the window buffer modifiers the GL context cannot draw to, and
+   note the implicit one, which stands for the driver's choice.  */
+static void
+pwayl_filter_present_modifiers (struct pwayl_display_info *dpyinfo)
+{
+  const char *extension = "EGL_EXT_image_dma_buf_import_modifiers";
+  bool query = epoxy_has_egl_extension (dpyinfo->skia.egl_dpy, extension);
+
+  for (int format = 0; format < 2; ++format)
+    {
+      struct pwayl_present_modifiers *mods
+	= &dpyinfo->skia.present_modifiers[format];
+      EGLuint64KHR drawable[256];
+      EGLBoolean external_only[256];
+      EGLint count = 0;
+      int n = 0;
+
+      if (!query
+	  || !eglQueryDmaBufModifiersEXT (dpyinfo->skia.egl_dpy,
+					  pwayl_present_fourcc[format], 256,
+					  drawable, external_only, &count))
+	count = 0;
+      for (int i = 0; i < mods->n; ++i)
+	{
+	  if (mods->modifiers[i] == DRM_FORMAT_MOD_INVALID)
+	    mods->implicit = true;
+	  for (int j = 0; j < count; ++j)
+	    if (drawable[j] == mods->modifiers[i] && !external_only[j])
+	      {
+		mods->modifiers[n++] = mods->modifiers[i];
+		break;
+	      }
+	}
+      mods->n = n;
+    }
+}
+
+static void
+pwayl_close_present_device (struct pwayl_display_info *dpyinfo)
+{
+  for (int i = 0; i < 2; ++i)
+    xfree (dpyinfo->skia.present_modifiers[i].modifiers);
+  memset (dpyinfo->skia.present_modifiers, 0,
+	  sizeof dpyinfo->skia.present_modifiers);
+  if (dpyinfo->skia.gbm)
+    {
+      /* The device does not own its descriptor.  */
+      int fd = gbm_device_get_fd (dpyinfo->skia.gbm);
+
+      gbm_device_destroy (dpyinfo->skia.gbm);
+      emacs_close (fd);
+    }
+  dpyinfo->skia.gbm = NULL;
+}
+
+/* Set up EGL for DPYINFO.  Return NULL, or why it cannot be done.  */
+const char *
 pwayl_init_egl (struct pwayl_display_info *dpyinfo)
 {
-  EGLint major, minor, n;
-  static const EGLint config_attribs[] = {
-    EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-    EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
-    EGL_RED_SIZE, 8,
-    EGL_GREEN_SIZE, 8,
-    EGL_BLUE_SIZE, 8,
-    EGL_ALPHA_SIZE, 8,
-    EGL_STENCIL_SIZE, 8,
-    EGL_NONE
-  };
+  const char *failure
+    = "Failed to initialize EGL on the device of the Wayland compositor";
 
-  /* Use the legacy eglGetDisplay (EGL 1.0): epoxy only exposes
-     eglGetPlatformDisplay when the client advertises EGL 1.5, which is
-     not guaranteed.  Mesa accepts a wl_display * here for the Wayland
-     platform.  */
-  dpyinfo->skia.egl_dpy
-    = eglGetDisplay ((EGLNativeDisplayType) dpyinfo->display);
-  if (dpyinfo->skia.egl_dpy == EGL_NO_DISPLAY)
-    return false;
-  if (!eglInitialize (dpyinfo->skia.egl_dpy, &major, &minor))
+  /* The display is the device's: the EGL platform of the Wayland
+     connection would own the window buffers.  */
+  if (!pwayl_open_present_device (dpyinfo))
     {
-      dpyinfo->skia.egl_dpy = EGL_NO_DISPLAY;
-      return false;
+      failure = "Cannot open the DRM device of the Wayland compositor";
+      goto fail;
     }
-  if (!eglBindAPI (EGL_OPENGL_API))
+  if (!epoxy_has_egl_extension (EGL_NO_DISPLAY, "EGL_EXT_platform_base")
+      || !epoxy_has_egl_extension (EGL_NO_DISPLAY, "EGL_KHR_platform_gbm"))
+    {
+      failure = "EGL lacks the GBM platform";
+      goto fail;
+    }
+  dpyinfo->skia.egl_dpy
+    = eglGetPlatformDisplayEXT (EGL_PLATFORM_GBM_KHR, dpyinfo->skia.gbm,
+				NULL);
+  if (dpyinfo->skia.egl_dpy == EGL_NO_DISPLAY
+      || !eglInitialize (dpyinfo->skia.egl_dpy, NULL, NULL)
+      || !eglBindAPI (EGL_OPENGL_API))
     goto fail;
-  if (!eglChooseConfig (dpyinfo->skia.egl_dpy, config_attribs,
-			&dpyinfo->skia.egl_config, 1, &n)
-      || n < 1)
-    goto fail;
-  dpyinfo->skia.egl_surfaceless_context
-    = epoxy_has_egl_extension (dpyinfo->skia.egl_dpy,
-			       "EGL_KHR_surfaceless_context");
-  dpyinfo->skia.egl_swap_buffers_with_damage_ext
-    = epoxy_has_egl_extension (dpyinfo->skia.egl_dpy,
-			       "EGL_EXT_swap_buffers_with_damage");
-  dpyinfo->skia.egl_swap_buffers_with_damage_khr
-    = epoxy_has_egl_extension (dpyinfo->skia.egl_dpy,
-			       "EGL_KHR_swap_buffers_with_damage");
+  /* Frames draw without a surface, into buffers imported as images.  */
+  if (!epoxy_has_egl_extension (dpyinfo->skia.egl_dpy,
+				"EGL_KHR_no_config_context")
+      || !epoxy_has_egl_extension (dpyinfo->skia.egl_dpy,
+				   "EGL_KHR_surfaceless_context")
+      || !epoxy_has_egl_extension (dpyinfo->skia.egl_dpy,
+				   "EGL_KHR_image_base")
+      || !epoxy_has_egl_extension (dpyinfo->skia.egl_dpy,
+				   "EGL_EXT_image_dma_buf_import"))
+    {
+      failure = ("EGL lacks configless or surfaceless contexts,"
+		 " or dmabuf import");
+      goto fail;
+    }
   dpyinfo->skia.egl_context
-    = eglCreateContext (dpyinfo->skia.egl_dpy, dpyinfo->skia.egl_config,
+    = eglCreateContext (dpyinfo->skia.egl_dpy, EGL_NO_CONFIG_KHR,
 			EGL_NO_CONTEXT, NULL);
   if (dpyinfo->skia.egl_context == EGL_NO_CONTEXT)
     goto fail;
+  /* Epoxy resolves extension calls against the current display, and
+     aborts on one the display lacks.  */
+  if (!pwayl_make_display_context_current (dpyinfo))
+    goto fail;
+  if (!epoxy_has_gl_extension ("GL_OES_EGL_image"))
+    {
+      failure = "OpenGL lacks GL_OES_EGL_image";
+      goto fail;
+    }
+  pwayl_filter_present_modifiers (dpyinfo);
+  for (int i = 0; i < 2; ++i)
+    if (!dpyinfo->skia.present_modifiers[i].n
+	&& !dpyinfo->skia.present_modifiers[i].implicit)
+      {
+	failure = "Wayland compositor and driver share no window buffer format";
+	goto fail;
+      }
   pwayl_display_gpu_resource_cache_init (dpyinfo);
-  return true;
+  return NULL;
 
  fail:
-  eglTerminate (dpyinfo->skia.egl_dpy);
-  dpyinfo->skia.egl_dpy = EGL_NO_DISPLAY;
-  return false;
+  pwayl_render_release_display (dpyinfo);
+  return failure;
 }
 
-/* Release DPYINFO's EGL display, contexts and GPU resource cache.
+/* Release DPYINFO's EGL display, context, GPU resource cache and device.
    The renderer half of pwayl_delete_terminal.  */
 void
 pwayl_render_release_display (struct pwayl_display_info *dpyinfo)
 {
   if (dpyinfo->skia.egl_dpy != EGL_NO_DISPLAY)
     {
+      pwayl_display_gpu_resource_cache_destroy (dpyinfo);
       if (eglGetCurrentDisplay () == dpyinfo->skia.egl_dpy)
 	eglMakeCurrent (dpyinfo->skia.egl_dpy, EGL_NO_SURFACE,
 			EGL_NO_SURFACE, EGL_NO_CONTEXT);
-      pwayl_display_gpu_resource_cache_destroy (dpyinfo);
       if (dpyinfo->skia.egl_context != EGL_NO_CONTEXT)
 	{
 	  eglDestroyContext (dpyinfo->skia.egl_dpy,
@@ -2568,4 +2708,5 @@ pwayl_render_release_display (struct pwayl_display_info *dpyinfo)
       eglTerminate (dpyinfo->skia.egl_dpy);
       dpyinfo->skia.egl_dpy = EGL_NO_DISPLAY;
     }
+  pwayl_close_present_device (dpyinfo);
 }

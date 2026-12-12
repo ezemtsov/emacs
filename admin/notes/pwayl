@@ -22,11 +22,11 @@ pwaylterm.c      Renderer-neutral core: display connection and registry,
 pwaylterm.h      Display/frame output structs and the backend's extern API.
 pwaylim.c        Input methods over text-input-v3 and text conversion.
 pwaylrender.h    The renderer seam (see below).
-pwaylskia.c      The Skia/EGL render engine behind the seam: EGL display
-              and window surfaces, the persistent offscreen render
-              framebuffer, swap-with-damage, the display-wide cache
-              of Skia-owned GPU images, scroll blits, frame export
-              (PNG/PDF/SVG), visible bell.
+pwaylskia.c      The Skia/EGL render engine behind the seam: EGL display,
+              the window buffers, the persistent offscreen render
+              framebuffer, the display-wide cache of Skia-owned GPU
+              images, scroll blits, frame export (PNG/PDF/SVG), visible
+              bell.
 pwaylfns.c       Frame construction and display-query DEFUNs (adapted
               from pgtkfns.c), tooltip support, monitor attributes.
 pwaylselect.c    Clipboard, primary selection and drag-and-drop over
@@ -54,8 +54,8 @@ the renderer is:
   - struct pwayl_skia_display / struct pwayl_skia_frame, embedded as the
     `skia' member of pwayl_display_info / pwayl_frame_output;
   - the function interface in pwaylrender.h: display init/release, frame
-    render-target create/resize/destroy, make-current, back-buffer
-    draw and swap for a pwayl_present_transaction, scroll copy, image
+    render-target create/resize/destroy, make-current, window buffer
+    draw and commit for a pwayl_present_transaction, scroll copy, image
     texture lookup, visible bell, and frame export.
 
 Renderer selection is compile-time (the xterm.c USE_CAIRO precedent).
@@ -64,22 +64,29 @@ buffers, which would drop the Skia and EGL dependencies -- implements
 pwaylrender.h and provides `#else' branches for the Skia calls in the
 redisplay drawing bodies, exactly as pgtkterm.c does for its two
 renderers.  The present contract it must honor: the neutral core
-queues its frame callback and presentation feedback before the swap
-call, and the swap publishes the buffer (eglSwapBuffers semantics
-today; explicit attach/damage_buffer/commit for an shm renderer).
+queues its frame callback and presentation feedback before the
+renderer commits the window buffer (attach, damage_buffer and commit
+on the wl_surface).
 
 The persistent offscreen framebuffer exists because Emacs redisplay is
 incremental -- it assumes the previous frame's pixels survive -- while
-a wayland-egl swapchain leaves the back buffer undefined after each
-swap.  Skia draws into that framebuffer; presents blit the damaged
-region to the window and swap.
+a window buffer that comes back from the compositor holds an older
+frame.  Skia draws into that framebuffer, and a present blits it to a
+window buffer.
+
+Window buffers are dmabufs the frame allocates on the device the
+compositor names in its linux-dmabuf feedback, and hands over as
+wl_buffers created with create_immed.  The EGL display is opened on
+that device with the GBM platform, not on the Wayland connection: the
+EGL Wayland platform would create the buffers inside EGL calls, which
+on NVIDIA block on the compositor with a lock of the whole process
+held.
 
 * Contexts and the GPU image cache
 
 A display connection has exactly one EGL context and one Skia
-(Ganesh) context; every frame makes that context current on its own
-window surface, or surfaceless for work that needs no surface.  Frames
-own only their EGL window surface, the render framebuffer and the Skia
+(Ganesh) context, which is current without a surface.  Frames own
+only their window buffers, the render framebuffer and the Skia
 surface wrapping it.  Skia requires one GrDirectContext per GL
 context, so the two go together.
 
@@ -106,8 +113,7 @@ wl_surface.frame callbacks.  Compositors may withhold frame
 callbacks (e.g. for occluded surfaces), so a deferred present stops
 waiting after PWAYL_FRAME_CALLBACK_TIMEOUT_MS and presents anyway.
 Damage is tracked in bounded per-frame regions (device pixels) and
-passed to the compositor with the swap when EGL supports
-swap-with-damage.
+passed to the compositor with the commit.
 
 Coordinates: frames lay out and draw in device pixels, as on X11.  A
 display has one scale, the largest among its outputs, and it plays the
@@ -154,7 +160,7 @@ buffered input-event queue.
   - No absolute frame positioning or pointer warping (Wayland does not
     expose them; see etc/PROBLEMS).
   - No client-side decorations; xdg-decoration server-side only.
-  - wl_touch, dmabuf/explicit-sync presentation are not implemented.
+  - Explicit-sync presentation is not implemented.
 
 * Testing
 

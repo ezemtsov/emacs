@@ -4465,10 +4465,10 @@ public:
   LIBS=$emacs_save_LIBS
 
   EMACS_CHECK_MODULES([WAYLAND],
-    [wayland-client >= 1.21 wayland-egl wayland-cursor xkbcommon epoxy
+    [wayland-client >= 1.21 wayland-cursor xkbcommon epoxy
      gbm >= 21.3 libdrm >= 2.4.109])
   if test "$HAVE_WAYLAND" != "yes"; then
-    AC_MSG_ERROR([--with-pwayl requires wayland-client, wayland-egl,
+    AC_MSG_ERROR([--with-pwayl requires wayland-client,
 wayland-cursor, xkbcommon, libepoxy, gbm and libdrm.])
   fi
   AC_CHECK_PROG([WAYLAND_SCANNER], [wayland-scanner], [wayland-scanner])

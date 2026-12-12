@@ -276,9 +276,11 @@ talks to the compositor directly, without GTK+ or any other toolkit:
 	./configure --with-pwayl
 
 This port draws with Skia over EGL, so it needs the Skia, libepoxy,
-wayland-client, wayland-egl, wayland-cursor and xkbcommon libraries,
+wayland-client, wayland-cursor, xkbcommon, gbm and libdrm libraries,
 the wayland-protocols files (version 1.45 or later) and the
-wayland-scanner program.
+wayland-scanner program.  At run time it needs a DRM device and a
+compositor that supports the linux-dmabuf protocol, version 4 or
+later.
 
 The GNUstep build also supports the Wayland window system.  If that is
 what you want, see nextstep/INSTALL.

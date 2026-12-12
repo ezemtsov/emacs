@@ -41,6 +41,9 @@ struct wl_callback;
    present buffers.  */
 
 #define PWAYL_DAMAGE_REGION_MAX_RECTS 16
+/* Window buffers a frame cycles through: a compositor can hold the one
+   on screen, the next and the one just handed over.  */
+#define PWAYL_PRESENT_BUFFERS 4
 
 struct pwayl_damage_rect
 {
@@ -59,7 +62,8 @@ struct pwayl_damage_region
 
 #include "skia_support.h"
 
-struct wl_egl_window;
+struct gbm_device;
+struct pwayl_present_buffer;
 struct pwayl_gpu_resource_cache;
 
 /* Description of the render target a frame's Skia surface must match:
@@ -76,16 +80,25 @@ struct pwayl_skia_render_target_desc
   bool lcd_text_safe;
 };
 
+/* The modifiers a window buffer of one format can have.  IMPLICIT means
+   the compositor also takes a buffer of the driver's choice.  */
+struct pwayl_present_modifiers
+{
+  uint64_t *modifiers;
+  int n;
+  bool implicit;
+};
+
 /* Per-display renderer state, embedded in pwayl_display_info.  */
 struct pwayl_skia_display
 {
   /* EGL display shared by all frames on this connection.  */
   void *egl_dpy;
-  void *egl_config;
   void *egl_context;
-  bool egl_surfaceless_context;
-  bool egl_swap_buffers_with_damage_ext;
-  bool egl_swap_buffers_with_damage_khr;
+  /* The device the compositor wants window buffers on, and the modifiers
+     both sides take for them, without alpha and with.  */
+  struct gbm_device *gbm;
+  struct pwayl_present_modifiers present_modifiers[2];
   skia_gl_context_t *gl_context;
   bool gl_state_dirty;
   struct pwayl_gpu_resource_cache *gpu_resource_cache;
@@ -100,8 +113,9 @@ struct pwayl_skia_display
 /* Per-frame renderer state, embedded in pwayl_frame_output.  */
 struct pwayl_skia_frame
 {
-  struct wl_egl_window *egl_window;
-  void *egl_surface;
+  /* The window's buffers, and the one the present in progress draws.  */
+  struct pwayl_present_buffer *present_buffers[PWAYL_PRESENT_BUFFERS];
+  struct pwayl_present_buffer *present_buffer;
 
   /* Skia rendering objects.  */
   skia_surface_t *surface;
@@ -111,11 +125,10 @@ struct pwayl_skia_frame
 
   /* Persistent offscreen GL framebuffer that Skia renders into.  Emacs
      redisplay is incremental and assumes the previous frame's pixels
-     survive, but a wayland-egl swapchain leaves the window's back
-     buffer undefined after each eglSwapBuffers (EGL_BUFFER_PRESERVED
-     is not portable).  So we keep our own framebuffer and blit it to
-     the window (FBO 0) on present.  GLuint, but typed as unsigned int
-     to keep GL headers out of this file.  */
+     survive, which a window buffer coming back from the compositor does
+     not promise.  A present blits this framebuffer to a window buffer.
+     GLuint, but typed as unsigned int to keep GL headers out of this
+     file.  */
   unsigned int render_fbo;
   unsigned int render_color_tex;
   unsigned int render_stencil_rb;
@@ -140,15 +153,6 @@ struct pwayl_skia_frame
   int alpha_blit_u_tex_scale;
 
   struct pwayl_skia_render_target_desc target_desc;
-  /* Whether eglSwapInterval 0 has been applied to the current EGL
-     surface (present pacing is done with frame callbacks; swaps must
-     never block).  */
-  bool swap_interval_set;
-  /* Whether the EGL window and EGL surface sizes have been verified to
-     match the render size, so presents can skip the wl_egl_window and
-     eglQuerySurface round trips.  Cleared by the resize and
-     surface-recreation paths.  */
-  bool egl_size_valid;
 };
 
 /* A cached GPU image in the display-wide resource cache.  The cache
@@ -175,8 +179,8 @@ struct pwayl_gpu_resource_cache_entry
 };
 
 /* One present in flight: the neutral core (pwayl_present_frame) collects
-   damage and sequences commit/rollback; the renderer draws the back
-   buffer and swaps.  FRAME_CALLBACK and FEEDBACK are owned by the
+   damage and sequences the commit, the renderer draws the window buffer
+   and hands it over.  FRAME_CALLBACK and FEEDBACK are owned by the
    neutral core -- the renderer must not touch them.  */
 struct pwayl_present_transaction
 {
@@ -184,22 +188,19 @@ struct pwayl_present_transaction
   struct pwayl_frame_output *out;
   double alpha;
   struct pwayl_damage_region frame_damage;
-  struct pwayl_damage_region repair_damage;
-  struct pwayl_damage_region swap_damage;
+  /* What changed on the surface since its last present.  */
+  struct pwayl_damage_region surface_damage;
   struct wl_callback *frame_callback;
-  /* Whether the swap may pass SWAP_DAMAGE rects to
-     eglSwapBuffersWithDamage.  */
-  bool use_swap_damage;
 };
 
 /* Interface implemented by pwaylskia.c for the renderer-neutral core.  */
 
-extern bool pwayl_init_egl (struct pwayl_display_info *dpyinfo);
+extern const char *pwayl_init_egl (struct pwayl_display_info *dpyinfo);
 extern void pwayl_render_release_display (struct pwayl_display_info *dpyinfo);
 extern bool pwayl_render_create_frame_target (struct frame *f,
 					      int width, int height);
 extern void pwayl_render_destroy_frame_target (struct frame *f);
-extern bool pwayl_render_make_current_and_size (struct frame *f);
+extern void pwayl_render_drop_present_buffers (struct pwayl_frame_output *out);
 extern bool pwayl_resize_surface (struct frame *f, int width, int height);
 extern bool
 pwayl_recreate_skia_surface_for_render_target (struct pwayl_frame_output *out);
@@ -212,11 +213,10 @@ pwayl_display_gpu_resource_cache_image_texture (struct frame *f,
 extern bool pwayl_skia_transform_simple_scale_p (const double matrix[3][3]);
 extern void pwayl_begin_copy_batch (struct pwayl_frame_output *out);
 extern void pwayl_finish_copy_batch (struct pwayl_frame_output *out);
-extern void
-pwayl_present_transaction_draw_back_buffer
-  (struct pwayl_present_transaction *tx);
 extern bool
-pwayl_present_transaction_swap (struct pwayl_present_transaction *tx);
+pwayl_present_transaction_draw_buffer (struct pwayl_present_transaction *tx);
+extern void
+pwayl_present_transaction_commit_buffer (struct pwayl_present_transaction *tx);
 extern void pwayl_destroy_visible_bell_image (struct frame *f);
 extern bool pwayl_skia_make_current (struct frame *f);
 extern bool pwayl_draw_visible_bell_image (struct frame *f);
