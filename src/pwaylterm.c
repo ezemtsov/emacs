@@ -66,6 +66,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "xdg-output-unstable-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
 #include "ext-background-effect-v1-client-protocol.h"
+#include "linux-dmabuf-v1-client-protocol.h"
 
 /* All Wayland connections.  */
 struct pwayl_display_info *x_display_list;
@@ -4037,6 +4038,11 @@ pwayl_registry_global (void *data, struct wl_registry *registry, uint32_t name,
     dpyinfo->background_effect_manager
       = wl_registry_bind (registry, name,
 			  &ext_background_effect_manager_v1_interface, 1);
+  /* Version 4 names the device to allocate window buffers on.  */
+  else if (!strcmp (interface, zwp_linux_dmabuf_v1_interface.name)
+	   && version >= 4)
+    dpyinfo->linux_dmabuf
+      = wl_registry_bind (registry, name, &zwp_linux_dmabuf_v1_interface, 4);
 }
 
 static void
@@ -8200,6 +8206,11 @@ pwayl_destroy_display_globals (struct pwayl_display_info *dpyinfo)
     {
       zxdg_output_manager_v1_destroy (dpyinfo->xdg_output_manager);
       dpyinfo->xdg_output_manager = NULL;
+    }
+  if (dpyinfo->linux_dmabuf)
+    {
+      zwp_linux_dmabuf_v1_destroy (dpyinfo->linux_dmabuf);
+      dpyinfo->linux_dmabuf = NULL;
     }
   while (dpyinfo->activation_tokens)
     pwayl_activation_token_forget (dpyinfo->activation_tokens, true);
