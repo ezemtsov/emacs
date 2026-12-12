@@ -4617,10 +4617,11 @@ public:
   LIBS=$emacs_save_LIBS
 
   EMACS_CHECK_MODULES([WAYLAND],
-    [wayland-client >= 1.21 wayland-egl wayland-cursor xkbcommon epoxy])
+    [wayland-client >= 1.21 wayland-egl wayland-cursor xkbcommon epoxy
+     gbm >= 21.3 libdrm >= 2.4.109])
   if test "$HAVE_WAYLAND" != "yes"; then
     AC_MSG_ERROR([--with-pwayl requires wayland-client, wayland-egl,
-wayland-cursor, xkbcommon and libepoxy.])
+wayland-cursor, xkbcommon, libepoxy, gbm and libdrm.])
   fi
   AC_CHECK_PROG([WAYLAND_SCANNER], [wayland-scanner], [wayland-scanner])
   if test -z "$WAYLAND_SCANNER"; then
@@ -4636,7 +4637,8 @@ wayland-cursor, xkbcommon and libepoxy.])
     fractional-scale-v1-protocol.o primary-selection-unstable-v1-protocol.o \
     text-input-unstable-v3-protocol.o xdg-decoration-unstable-v1-protocol.o \
     xdg-output-unstable-v1-protocol.o \
-    xdg-activation-v1-protocol.o ext-background-effect-v1-protocol.o"
+    xdg-activation-v1-protocol.o ext-background-effect-v1-protocol.o \
+    linux-dmabuf-v1-protocol.o"
 fi
 AC_SUBST([HAVE_SKIA])
 AC_SUBST([SKIA_CFLAGS])
