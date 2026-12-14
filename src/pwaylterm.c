@@ -2048,28 +2048,55 @@ static const struct wl_output_listener wl_output_listener =
     .description = pwayl_output_description,
   };
 
-/* Translate the active xkb modifier state to Emacs modifier bits.  */
+/* Return the modifier bits KEYSYM, an x-*-keysym variable's value,
+   substitutes for MODIFIER.  */
+static int
+pwayl_modifier (Lisp_Object keysym, int modifier)
+{
+  Lisp_Object value = Fget (keysym, Qmodifier_value);
+
+  return FIXNUMP (value) ? XFIXNUM (value) & INT_MAX : modifier;
+}
+
+/* Translate the active xkb modifier state to Emacs modifier bits, as
+   x_find_modifier_meanings and x_x_to_emacs_modifiers do.  */
 static int
 pwayl_keyboard_modifiers (struct pwayl_display_info *dpyinfo)
 {
   struct xkb_state *st = dpyinfo->xkb_state;
-  int mods = 0;
 
   if (!st)
     return 0;
-  if (xkb_state_mod_name_is_active (st, XKB_MOD_NAME_CTRL,
-				    XKB_STATE_MODS_EFFECTIVE) > 0)
-    mods |= ctrl_modifier;
-  if (xkb_state_mod_name_is_active (st, XKB_MOD_NAME_ALT,
-				    XKB_STATE_MODS_EFFECTIVE) > 0)
-    mods |= meta_modifier;
-  if (xkb_state_mod_name_is_active (st, XKB_MOD_NAME_SHIFT,
-				    XKB_STATE_MODS_EFFECTIVE) > 0)
-    mods |= shift_modifier;
-  if (xkb_state_mod_name_is_active (st, XKB_MOD_NAME_LOGO,
-				    XKB_STATE_MODS_EFFECTIVE) > 0)
-    mods |= super_modifier;
-  return mods;
+
+  struct xkb_keymap *keymap = xkb_state_get_keymap (st);
+  xkb_mod_mask_t state
+    = xkb_state_serialize_mods (st, XKB_STATE_MODS_EFFECTIVE);
+  xkb_mod_mask_t shift = xkb_keymap_mod_get_mask (keymap, XKB_MOD_NAME_SHIFT);
+  xkb_mod_mask_t ctrl = xkb_keymap_mod_get_mask (keymap, XKB_MOD_NAME_CTRL);
+  xkb_mod_mask_t mod1 = xkb_keymap_mod_get_mask (keymap, XKB_MOD_NAME_MOD1);
+  xkb_mod_mask_t mod4 = xkb_keymap_mod_get_mask (keymap, XKB_MOD_NAME_MOD4);
+  xkb_mod_mask_t meta = xkb_keymap_mod_get_mask (keymap, XKB_VMOD_NAME_META);
+  xkb_mod_mask_t alt = xkb_keymap_mod_get_mask (keymap, XKB_VMOD_NAME_ALT);
+  xkb_mod_mask_t super = xkb_keymap_mod_get_mask (keymap, XKB_VMOD_NAME_SUPER);
+  xkb_mod_mask_t hyper = xkb_keymap_mod_get_mask (keymap, XKB_VMOD_NAME_HYPER);
+
+  /* Alt keys stand in for missing meta keys, and Mod1 and Mod4 for
+     virtual modifiers the keymap lacks.  */
+  if (!meta)
+    meta = alt ? alt : mod1;
+  if (!super)
+    super = mod4;
+  alt &= ~meta;
+  hyper &= ~super;
+
+  return ((state & shift ? shift_modifier : 0)
+	  | (state & ctrl ? pwayl_modifier (Vx_ctrl_keysym, ctrl_modifier) : 0)
+	  | (state & meta ? pwayl_modifier (Vx_meta_keysym, meta_modifier) : 0)
+	  | (state & alt ? pwayl_modifier (Vx_alt_keysym, alt_modifier) : 0)
+	  | (state & super
+	     ? pwayl_modifier (Vx_super_keysym, super_modifier) : 0)
+	  | (state & hyper
+	     ? pwayl_modifier (Vx_hyper_keysym, hyper_modifier) : 0));
 }
 
 /* Stop synthesizing repeats for the currently held key.  */
@@ -8700,6 +8727,18 @@ syms_of_pwaylterm (void)
   Fprovide (Qdynamic_setting, Qnil);
   pwayl_color_map = Qnil;
   staticpro (&pwayl_color_map);
+
+  DEFSYM (Qmodifier_value, "modifier-value");
+  DEFSYM (Qalt, "alt");
+  DEFSYM (Qhyper, "hyper");
+  DEFSYM (Qmeta, "meta");
+  DEFSYM (Qsuper, "super");
+  DEFSYM (Qcontrol, "control");
+  Fput (Qalt, Qmodifier_value, make_fixnum (alt_modifier));
+  Fput (Qhyper, Qmodifier_value, make_fixnum (hyper_modifier));
+  Fput (Qmeta, Qmodifier_value, make_fixnum (meta_modifier));
+  Fput (Qsuper, Qmodifier_value, make_fixnum (super_modifier));
+  Fput (Qcontrol, Qmodifier_value, make_fixnum (ctrl_modifier));
 
   DEFVAR_LISP ("x-ctrl-keysym", Vx_ctrl_keysym,
 	       doc: /* SKIP: real doc in xterm.c.  */);
