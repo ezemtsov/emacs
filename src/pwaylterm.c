@@ -4261,40 +4261,19 @@ pwayl_present_visible_bell (struct frame *f)
   pwayl_display_info_flush (out->display_info);
 }
 
+/* End the flash of the visible bell.  Redisplay may have drawn over
+   it, so repaint the frame from the glyph matrices.  */
 static void
 pwayl_recover_from_visible_bell (struct atimer *timer)
 {
   struct frame *f = timer->client_data;
   struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
-  bool stale;
 
   if (!out)
     return;
 
-  block_input ();
   out->visible_bell_timer = NULL;
-
-  /* The snapshot predates the flash.  If redisplay drew newer content
-     since (render target dirty), or the render target changed size,
-     restoring it would revert those pixels to stale content that the
-     current matrices believe is up to date.  Drop the snapshot and
-     repaint from the matrices instead.  */
-  stale = (out->render_dirty
-	   || (out->skia.visible_bell_image
-	       && (skia_image_width (out->skia.visible_bell_image)
-		   != out->render_width
-		   || skia_image_height (out->skia.visible_bell_image)
-		   != out->render_height)));
-  if (stale)
-    {
-      SET_FRAME_GARBAGED (f);
-      pwayl_note_full_damage (f);
-    }
-  else if (pwayl_skia_make_current (f)
-	   && pwayl_draw_visible_bell_image (f))
-    pwayl_present_visible_bell (f);
-  pwayl_destroy_visible_bell_image (f);
-  unblock_input ();
+  SET_FRAME_GARBAGED (f);
 }
 
 static void
@@ -4306,7 +4285,8 @@ pwayl_ring_bell (struct frame *f)
   int height, flash_height, flash_left, flash_right, width;
   struct timespec delay;
 
-  if (!visible_bell || !out)
+  /* A second flash would undo one that is still showing.  */
+  if (!visible_bell || !out || out->visible_bell_timer)
     return;
 
   block_input ();
@@ -4318,18 +4298,6 @@ pwayl_ring_bell (struct frame *f)
 
   canvas = out->skia.canvas;
   paint = out->skia.paint;
-
-  if (pwayl_draw_visible_bell_image (f))
-    pwayl_destroy_visible_bell_image (f);
-
-  skia_surface_flush (out->skia.surface);
-  out->skia.visible_bell_image
-    = skia_surface_make_image_snapshot (out->skia.surface, NULL);
-  if (!out->skia.visible_bell_image)
-    {
-      unblock_input ();
-      return;
-    }
 
   skia_paint_set_image_shader (paint, NULL);
   skia_paint_set_dash (paint, NULL, 0, 0.0f);
@@ -4376,11 +4344,6 @@ pwayl_ring_bell (struct frame *f)
   pwayl_present_visible_bell (f);
 
   delay = make_timespec (0, 50 * 1000 * 1000);
-  if (out->visible_bell_timer)
-    {
-      cancel_atimer (out->visible_bell_timer);
-      out->visible_bell_timer = NULL;
-    }
   out->visible_bell_timer
     = start_atimer (ATIMER_RELATIVE, delay,
 		    pwayl_recover_from_visible_bell, f);
@@ -5137,7 +5100,6 @@ pwayl_destroy_window (struct frame *f)
 	  cancel_atimer (out->visible_bell_timer);
 	  out->visible_bell_timer = NULL;
 	}
-      pwayl_destroy_visible_bell_image (f);
 
       pwayl_teardown_surface (f);
       xfree (out->toplevel_title);

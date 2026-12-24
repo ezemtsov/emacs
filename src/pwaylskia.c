@@ -1410,18 +1410,6 @@ pwayl_present_transaction_commit_buffer (struct pwayl_present_transaction *tx)
   buffer->busy = true;
 }
 
-void
-pwayl_destroy_visible_bell_image (struct frame *f)
-{
-  struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
-
-  if (out && out->skia.visible_bell_image)
-    {
-      skia_image_destroy (out->skia.visible_bell_image);
-      out->skia.visible_bell_image = NULL;
-    }
-}
-
 bool
 pwayl_skia_make_current (struct frame *f)
 {
@@ -1443,25 +1431,6 @@ pwayl_skia_make_current (struct frame *f)
     out->skia.paint = skia_paint_create ();
 
   return out->skia.paint != NULL;
-}
-
-bool
-pwayl_draw_visible_bell_image (struct frame *f)
-{
-  struct pwayl_frame_output *out = FRAME_PWAYL_OUTPUT (f);
-  skia_rect_t dst;
-
-  if (!out || !out->skia.visible_bell_image || !out->skia.canvas)
-    return false;
-
-  dst = (skia_rect_t) { 0, 0,
-			      (float) FRAME_PIXEL_WIDTH (f),
-			      (float) FRAME_PIXEL_HEIGHT (f) };
-  skia_canvas_draw_image_rect (out->skia.canvas,
-			       out->skia.visible_bell_image,
-			       NULL, &dst, true, NULL);
-  pwayl_note_full_damage (f);
-  return true;
 }
 
 static void

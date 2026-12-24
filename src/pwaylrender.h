@@ -121,7 +121,6 @@ struct pwayl_skia_frame
   skia_surface_t *surface;
   skia_canvas_t *canvas;
   skia_paint_t *paint;
-  skia_image_t *visible_bell_image;
 
   /* Persistent offscreen GL framebuffer that Skia renders into.  Emacs
      redisplay is incremental and assumes the previous frame's pixels
@@ -215,9 +214,7 @@ extern bool
 pwayl_present_transaction_draw_buffer (struct pwayl_present_transaction *tx);
 extern void
 pwayl_present_transaction_commit_buffer (struct pwayl_present_transaction *tx);
-extern void pwayl_destroy_visible_bell_image (struct frame *f);
 extern bool pwayl_skia_make_current (struct frame *f);
-extern bool pwayl_draw_visible_bell_image (struct frame *f);
 extern bool pwayl_read_frame_pixels (struct frame *f,
 				     const struct pwayl_damage_rect *rect,
 				     void *pixels, ptrdiff_t stride);
