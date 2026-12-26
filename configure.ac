@@ -4545,6 +4545,7 @@ if test "$window_system" = "pwayl"; then
   SKIA_CFLAGS="$SKIA_CFLAGS -DSK_GL=1 -DSK_GANESH=1"
   SKIA_CXX_OBJ=skia_support.o
 
+  AC_PROG_CXX
   emacs_save_CXXFLAGS=$CXXFLAGS
   emacs_save_LIBS=$LIBS
   CXXFLAGS="$CXXFLAGS $SKIA_CFLAGS"
