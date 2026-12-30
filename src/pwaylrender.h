@@ -101,6 +101,8 @@ struct pwayl_skia_display
   struct pwayl_present_modifiers present_modifiers[2];
   skia_gl_context_t *gl_context;
   bool gl_state_dirty;
+  /* Whether a fence can tell when the queued drawing has run.  */
+  bool native_fence_sync;
   struct pwayl_gpu_resource_cache *gpu_resource_cache;
   /* min (GL_MAX_TEXTURE_SIZE, GL_MAX_RENDERBUFFER_SIZE), queried once
      with a GL context current; 0 until known.  Render buffers are

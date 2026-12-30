@@ -34,7 +34,9 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include <epoxy/egl.h>
 #include <epoxy/gl.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <linux/dma-buf.h>
 #include <gbm.h>
 #include <xf86drm.h>
 #include <drm_fourcc.h>
@@ -57,6 +59,8 @@ struct pwayl_present_buffer
   struct frame *frame;
   struct gbm_bo *bo;
   struct wl_buffer *wl_buffer;
+  /* The dmabuf of the first plane.  */
+  int fd;
   EGLImageKHR image;
   unsigned int fbo, tex;
   int width, height;
@@ -1161,6 +1165,8 @@ pwayl_free_present_buffer (struct pwayl_present_buffer *buffer)
     eglDestroyImageKHR (dpyinfo->skia.egl_dpy, buffer->image);
   if (buffer->bo)
     gbm_bo_destroy (buffer->bo);
+  if (buffer->fd >= 0)
+    emacs_close (buffer->fd);
   xfree (buffer);
 }
 
@@ -1209,6 +1215,7 @@ pwayl_create_present_buffer (struct frame *f, int width, int height,
   uint64_t modifier;
 
   buffer->frame = f;
+  buffer->fd = -1;
   buffer->image = EGL_NO_IMAGE_KHR;
   buffer->width = width;
   buffer->height = height;
@@ -1279,7 +1286,9 @@ pwayl_create_present_buffer (struct frame *f, int width, int height,
 					 EGL_LINUX_DMA_BUF_EXT, NULL, attribs);
     }
   zwp_linux_buffer_params_v1_destroy (params);
-  for (int i = 0; i < planes; ++i)
+  if (planes)
+    buffer->fd = fds[0];
+  for (int i = 1; i < planes; ++i)
     emacs_close (fds[i]);
   if (buffer->image == EGL_NO_IMAGE_KHR)
     goto fail;
@@ -1411,6 +1420,40 @@ pwayl_present_transaction_draw_buffer (struct pwayl_present_transaction *tx)
   return true;
 }
 
+/* Flush the queued drawing and attach a fence for it to BUFFER's
+   dmabuf, for readers to wait on; finish the drawing where that
+   fails.  */
+static void
+pwayl_flush_present_buffer (struct pwayl_display_info *dpyinfo,
+			    struct pwayl_present_buffer *buffer)
+{
+  bool attached = false;
+
+#ifdef DMA_BUF_IOCTL_IMPORT_SYNC_FILE
+  EGLDisplay dpy = dpyinfo->skia.egl_dpy;
+  EGLSyncKHR sync = EGL_NO_SYNC_KHR;
+
+  if (dpyinfo->skia.native_fence_sync)
+    sync = eglCreateSyncKHR (dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+  if (sync != EGL_NO_SYNC_KHR)
+    {
+      struct dma_buf_import_sync_file import = { .flags = DMA_BUF_SYNC_WRITE };
+
+      glFlush ();
+      import.fd = eglDupNativeFenceFDANDROID (dpy, sync);
+      eglDestroySyncKHR (dpy, sync);
+      if (import.fd >= 0)
+	{
+	  attached = ioctl (buffer->fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE,
+			    &import) == 0;
+	  emacs_close (import.fd);
+	}
+    }
+#endif
+  if (!attached)
+    glFinish ();
+}
+
 /* Hand the drawn window buffer to the compositor.  */
 void
 pwayl_present_transaction_commit_buffer (struct pwayl_present_transaction *tx)
@@ -1419,8 +1462,7 @@ pwayl_present_transaction_commit_buffer (struct pwayl_present_transaction *tx)
   struct pwayl_present_buffer *buffer = out->skia.present_buffer;
   const struct pwayl_damage_region *damage = &tx->surface_damage;
 
-  /* The compositor reads the buffer once the queued drawing has run.  */
-  glFlush ();
+  pwayl_flush_present_buffer (out->display_info, buffer);
   wl_surface_attach (out->surface, buffer->wl_buffer, 0, 0);
   if (damage->full)
     wl_surface_damage_buffer (out->surface, 0, 0, INT32_MAX, INT32_MAX);
@@ -2636,6 +2678,9 @@ pwayl_init_egl (struct pwayl_display_info *dpyinfo)
      aborts on one the display lacks.  */
   if (!pwayl_make_display_context_current (dpyinfo))
     goto fail;
+  dpyinfo->skia.native_fence_sync
+    = epoxy_has_egl_extension (dpyinfo->skia.egl_dpy,
+			       "EGL_ANDROID_native_fence_sync");
   if (!epoxy_has_gl_extension ("GL_OES_EGL_image"))
     {
       failure = "OpenGL lacks GL_OES_EGL_image";
